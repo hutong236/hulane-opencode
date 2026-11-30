@@ -174,7 +174,9 @@ test('a server is started from the page, a session is created, and the conversat
   expect(api.state.requests).toContainEqual(`POST /api/projects/${ONE}/opencode/sessions`);
 });
 
-test('a task is sent, the answer arrives with the events, and the run is stopped by hand', async ({ page }) => {
+// The waits of this case are the page reading its own answer back; on a loaded runner two of them can add up to
+// the default test timeout, so it gets more room instead of a retry every second run.
+test('a task is sent, the answer arrives with the events, and the run is stopped by hand', { timeout: 90_000 }, async ({ page }) => {
   const api = mockApi({ holdAnswerUntilEvents: true });
   await api.install(page);
   await openPanel(page);
