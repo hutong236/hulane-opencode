@@ -107,20 +107,30 @@ export class ImpactAnalysisRepository {
 
     const id = randomUUID();
     const now = new Date().toISOString();
-    this.db.transaction((): void => {
-      this.db.prepare(`
-        INSERT INTO impact_analyses(id, requirement_id, requirement_version_id, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?)
-      `).run(id, requirementId, versionId, now, now);
-      const insert = this.db.prepare(`
-        INSERT INTO impact_candidates(
-          id, analysis_id, project_id, source, status, reasons_json, revision, created_at, updated_at
-        ) VALUES (?, ?, ?, 'rule', 'pending', ?, 1, ?, ?)
-      `);
-      for (const match of matches) {
-        insert.run(randomUUID(), id, match.projectId, JSON.stringify(evidenceToReasons(match.evidence)), now, now);
+    try {
+      this.db.transaction((): void => {
+        this.db.prepare(`
+          INSERT INTO impact_analyses(id, requirement_id, requirement_version_id, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?)
+        `).run(id, requirementId, versionId, now, now);
+        const insert = this.db.prepare(`
+          INSERT INTO impact_candidates(
+            id, analysis_id, project_id, source, status, reasons_json, revision, created_at, updated_at
+          ) VALUES (?, ?, ?, 'rule', 'pending', ?, 1, ?, ?)
+        `);
+        for (const match of matches) {
+          insert.run(randomUUID(), id, match.projectId, JSON.stringify(evidenceToReasons(match.evidence)), now, now);
+        }
+      }).immediate();
+    } catch (error) {
+      // Two concurrent analyzes of the same version (a double-mounted page) race on the UNIQUE version key; the
+      // loser reports the winner's stored analysis instead of a 500.
+      if (error instanceof Error && error.message.includes('UNIQUE constraint failed')) {
+        const stored = this.findForVersion(versionId)!;
+        return { analysis: stored, candidates: this.candidatesOf(stored.id), created: false };
       }
-    }).immediate();
+      throw error;
+    }
     const analysis = this.find(id)!;
     return { analysis, candidates: this.candidatesOf(id), created: true };
   }
