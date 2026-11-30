@@ -248,10 +248,13 @@ export function OpenCodePanel({ project, open, onClose }: { project: RegisteredP
   </Drawer>;
 }
 
+/**
+ * What the conversation shows. A re-read keeps the last content: a conversation that blanks itself, and loses the
+ * task typed into it, because one read failed or is slow is worse than one stale line for a moment.
+ */
 type ConversationState =
   | { status: 'loading' }
-  | { status: 'error'; message: string }
-  | { status: 'ready'; messages: OpenCodeMessageView[]; permissions: OpenCodePermissionView[] };
+  | { status: 'ready'; messages: OpenCodeMessageView[]; permissions: OpenCodePermissionView[]; refreshFailed: string };
 
 /** One conversation of one session: the messages, what the agent asks to be allowed, and the run in progress. */
 function Conversation({ project, session }: { project: RegisteredProject; session: OpenCodeSessionView }) {
@@ -276,19 +279,22 @@ function Conversation({ project, session }: { project: RegisteredProject; sessio
       getOpenCodePermissions(project.id, session.id, signal),
     ]).then(([messages, permissions]) => {
       if (mounted.current && !signal.aborted) {
-        setState({ status: 'ready', messages, permissions });
-        setActionError('');
+        setState({ status: 'ready', messages, permissions, refreshFailed: '' });
       }
     }).catch(error => {
-      if (mounted.current && !signal.aborted) setState({
-        status: 'error', message: error instanceof ApiError ? error.message : '无法读取会话内容',
-      });
+      if (mounted.current && !signal.aborted) {
+        // What was read stays on the page, said to be stale, with the input and its draft where they were.
+        const message = error instanceof ApiError ? error.message : '无法读取会话内容';
+        setState(current => current.status === 'ready'
+          ? { ...current, refreshFailed: message }
+          : { status: 'ready', messages: [], permissions: [], refreshFailed: message });
+      }
     });
   }, [project.id, session.id]);
 
   useEffect(() => {
     const controller = new AbortController();
-    setState({ status: 'loading' });
+    // Only the first read of the conversation is a loading state; every later one keeps what is there.
     refresh(controller.signal);
     return () => controller.abort();
   }, [refresh, revision]);
@@ -377,10 +383,11 @@ function Conversation({ project, session }: { project: RegisteredProject; sessio
     <Divider plain>对话（只读 Agent：{session.agent ?? '未切换'}）</Divider>
     {streamNote && <Alert type="warning" showIcon message={streamNote} style={{ marginBottom: 8 }} />}
     {state.status === 'loading' && <Text aria-label="会话内容加载中">正在读取对话…</Text>}
-    {state.status === 'error' && <Alert type="error" showIcon message="会话内容读取失败"
-      description={<Space direction="vertical"><Text>{state.message}</Text>
-        <Button size="small" onClick={() => setRevision(value => value + 1)}>重试读取</Button></Space>} />}
     {state.status === 'ready' && <>
+      {state.refreshFailed && <Alert type="warning" showIcon message="对话内容刷新失败"
+        description={<Space direction="vertical"><Text>{state.refreshFailed}</Text>
+          <Button size="small" onClick={() => setRevision(value => value + 1)}>重试读取</Button></Space>}
+        style={{ marginBottom: 8 }} />}
       {state.permissions.length > 0 && <Card size="small" style={{ marginBottom: 12 }}
         title="Agent 请求许可" aria-label="等待回答的权限请求">
         {state.permissions.map(permission => <Paragraph key={permission.id} style={{ marginBottom: 8 }}>
@@ -394,7 +401,7 @@ function Conversation({ project, session }: { project: RegisteredProject; sessio
           </Space>
         </Paragraph>)}
       </Card>}
-      {state.messages.length === 0
+      {state.messages.length === 0 && !state.refreshFailed
         ? <Empty description="对话为空" aria-label="对话为空" />
         : <div style={{ maxHeight: 320, overflowY: 'auto', padding: '0 4px' }} aria-label="会话消息列表">
             {state.messages.map(message => <MessageRow key={message.id} message={message} />)}

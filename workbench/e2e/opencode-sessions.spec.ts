@@ -30,6 +30,8 @@ interface State {
 function mockApi(overrides: {
   firstServerState?: string; messagesStatus?: number; holdAnswerUntilEvents?: boolean;
   notReadonly?: boolean; eventsAsJson?: boolean;
+  /** How many of the next message-list answers fail, as a slow or broken read would. */
+  failMessages?: number;
 } = {}) {
   const state: State = {
     servers: new Map(), sessions: [], messages: [], permissions: [], eventsRequested: 0, requests: [],
@@ -108,6 +110,10 @@ function mockApi(overrides: {
       }, 201);
     }
     if (sessionId && rest === '/messages' && method === 'GET') {
+      if ((overrides.failMessages ?? 0) > 0) {
+        overrides.failMessages! -= 1;
+        return json({ error: 'too slow', reason: 'unavailable' }, 503);
+      }
       if (overrides.messagesStatus) return json({ error: 'No such session in this project', reason: 'not_found' }, overrides.messagesStatus);
       const messages = overrides.holdAnswerUntilEvents && state.eventsRequested === 0
         ? state.messages.filter(message => message.type !== 'assistant' && message.type !== 'idle')
@@ -292,6 +298,24 @@ test('a stream that is not an event stream is said, and a state nobody knows is 
   await expect(page.getByText('已切换 Agent：workbench-readonly')).toBeVisible();
   // The events route answered JSON: the page says the conversation no longer updates on its own.
   await expect(page.getByText('事件流已断开，对话不再自动更新，可手动刷新。')).toBeVisible({ timeout: 10_000 });
+});
+
+test('a read that fails keeps the conversation and the task typed into it', async ({ page }) => {
+  // Development mode mounts the conversation twice and the event stream reads a third time: all fail.
+  const api = mockApi({ failMessages: 3 });
+  await api.install(page);
+  await openPanel(page);
+  await page.getByRole('button', { name: '启动 OpenCode 服务' }).click();
+  await page.getByRole('button', { name: '新建只读会话' }).click();
+  // The reads fail: the page says so, and the conversation is not blanked.
+  await expect(page.getByText('对话内容刷新失败')).toBeVisible({ timeout: 15_000 });
+  await page.getByLabel('任务输入').fill('别丢我这句话');
+  await expect(page.getByRole('button', { name: '发送任务给只读 Agent' })).toBeEnabled();
+  // A re-read that works brings the conversation back without taking the typed task away.
+  await page.getByRole('button', { name: '重试读取' }).click();
+  await expect(page.getByText('已切换 Agent：workbench-readonly')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText('对话内容刷新失败')).toHaveCount(0);
+  expect(await page.getByLabel('任务输入').inputValue(), 'the typed task was lost').toBe('别丢我这句话');
 });
 
 test('a running server is stopped from the page', async ({ page }) => {

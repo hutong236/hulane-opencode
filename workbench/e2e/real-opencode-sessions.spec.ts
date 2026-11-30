@@ -115,8 +115,13 @@ test('the page starts a real server, opens a real read-only session, and stops t
   await page.getByRole('button', { name: '打开 OCPage 的 OpenCode 会话' }).click();
   await expect(page.getByText('该项目还没有工作台管理的 OpenCode 服务')).toBeVisible();
   await page.getByRole('button', { name: '启动 OpenCode 服务' }).click();
-  // A real start takes a moment; the page says it is running only once the server has been checked.
-  await expect(page.getByText('运行中', { exact: true }).first()).toBeVisible({ timeout: 120_000 });
+  // A real start takes a moment. The page names whatever came of it, so a failed start fails this case at once,
+  // with the state it failed in, instead of waiting out the whole timeout for a word that never comes.
+  const panel = page.getByLabel('项目 OCPage 的 OpenCode 会话面板');
+  await expect
+    .poll(async () => panel.innerText(), { timeout: 150_000 })
+    .toMatch(/运行中|连接超时|无法连接|版本不兼容|未找到 OpenCode CLI|只读 Agent 未通过验证|服务操作失败/);
+  await expect(page.getByText('运行中', { exact: true }).first()).toBeVisible({ timeout: 10_000 });
   await expect(page.getByText('只读 Agent 已验证')).toBeVisible();
   await expect(page.getByText('OpenCode 2.2.7')).toBeVisible();
 
