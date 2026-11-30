@@ -46,7 +46,7 @@ export class SessionAbsent extends Error {}
 export interface OpenCodeOptions {
   /** The program that starts a managed server. From the Workbench's own environment, never from a request. */
   command?: readonly string[];
-  /** How long a start may take. 30 s. */
+  /** How long a start may take. 30 s, or `WORKBENCH_OPENCODE_START_TIMEOUT_MS` on a slow or loaded machine. */
   startTimeoutMs?: number;
   /** Reads a process's start time, command line and parent. For tests. */
   describe?: ManagedServerOptions['describe'];
@@ -84,6 +84,12 @@ export class OpenCodeServers {
     return this.options.command ?? [process.env.WORKBENCH_OPENCODE_BIN ?? 'opencode'];
   }
 
+  private get startTimeout(): number {
+    const fromEnvironment = Number(process.env.WORKBENCH_OPENCODE_START_TIMEOUT_MS);
+    return this.options.startTimeoutMs
+      ?? (Number.isSafeInteger(fromEnvironment) && fromEnvironment >= 1_000 ? fromEnvironment : 30_000);
+  }
+
   /**
    * Starts a server for the project, in its registered root. One that fails is kept as what it was, so that a page
    * can say why. `log` gets what the server printed, which is not sent in an answer.
@@ -95,7 +101,7 @@ export class OpenCodeServers {
     let server: RunningOpenCodeServer | undefined;
     try {
       server = await startManagedOpenCode({
-        directory: project.repo_root, command: this.command, startTimeoutMs: this.options.startTimeoutMs,
+        directory: project.repo_root, command: this.command, startTimeoutMs: this.startTimeout,
         describe: this.options.describe,
       });
       // Held from now on, so that its ending is noticed even if the record cannot be written.

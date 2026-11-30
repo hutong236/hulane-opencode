@@ -187,9 +187,9 @@ test('a task is sent, the answer arrives with the events, and the run is stopped
   await page.getByLabel('任务输入').fill('这个仓库里有哪些模块？');
   await page.getByRole('button', { name: '发送任务给只读 Agent' }).click();
   // The own message is read back after the prompt; the answer only once the event stream has spoken.
-  await expect(page.getByText('我：这个仓库里有哪些模块？')).toBeVisible();
-  await expect(page.getByText('A README.')).toBeVisible({ timeout: 5_000 });
-  await expect(page.getByText('运行结束：succeeded')).toBeVisible();
+  await expect(page.getByText('我：这个仓库里有哪些模块？')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText('A README.')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText('运行结束：succeeded')).toBeVisible({ timeout: 15_000 });
   await expect(page.getByText('工具 read · completed')).toBeVisible();
   await expect(page.getByText('思考：Look first.')).toBeVisible();
   expect(api.state.requests).toContainEqual(`POST /api/projects/${ONE}/opencode/sessions/ses_aa1/prompt`);

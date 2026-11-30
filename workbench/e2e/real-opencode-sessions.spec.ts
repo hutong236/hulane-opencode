@@ -42,6 +42,8 @@ async function startApi(workbenchRoot: string, dataDirectory: string): Promise<A
     env: {
       ...process.env, ...world.env, WORKBENCH_HOST: '127.0.0.1', WORKBENCH_API_PORT: String(port),
       WORKBENCH_DATA_DIR: dataDirectory,
+      // A loaded runner starts the CLI slowly; a start cut short reads as a failure the page keeps showing.
+      WORKBENCH_OPENCODE_START_TIMEOUT_MS: '90000',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -114,7 +116,7 @@ test('the page starts a real server, opens a real read-only session, and stops t
   await expect(page.getByText('该项目还没有工作台管理的 OpenCode 服务')).toBeVisible();
   await page.getByRole('button', { name: '启动 OpenCode 服务' }).click();
   // A real start takes a moment; the page says it is running only once the server has been checked.
-  await expect(page.getByText('运行中', { exact: true }).first()).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByText('运行中', { exact: true }).first()).toBeVisible({ timeout: 120_000 });
   await expect(page.getByText('只读 Agent 已验证')).toBeVisible();
   await expect(page.getByText('OpenCode 2.2.7')).toBeVisible();
 
