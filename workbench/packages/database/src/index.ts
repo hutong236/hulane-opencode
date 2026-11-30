@@ -27,8 +27,8 @@ export { OpenCodeSessionRepository } from './opencode-sessions.js';
 export type { OpenCodeSessionRecord, SeenSession } from './opencode-sessions.js';
 export { ProjectInterfaceRepository } from './project-interfaces.js';
 export type { NewProjectInterface, ProjectInterface } from './project-interfaces.js';
-export { collectContentSignals, evidenceToReasons, interfacePathMatches, matchImpact } from './impact.js';
+export { collectContentSignals, evidenceToReasons, interfacePathMatches, matchImpact, parseAiRecommendation } from './impact.js';
+export type { AiRecommendation, ParsedAiRecommendation } from './impact.js';
 export type { ImpactEvidence, ImpactMatch, ImpactProjectInput } from './impact.js';
 export { ImpactAnalysisRepository, ImpactCandidateConflictError } from './impact-analyses.js';
 export type { ImpactAnalysisRecord, ImpactCandidateRecord } from './impact-analyses.js';
-

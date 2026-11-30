@@ -121,6 +121,8 @@ export async function startMockOpenCode(options = {}) {
     permissions: new Map(),
     /** When `malformed`, a message list answers an entry that is not a message. */
     messageShape: 'ok',
+    /** When set, every prompt gets this text as the assistant's reply plus a succeeded idle — a deterministic model. */
+    autoAnswer: options.autoAnswer ?? null,
     /** When set, the session list answers one entry that is not a session, bound to this directory. */
     brokenListedSession: null,
     emit: () => undefined,
@@ -312,6 +314,12 @@ export async function startMockOpenCode(options = {}) {
         state.messages.get(sessionID)?.push({ ...message, text: body.text });
         state.running.add(sessionID);
         state.emit({ id: id('evt'), type: 'session.inbox.enqueued', data: { sessionID, inboxID: message.id } });
+        // A deterministic model: the configured answer arrives right after the prompt is queued.
+        if (state.autoAnswer !== null) {
+          state.answer(sessionID, { text: state.autoAnswer, agent: session.agent ?? 'build' });
+          state.idle(sessionID, 'succeeded');
+          state.running.delete(sessionID);
+        }
         return json(response, 200, { data: message });
       }
       if (action === 'agent' && method === 'POST') {

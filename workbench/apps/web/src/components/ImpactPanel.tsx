@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Button, Card, Drawer, Empty, Input, Select, Space, Tag, Typography } from 'antd';
 import {
-  addImpactCandidate, analyzeImpact, ApiError, getImpactRead, getProjects, patchImpactCandidate,
+  addImpactCandidate, analyzeImpact, ApiError, getProjects, patchImpactCandidate, recommendImpact,
   removeImpactCandidate,
   type ImpactCandidateView, type ImpactRead, type RegisteredProject,
 } from '../api/client';
@@ -33,6 +33,8 @@ export function ImpactPanel({ requirement, open, onClose }: { requirement: Requi
   const [projects, setProjects] = useState<RegisteredProject[]>([]);
   const [pickedProject, setPickedProject] = useState<string | undefined>();
   const [adding, setAdding] = useState(false);
+  const [aiError, setAiError] = useState('');
+  const [recommending, setRecommending] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
   const [draftReasons, setDraftReasons] = useState('');
   const [saving, setSaving] = useState('');
@@ -90,6 +92,23 @@ export function ImpactPanel({ requirement, open, onClose }: { requirement: Requi
       if (mounted.current) setSaving('');
     }
   };
+  /** The optional AI recommendation: a failure degrades to the rule result, which stays on the page. */
+  const recommend = async (): Promise<void> => {
+    if (recommending || state.status !== 'ready') return;
+    const controller = new AbortController();
+    setRecommending(true);
+    setAiError('');
+    try {
+      const result = await recommendImpact(requirement.id, state.read.analysis.id, controller.signal);
+      if (!mounted.current) return;
+      setState({ status: 'ready', read: { ...state.read, candidates: result.candidates, approved: result.approved } });
+      if (result.aiError) setAiError(result.aiError);
+    } catch (error) {
+      if (mounted.current) setAiError(error instanceof ApiError ? error.message : 'AI 推荐失败，请重试');
+    } finally {
+      if (mounted.current) setRecommending(false);
+    }
+  };
   const addManual = async (): Promise<void> => {
     if (adding || pickedProject === undefined || state.status !== 'ready') return;
     setAdding(true);
@@ -135,6 +154,8 @@ export function ImpactPanel({ requirement, open, onClose }: { requirement: Requi
       <Button type="primary" aria-label="重新运行影响分析" loading={analyzing} onClick={() => { setAnalyzing(true); void refresh().finally(() => setAnalyzing(false)); }}>
         重新分析当前版本
       </Button>
+      <Button aria-label="请求 AI 推荐候选项目" loading={recommending}
+        onClick={() => void recommend()}>AI 推荐候选项目</Button>
       {state.status === 'loading' && <Text aria-label="影响分析加载中">正在分析…</Text>}
       {state.status === 'error' && <Alert type="error" showIcon message="影响分析失败"
         description={<Space direction="vertical"><Text>{state.message}</Text>
@@ -186,7 +207,8 @@ export function ImpactPanel({ requirement, open, onClose }: { requirement: Requi
           <Button style={{ marginLeft: 8 }} aria-label="添加手动候选" loading={adding} disabled={pickedProject === undefined}
             onClick={() => void addManual()}>添加候选</Button>
         </>}
-        {actionError && <Alert type="error" showIcon message={actionError} />}
+        {aiError && <Alert type="warning" showIcon message="AI 推荐不可用（规则结果不受影响）" description={aiError} />}
+      {actionError && <Alert type="error" showIcon message={actionError} />}
         <Card size="small" title="执行门禁" aria-label="已批准项目门禁">
           {state.read.approved.length === 0
             ? <Text type="secondary">尚无已批准项目；未审核结果不会触发任何执行。</Text>

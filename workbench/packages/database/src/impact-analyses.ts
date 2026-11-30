@@ -204,8 +204,11 @@ export class ImpactAnalysisRepository {
     return this.candidate(analysisId, candidateId)!;
   }
 
-  /** Adds a project as a manual candidate. One candidate per project and analysis. */
-  addCandidate(analysisId: string, projectId: string, reasons: readonly string[] = []): ImpactCandidateRecord {
+  /** Adds a project as a candidate (by the rules, the AI or a person). One per project and analysis. */
+  addCandidate(
+    analysisId: string, projectId: string, reasons: readonly string[] = [],
+    source: ImpactCandidateRecord['source'] = 'manual',
+  ): ImpactCandidateRecord {
     const validated = normalizeReasons(reasons);
     const project = this.db.prepare('SELECT id FROM projects WHERE id = ?').get(projectId) as { id: string } | undefined;
     if (!project) throw new Error('Project not found');
@@ -216,8 +219,8 @@ export class ImpactAnalysisRepository {
       this.db.prepare(`
         INSERT INTO impact_candidates(
           id, analysis_id, project_id, source, status, reasons_json, revision, created_at, updated_at
-        ) VALUES (?, ?, ?, 'manual', 'pending', ?, 1, ?, ?)
-      `).run(id, analysisId, projectId, JSON.stringify(validated), now, now);
+        ) VALUES (?, ?, ?, ?, 'pending', ?, 1, ?, ?)
+      `).run(id, analysisId, projectId, source, JSON.stringify(validated), now, now);
     } catch (error) {
       if (error instanceof Error && error.message.includes('UNIQUE constraint failed')) {
         throw new Error('That project is already a candidate of this analysis');

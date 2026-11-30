@@ -142,3 +142,102 @@ export function evidenceToReasons(evidence: readonly ImpactEvidence[]): string[]
   };
   return evidence.map(hit => `${label[hit.kind]}「${hit.value}」命中 ${hit.pointer}`);
 }
+
+/**
+ * The strict schema of an AI recommendation (WB-007's 可选 AI 辅助): the model answers with this JSON object and
+ * nothing else. Anything else — prose around the JSON, missing keys, wrong types, unknown confidence values, ids
+ * that are not registered projects — makes the entry (or the whole answer) invalid, and the rule result stands.
+ */
+export interface AiRecommendation {
+  projectId: string;
+  reason: string;
+  confidence: 'high' | 'medium' | 'low';
+  scope: string;
+}
+
+export interface ParsedAiRecommendation {
+  recommendations: AiRecommendation[];
+  /** Why no recommendation was produced, when the answer was not usable. */
+  error?: string;
+}
+
+/** Pulls the first JSON value out of the answer: a bare object or array, or one inside a markdown fence. */
+function extractJson(text: string): unknown {
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/.exec(text);
+  const candidate = fenced ? fenced[1] : text;
+  const starts = [candidate.indexOf('{'), candidate.indexOf('[')].filter(at => at >= 0);
+  if (starts.length === 0) return undefined;
+  const start = Math.min(...starts);
+  // Walk to the matching close, ignoring brackets inside strings; braces and brackets each keep their own depth.
+  let braces = 0;
+  let brackets = 0;
+  let inString = false;
+  let escaped = false;
+  for (let index = start; index < candidate.length; index++) {
+    const char = candidate[index];
+    if (escaped) { escaped = false; continue; }
+    if (char === '\\') { escaped = true; continue; }
+    if (char === '"') inString = !inString;
+    if (inString) continue;
+    if (char === '{') braces += 1;
+    if (char === '[') brackets += 1;
+    if (char === '}') {
+      braces -= 1;
+      if (braces === 0 && brackets === 0) {
+        try { return JSON.parse(candidate.slice(start, index + 1)); } catch { return undefined; }
+      }
+    }
+    if (char === ']') {
+      brackets -= 1;
+      if (braces === 0 && brackets === 0) {
+        try { return JSON.parse(candidate.slice(start, index + 1)); } catch { return undefined; }
+      }
+    }
+  }
+  return undefined;
+}
+
+const CONFIDENCES = ['high', 'medium', 'low'];
+const readText = (value: unknown, max: number): string =>
+  typeof value === 'string' && value.trim() && value.trim().length <= max ? value.trim() : '';
+
+/**
+ * Parses the model's answer. Entries with unknown project ids are skipped (a model cannot invent projects); entries
+ * with an invalid confidence or an empty reason are skipped as malformed. An answer with no usable entry is an error
+ * for the caller to degrade on — the stored rule candidates are untouched either way.
+ */
+export function parseAiRecommendation(text: string, validProjectIds: ReadonlySet<string>): ParsedAiRecommendation {
+  let parsed: unknown = extractJson(text);
+  if (!parsed || typeof parsed !== 'object') {
+    return { recommendations: [], error: '回答不是期望的 JSON 对象' };
+  }
+  // The schema wants {"projects":[…]}; a model that omits the wrapper and answers with the bare array is accepted.
+  const entries = Array.isArray(parsed)
+    ? parsed
+    : (Array.isArray((parsed as { projects?: unknown }).projects)
+      ? (parsed as { projects: unknown[] }).projects
+      : undefined);
+  if (entries === undefined) {
+    return { recommendations: [], error: '回答不是期望的 JSON 对象' };
+  }
+  const recommendations: AiRecommendation[] = [];
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const row = entry as Record<string, unknown>;
+    const projectId = typeof row.id === 'string' ? row.id : '';
+    if (!validProjectIds.has(projectId) || seen.has(projectId)) continue;
+    const reason = readText(row.reason, 500);
+    const scope = readText(row.scope, 500);
+    if (!CONFIDENCES.includes(row.confidence as string) || !reason) continue;
+    seen.add(projectId);
+    recommendations.push({
+      projectId, reason, scope,
+      confidence: row.confidence as AiRecommendation['confidence'],
+    });
+  }
+  if (recommendations.length === 0) {
+    return { recommendations: [], error: '回答里没有可用的推荐（schema 不符、置信度非法或项目未知）' };
+  }
+  return { recommendations };
+}

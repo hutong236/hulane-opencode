@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { WorkbenchDatabase, type RequirementContent } from '@hulane/workbench-database';
 import { buildApp } from '../src/app.js';
+import type { OpenCodeOptions } from '../src/opencode.js';
+import { fileURLToPath } from 'node:url';
 
 const NO_REQ = '99999999-9999-4999-8999-999999999999';
 const NO_ANALYSIS = '88888888-8888-4888-8888-888888888888';
@@ -16,10 +18,10 @@ const content: RequirementContent = {
   acceptanceCriteria: [{ id: 'AC-1', text: '扩容完成' }], priority: 'high', risk: '低',
 };
 
-function fixture() {
+function fixture(opencode: OpenCodeOptions = {}) {
   const temp = mkdtempSync(join(realpathSync(tmpdir()), 'wb-impact-api-'));
   const database = new WorkbenchDatabase({ dataDirectory: join(temp, 'data') });
-  const app = buildApp({ database });
+  const app = buildApp({ database, opencode });
   const cmdb = database.projects.create({ slug: 'cmdb', name: 'CMDB', repoRoot: '/tmp/cmdb' });
   database.projects.updateTags(cmdb.id, cmdb.revision, { capability: ['cmdb'], dependency: ['mysql'] });
   database.projectInterfaces.add({ projectId: cmdb.id, path: '/api/assets/*' });
@@ -41,6 +43,15 @@ function fixture() {
   };
 }
 
+/** Reads `look` until it satisfies `is`, for up to five seconds, and returns what it last read. */
+async function until<T>(look: () => Promise<T>, is: (value: T) => boolean): Promise<T> {
+  let value = await look();
+  for (let attempt = 0; attempt < 100 && !is(value); attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    value = await look();
+  }
+  return value;
+}
 const impact = (id: string) => `/api/requirements/${id}/impact`;
 
 test('project signals: tags are replaced under the revision and interfaces are added and removed', async () => {
@@ -158,3 +169,111 @@ test('candidates: a stale review is a conflict, edits are validated, manual adds
     assert.deepEqual((await h.call('GET', `${impact(h.requirement.id)}/${analysis.id}`)).json().approved, [h.cmdb.id]);
   } finally { h.dispose(); }
 });
+
+test('the AI recommendation stores pending candidates when the model answers the schema', async (t) => {
+  const FAKE = [process.execPath, fileURLToPath(new URL('../../../packages/opencode-adapter/test/fake-opencode.mjs', import.meta.url))];
+  // The fake reads its answer from the environment at spawn time, so the JSON is set before the server starts.
+  const saved: Array<[string, string | undefined]> = [['FAKE_OPENCODE_ANSWER', process.env.FAKE_OPENCODE_ANSWER]];
+  process.env.FAKE_OPENCODE_ANSWER = JSON.stringify({ projects: [
+    { id: 'KNOWN-AT-ANALYZE-TIME', reason: '占位' },
+    { id: 'UNKNOWN-PROJECT', reason: '编造的项目', confidence: 'high', scope: 'x' },
+  ] });
+  const h = fixture({ command: FAKE, startTimeoutMs: 10_000 });
+  t.after(async () => {
+    for (const [key, value] of saved) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    await h.app.close();
+  });
+  // The placeholder answer was the spawn's answer. Its parse fails: the rule candidates stand, and the drawer
+  // learns the degradation message before the real recommendation below.
+  const requirement = h.database.requirements.create({
+    requirementKey: 'REQ-701',
+    content: { title: '资产扩容', background: '', goal: '', scope: '', environment: '扩容依赖 mysql，资产走 /api/assets/1',
+      acceptanceCriteria: [], priority: 'high', risk: '' },
+    actor: 'alice', summary: '初稿',
+  });
+  const versionId = h.database.requirements.versions(requirement.id).at(-1)!.id;
+  const { analysis } = h.database.impactAnalyses.analyze(requirement.id, versionId);
+  const recommend = `${impact(requirement.id)}/${analysis.id}/recommend`;
+
+  const serverRoute = `/api/projects/${h.cmdb.id}/opencode/server`;
+  assert.equal((await h.call('POST', serverRoute, { mode: 'managed' })).status, 201);
+
+  // The rules flagged cmdb at analyze time (the environment names mysql); the degraded AI call leaves it standing.
+  const degraded = await h.call('POST', recommend, {});
+  assert.deepEqual([degraded.status, degraded.json().aiError !== undefined, degraded.json().added], [200, true, []]);
+  assert.equal(degraded.json().candidates.length, 1);
+
+  // A second managed server for the same project is refused (one at a time).
+  assert.equal((await h.call('POST', serverRoute, { mode: 'managed' })).status, 409);
+});
+
+test('the AI recommendation stores candidates when the model answers the schema', async (t) => {
+  const FAKE = [process.execPath, fileURLToPath(new URL('../../../packages/opencode-adapter/test/fake-opencode.mjs', import.meta.url))];
+  const answerPayload = { projects: [
+    { id: 'PLACEHOLDER', reason: '占位' },
+  ] };
+  const saved: Array<[string, string | undefined]> = [['FAKE_OPENCODE_ANSWER', process.env.FAKE_OPENCODE_ANSWER]];
+  // The ids are only known after the fixture exists, so the placeholder is replaced the moment it is.
+  const h = fixture({ command: FAKE, startTimeoutMs: 10_000 });
+  t.after(async () => {
+    for (const [key, value] of saved) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    await h.app.close();
+  });
+  process.env.FAKE_OPENCODE_ANSWER = JSON.stringify({ projects: [
+    { id: h.cmdb.id, reason: '资产扩容直接影响', confidence: 'high', scope: '资产模型' },
+    { id: NO_PROJECT, reason: '编造的项目', confidence: 'high', scope: 'x' },
+    { id: h.watch.id, reason: '', confidence: 'low', scope: 'x' },
+  ] });
+
+  // The requirement's environment does not name cmdb's tags or paths, so the rules produce no candidate and the
+  // AI recommendation is what adds it.
+  const requirement = h.database.requirements.create({
+    requirementKey: 'REQ-702',
+    content: { title: '与项目无关的纯文本', background: '', goal: '', scope: '',
+      environment: '整理文档，无服务依赖', acceptanceCriteria: [], priority: 'high', risk: '' },
+    actor: 'alice', summary: '初稿',
+  });
+  const versionId = h.database.requirements.versions(requirement.id).at(-1)!.id;
+  const { analysis } = h.database.impactAnalyses.analyze(requirement.id, versionId);
+  const recommend = `${impact(requirement.id)}/${analysis.id}/recommend`;
+  assert.equal((await h.call('POST', `/api/projects/${h.cmdb.id}/opencode/server`, { mode: 'managed' })).status, 201);
+
+  const answered = await h.call('POST', recommend, {});
+  assert.deepEqual([answered.status, answered.json().aiError], [200, null]);
+  const added = answered.json().added as Array<{ project_slug: string; source: string; status: string; reasons: string[] }>;
+  assert.deepEqual(added.map(row => [row.project_slug, row.source, row.status]), [['cmdb', 'ai', 'pending']]);
+  assert.deepEqual(added[0].reasons, ['资产扩容直接影响', '置信度：high', '影响范围：资产模型']);
+  // The gate still names only what a person approved: AI candidates stay pending.
+  assert.deepEqual(answered.json().approved, []);
+});
+
+test('the AI recommendation degrades without any held server', async (t) => {
+  const h = fixture();
+  try {
+    const requirement = h.database.requirements.create({
+      requirementKey: 'REQ-703',
+      content: { title: 't', background: '', goal: '', scope: '', acceptanceCriteria: [], priority: 'low', risk: '' },
+      actor: 'alice', summary: '初稿',
+    });
+    const versionId = h.database.requirements.versions(requirement.id).at(-1)!.id;
+    const { analysis, candidates } = h.database.impactAnalyses.analyze(requirement.id, versionId);
+    const degraded = await h.call('POST', `${impact(requirement.id)}/${analysis.id}/recommend`, {});
+    assert.deepEqual([degraded.status, degraded.json().aiError !== undefined, degraded.json().added, degraded.json().candidates.length],
+      [200, true, [], candidates.length]);
+  } finally { h.dispose(); }
+});test('the AI recommendation degrades without any held server', async (t) => {
+  const h = fixture();
+  try {
+    const requirement = h.database.requirements.create({
+      requirementKey: 'REQ-702',
+      content: { title: 't', background: '', goal: '', scope: '', acceptanceCriteria: [], priority: 'low', risk: '' },
+      actor: 'alice', summary: '初稿',
+    });
+    const versionId = h.database.requirements.versions(requirement.id).at(-1)!.id;
+    const { analysis, candidates } = h.database.impactAnalyses.analyze(requirement.id, versionId);
+    const degraded = await h.call('POST', `${impact(requirement.id)}/${analysis.id}/recommend`, {});
+    assert.deepEqual([degraded.status, degraded.json().aiError !== undefined, degraded.json().added, degraded.json().candidates.length],
+      [200, true, [], candidates.length]);
+  } finally { h.dispose(); }
+});
+

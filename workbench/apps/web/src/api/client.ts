@@ -1174,6 +1174,26 @@ export function analyzeImpact(requirementId: string, signal?: AbortSignal): Prom
     return { ...decodeImpactRead(value), created: (value as { created: boolean }).created };
   }, signal);
 }
+/** The optional AI recommendation. A failure degrades: the rule candidates come back untouched. */
+export function recommendImpact(
+  requirementId: string, analysisId: string, signal?: AbortSignal,
+): Promise<{ added: ImpactCandidateView[]; aiError: string | null; candidates: ImpactCandidateView[]; approved: string[] }> {
+  return postJson(`${impactPath(requirementId, `/${analysisId}/recommend`)}`, 'POST', {}, (value) => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { candidates?: unknown }).candidates) ||
+        !Array.isArray((value as { approved?: unknown }).approved) ||
+        !(value as { aiError?: unknown }).aiError === undefined && typeof (value as { aiError?: unknown }).aiError !== 'string') {
+      throw new Error('Invalid impact recommendation');
+    }
+    return {
+      added: Array.isArray((value as { added?: unknown }).added)
+        ? ((value as { added: unknown[] }).added).map(decodeCandidate) : [],
+      aiError: (value as { aiError: string | null }).aiError,
+      candidates: ((value as { candidates: unknown[] }).candidates).map(decodeCandidate),
+      approved: (value as { approved: string[] }).approved,
+    };
+  }, signal);
+}
+
 export function getImpactAnalyses(requirementId: string, signal?: AbortSignal): Promise<RecordedImpact[]> {
   return requestJson(impactPath(requirementId, ''), (value) => {
     if (!value || typeof value !== 'object' || !Array.isArray((value as { analyses?: unknown }).analyses)) {

@@ -1,11 +1,14 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
-import type {
-  NewOpenCodeServer, OpenCodeServerRecord, OpenCodeServerState, OpenCodeSessionRecord, WorkbenchDatabase,
+import {
+  OPENCODE_SERVER_STATES, parseAiRecommendation,
+  type NewOpenCodeServer, type ImpactCandidateRecord, type OpenCodeServerRecord, type OpenCodeServerState,
+  type OpenCodeSessionRecord, type WorkbenchDatabase,
 } from '@hulane/workbench-database';
 import {
   OpenCodeError, READONLY_AGENT_ID, RunningOpenCodeServer, ServerStartError, VERIFIED_VERSION, connectOpenCode,
   endLeftoverServer, startManagedOpenCode,
-  type ExitFacts, type ManagedServerOptions, type OpenCodeAdapter, type OpenCodeMessage, type OpenCodePermission,
+  type ExitFacts, type ManagedServerOptions, type OpenCodeAdapter,
+  type OpenCodeMessage, type OpenCodePermission,
   type OpenCodeSession, type ServerState,
 } from '@hulane/workbench-opencode-adapter';
 
@@ -397,7 +400,102 @@ export class OpenCodeServers {
     return adapter.sessionEvents(sessionId, signal);
   }
 
-  /** The project has no server that this process or another is running, or that may have been left behind. */
+  /**
+   * The optional AI recommendation (WB-007's 可选 AI 辅助): on the first held server this process has, a session
+   * with the proven read-only agent classifies the requirement against the registered projects and answers in a
+   * strict JSON schema. Every usable recommendation is stored as a pending AI candidate; low confidence stays
+   * pending like the rest. A failure at any step degrades to the rule result — the error is returned and the
+   * stored rule candidates are untouched. The analysis never modifies source code: the agent reads nothing.
+   */
+  async recommendViaAi(requirementId: string, analysisId: string): Promise<{
+    added: ImpactCandidateRecord[];
+    aiError?: string;
+  }> {
+    await this.lookedOnce();
+    const analysis = this.database().impactAnalyses.find(analysisId);
+    if (analysis === null || analysis.requirement_id !== requirementId) throw new SessionAbsent();
+
+    const held = [...this.held.entries()].filter((entry): entry is [string, Managed] => entry[1].kind === 'managed');
+    if (held.length === 0) {
+      return { added: [], aiError: '没有本进程持有的 OpenCode 服务；AI 推荐不可用，规则结果不受影响' };
+    }
+    const adapter = held[0][1].server.adapter;
+    const aiErrorOf = (message: string): { added: ImpactCandidateRecord[]; aiError: string } =>
+      ({ added: [], aiError: `${message}（规则结果不受影响）` });
+
+    // The prompt carries everything the model needs: the requirement's content and each project's signals. The
+    // read-only agent reads nothing — no source code is opened and no permission request can be answered.
+    const requirementVersion = this.database().requirements.versions(requirementId)
+      .find(row => row.id === analysis.requirement_version_id);
+    if (requirementVersion === undefined) throw new SessionAbsent();
+    const projects = this.database().projects.list();
+    const summaries = projects.map(project => {
+      const tags = this.database().projects.tags(project.id);
+      return {
+        id: project.id, name: project.name, slug: project.slug,
+        capability: tags?.capability ?? [], dependency: tags?.dependency ?? [],
+        interfaces: this.database().projectInterfaces.forProject(project.id).map(row => row.path),
+      };
+    });
+    const prompt = [
+      '你是需求影响分析助手。下面是一条需求的内容和所有候选项目的摘要。判断该需求可能影响哪些项目。',
+      '只回答一个 JSON 对象，不要其他文字，格式：',
+      '{"projects":[{"id":"<项目 id>","reason":"<理由，一句话>","confidence":"high|medium|low","scope":"<影响范围，一句话>"}]}',
+      '只推荐确实相关的项目；不确定就给 medium 或 low。需求内容：',
+      JSON.stringify(requirementVersion.content),
+      '项目摘要：', JSON.stringify(summaries),
+    ].join('\n');
+
+    let sessionId: string;
+    try {
+      const session = await adapter.createSession({ title: `AI 影响推荐 ${analysisId.slice(0, 8)}` });
+      sessionId = session.id;
+      // The switch is read back: the session is only used when it demonstrably runs the proven read-only agent.
+      const switched = await adapter.setSessionAgent(session.id, READONLY_AGENT_ID);
+      if (switched.agent !== READONLY_AGENT_ID) {
+        return aiErrorOf('会话未能切换到已验证的只读 Agent');
+      }
+    } catch (error) {
+      return aiErrorOf(error instanceof OpenCodeError ? error.message : '无法创建分析会话');
+    }
+    const deadline = Date.now() + 90_000;
+    try {
+      const sent = await adapter.sendPrompt(sessionId, { text: prompt });
+      // The answer arrives through the message list; poll until an assistant reply lands after our prompt.
+      let answer: OpenCodeMessage | undefined;
+      while (Date.now() < deadline) {
+        await sleep(500);
+        const messages = await adapter.getMessages(sessionId);
+        answer = messages.find(row => row.type === 'assistant' && row.created >= sent.created);
+        if (answer !== undefined) break;
+      }
+      if (answer === undefined) return aiErrorOf('模型未在 90 秒内回答');
+      const parsed = parseAiRecommendation(
+        answer.text || answer.parts.filter(part => part.type === 'text').map(part => part.text).join('\n'),
+        new Set(projects.map(project => project.id)),
+      );
+      if (parsed.error !== undefined) return aiErrorOf(parsed.error);
+      const existing = new Set(
+        this.database().impactAnalyses.candidatesOf(analysisId).map(row => row.project_id));
+      const added: ImpactCandidateRecord[] = [];
+      for (const recommendation of parsed.recommendations) {
+        if (existing.has(recommendation.projectId)) continue;
+        added.push(this.database().impactAnalyses.addCandidate(analysisId, recommendation.projectId, [
+          recommendation.reason,
+          `置信度：${recommendation.confidence}`,
+          ...(recommendation.scope ? [`影响范围：${recommendation.scope}`] : []),
+        ], 'ai'));
+      }
+      return { added };
+    } catch (error) {
+      if (error instanceof OpenCodeError) return aiErrorOf(error.message);
+      throw error;
+    } finally {
+      await adapter.abort(sessionId).catch(() => undefined);
+    }
+  }
+
+  /** The project has no server that this process or another is running, or that may have been left behind. */  /** The project has no server that this process or another is running, or that may have been left behind. */
   private unoccupied(projectId: string): void {
     if (this.held.has(projectId)) throw new Refused('already_running');
     const record = this.database().opencodeServers.forProject(projectId);
@@ -493,7 +591,7 @@ const ONE_SESSION = '/api/projects/:id/opencode/sessions/:sessionId';
 const SESSION_ID = /^ses_[A-Za-z0-9]+$/;
 
 /** How a session route answers what went wrong. The server's `not_found` is a missing session, not an outage. */
-function sessionFailure(reply: FastifyReply, error: unknown) {
+export function sessionFailure(reply: FastifyReply, error: unknown) {
   if (error instanceof OpenCodeError && error.kind === 'not_found') {
     return reply.code(404).send({ error: 'No such session in this project', reason: 'not_found' });
   }

@@ -135,7 +135,7 @@ export function buildApp(options: { database?: WorkbenchDatabase; opencode?: Ope
   });
   registerRequirementRoutes(app, database);
   registerProjectSignalRoutes(app, database);
-  registerImpactRoutes(app, database);
+  registerImpactRoutes(app, database, () => opencode);
   registerOpenCodeRoutes(app, () => opencode);
   return app;
 }

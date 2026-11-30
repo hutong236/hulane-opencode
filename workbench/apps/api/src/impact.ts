@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { ImpactCandidateConflictError, RequirementNotFoundError, type WorkbenchDatabase } from '@hulane/workbench-database';
+import { sessionFailure, type OpenCodeServers } from './opencode.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VERSION = /^[1-9][0-9]{0,8}$/;
@@ -28,7 +29,9 @@ function failure(reply: FastifyReply, error: unknown) {
  * The response of every read carries `approved`, the gate any later execution path must respect: pending and
  * rejected candidates never trigger anything.
  */
-export function registerImpactRoutes(app: FastifyInstance, database: () => WorkbenchDatabase): void {
+export function registerImpactRoutes(
+  app: FastifyInstance, database: () => WorkbenchDatabase, servers: () => OpenCodeServers,
+): void {
   const BASE = '/api/requirements/:id/impact';
 
   const notFoundUnder = (reply: FastifyReply) => reply.code(404).send({ error: 'Impact analysis not found' });
@@ -142,6 +145,23 @@ export function registerImpactRoutes(app: FastifyInstance, database: () => Workb
         return { candidate, ...withApproved(database, request.params.analysisId) };
       } catch (error) { return failure(reply, error); }
     });
+
+  /** The optional AI recommendation. A failure degrades to the rule result; nothing here is automatic. */
+  app.post<{ Params: { id: string; analysisId: string } }>(`${BASE}/:analysisId/recommend`, async (request, reply) => {
+    if (!UUID.test(request.params.id) || !UUID.test(request.params.analysisId)) {
+      return reply.code(400).send({ error: 'Invalid requirement ID' });
+    }
+    try {
+      const result = await servers().recommendViaAi(request.params.id, request.params.analysisId);
+      const read = result.aiError === undefined
+        ? { ...(await servers().status ? {} : {}), }
+        : {};
+      void read;
+      const candidates = database().impactAnalyses.candidatesOf(request.params.analysisId);
+      const approved = database().impactAnalyses.approvedProjectIds(request.params.analysisId);
+      return { added: result.added, aiError: result.aiError ?? null, candidates, approved };
+    } catch (error) { return sessionFailure(reply, error); }
+  });
 
   app.delete<{ Params: { id: string; analysisId: string; candidateId: string } }>(
     `${BASE}/:analysisId/candidates/:candidateId`,

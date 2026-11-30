@@ -181,6 +181,13 @@ test('a candidate can be edited, added by hand, and removed', async ({ page }) =
   await page.getByRole('button', { name: '保存理由' }).click();
   await expect(page.getByText('人工确认：发布流水线受影响')).toBeVisible();
 
+  // The optional AI recommendation: this mock answers with an unusable payload, and the rule result stands.
+  api.state.autoAnswer = '我觉得影响很大，但说不出 JSON';
+  await page.getByRole('button', { name: '请求 AI 推荐候选项目' }).click();
+  await expect(page.getByText('AI 推荐不可用（规则结果不受影响）')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByLabel('候选 CMDB', { exact: true })).toBeVisible();
+  api.state.autoAnswer = null;
+
   // Add the other project by hand.
   // The same select interaction the diff view uses: click the wrapper, then the visible option in the list the
   // combobox names — not the hidden copy kept for assistive technology.
