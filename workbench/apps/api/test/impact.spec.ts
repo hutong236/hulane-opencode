@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync  } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { WorkbenchDatabase, type RequirementContent } from '@hulane/workbench-database';
+import { execFileSync } from 'node:child_process';
 import { buildApp } from '../src/app.js';
 import type { OpenCodeOptions } from '../src/opencode.js';
 import { fileURLToPath } from 'node:url';
@@ -22,7 +23,11 @@ function fixture(opencode: OpenCodeOptions = {}) {
   const temp = mkdtempSync(join(realpathSync(tmpdir()), 'wb-impact-api-'));
   const database = new WorkbenchDatabase({ dataDirectory: join(temp, 'data') });
   const app = buildApp({ database, opencode });
-  const cmdb = database.projects.create({ slug: 'cmdb', name: 'CMDB', repoRoot: '/tmp/cmdb' });
+  // A real, registered root: the managed-server tests start a server whose working directory is this project.
+  const cmdbRoot = join(temp, 'cmdb');
+  mkdirSync(cmdbRoot, { recursive: true });
+  execFileSync('git', ['-c', 'init.defaultBranch=main', 'init', '-q', cmdbRoot]);
+  const cmdb = database.projects.create({ slug: 'cmdb', name: 'CMDB', repoRoot: realpathSync(cmdbRoot) });
   database.projects.updateTags(cmdb.id, cmdb.revision, { capability: ['cmdb'], dependency: ['mysql'] });
   database.projectInterfaces.add({ projectId: cmdb.id, path: '/api/assets/*' });
   const watch = database.projects.create({ slug: 'monitoring', name: 'Monitoring', repoRoot: '/tmp/monitoring' });
