@@ -4,6 +4,8 @@ import { readRepositoryMetadata } from './repository-metadata.js';
 import { RepositoryRootError, validateRepositoryRoot } from './repository-root.js';
 import { readRepositoryStatus } from './repository-status.js';
 import { OpenCodeServers, registerOpenCodeRoutes, type OpenCodeOptions } from './opencode.js';
+import { registerImpactRoutes } from './impact.js';
+import { registerProjectSignalRoutes } from './project-signals.js';
 import { registerRequirementRoutes } from './requirements.js';
 
 /** The reason names a kind of problem and is safe to show. The path itself is never echoed. */
@@ -132,6 +134,8 @@ export function buildApp(options: { database?: WorkbenchDatabase; opencode?: Ope
     }
   });
   registerRequirementRoutes(app, database);
+  registerProjectSignalRoutes(app, database);
+  registerImpactRoutes(app, database);
   registerOpenCodeRoutes(app, () => opencode);
   return app;
 }
