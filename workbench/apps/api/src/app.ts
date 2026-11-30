@@ -3,6 +3,7 @@ import { WorkbenchDatabase } from '@hulane/workbench-database';
 import { readRepositoryMetadata } from './repository-metadata.js';
 import { RepositoryRootError, validateRepositoryRoot } from './repository-root.js';
 import { readRepositoryStatus } from './repository-status.js';
+import { registerHulaneRoutes, type HulaneOptions } from './hulane.js';
 import { OpenCodeServers, registerOpenCodeRoutes, type OpenCodeOptions } from './opencode.js';
 import { registerRequirementRoutes } from './requirements.js';
 
@@ -10,7 +11,9 @@ import { registerRequirementRoutes } from './requirements.js';
 const reasonOf = (error: unknown) => error instanceof RepositoryRootError ? error.reason : 'not_git_root';
 
 /** Build an application without opening a socket, so tests can use inject(). */
-export function buildApp(options: { database?: WorkbenchDatabase; opencode?: OpenCodeOptions } = {}) {
+export function buildApp(options: {
+  database?: WorkbenchDatabase; opencode?: OpenCodeOptions; hulane?: HulaneOptions;
+} = {}) {
   // A session's event stream is a connection the application's own lifecycle does not track, so ending the
   // application closes the connections itself instead of waiting for a reader that may never hang up.
   const app = Fastify({ logger: true, forceCloseConnections: true });
@@ -133,5 +136,6 @@ export function buildApp(options: { database?: WorkbenchDatabase; opencode?: Ope
   });
   registerRequirementRoutes(app, database);
   registerOpenCodeRoutes(app, () => opencode);
+  registerHulaneRoutes(app, database, options.hulane);
   return app;
 }
