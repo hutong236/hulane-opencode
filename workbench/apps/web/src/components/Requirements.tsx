@@ -3,6 +3,7 @@ import {
   Alert, Button, Card, Descriptions, Form, Input, Modal, Select, Space, Table, Tag, Typography,
 } from 'antd';
 import { ConfirmAction, DataTable } from './UiPrimitives';
+import { ImpactPanel } from './ImpactPanel';
 import { RequirementDiffView } from './RequirementDiffView';
 import { SafeMarkdown } from './SafeMarkdown';
 import {
@@ -34,6 +35,7 @@ interface RequirementFields {
   background: string;
   goal: string;
   scope: string;
+  environment: string;
   risk: string;
   acceptanceCriteria: { id: string; text: string }[];
   actor: string;
@@ -45,6 +47,7 @@ const contentOf = (fields: RequirementFields): RequirementContent => ({
   background: fields.background,
   goal: fields.goal,
   scope: fields.scope,
+  environment: fields.environment,
   risk: fields.risk,
   priority: fields.priority,
   acceptanceCriteria: fields.acceptanceCriteria,
@@ -74,6 +77,9 @@ function RequirementFormItems({ withKey }: { withKey: boolean }) {
     <Form.Item name="scope" label="范围" rules={[{ max: 20000, message: '范围最多 20000 个字符' }]}>
       <Input.TextArea rows={3} aria-label="范围" />
     </Form.Item>
+    <Form.Item name="environment" label="环境（部署依赖/接口）" rules={[
+      { max: 5000, message: '环境说明最多 5000 个字符' },
+    ]}><Input.TextArea rows={2} aria-label="环境" placeholder="例如：依赖 MySQL 8 与 Redis；调用 /api/assets" /></Form.Item>
     <Form.Item name="risk" label="风险" rules={[{ max: 5000, message: '风险最多 5000 个字符' }]}>
       <Input.TextArea rows={2} aria-label="风险" />
     </Form.Item>
@@ -114,6 +120,7 @@ export function Requirements() {
   const [state, setState] = useState<ListState>({ status: 'loading' });
   const [detail, setDetail] = useState<Requirement | null>(null);
   const [historyFor, setHistoryFor] = useState<Requirement | null>(null);
+  const [impactFor, setImpactFor] = useState<Requirement | null>(null);
   const [versions, setVersions] = useState<RequirementVersion[] | null>(null);
   const [viewedVersion, setViewedVersion] = useState<RequirementVersion | null>(null);
   // The comparison of two versions: the selection, the stored comparisons and the one on show.
@@ -237,6 +244,7 @@ export function Requirements() {
       goal: requirement.content.goal,
       scope: requirement.content.scope,
       risk: requirement.content.risk,
+      environment: requirement.content.environment ?? '',
       acceptanceCriteria: requirement.content.acceptanceCriteria.map(entry => ({ ...entry })),
       actor: '',
       summary: '',
@@ -265,9 +273,10 @@ export function Requirements() {
             render: (_, row) => PRIORITY_LABEL[row.content.priority] },
           { title: '当前版本', width: 90, render: (_, row) => `V${row.current_version}` },
           { title: '更新时间', dataIndex: 'updated_at', width: 190 },
-          { title: '操作', width: 170, render: (_, row) => <Space size="small">
+          { title: '操作', width: 260, render: (_, row) => <Space size="small">
             <Button size="small" onClick={() => openDetail(row)} aria-label="详情">详情</Button>
             <Button size="small" onClick={() => void openHistory(row)} aria-label="版本历史">版本历史</Button>
+            <Button size="small" onClick={() => setImpactFor(row)} aria-label={`影响分析 ${row.requirement_key}`}>影响分析</Button>
           </Space> },
         ]} />
     </>}
@@ -320,6 +329,7 @@ export function Requirements() {
               })), updated => setDetail(updated))} />)}
           <Button size="small" loading={busy} onClick={() => openEdit(detail)} aria-label="保存修订">保存修订</Button>
           <Button size="small" onClick={() => void openHistory(detail)} aria-label="版本历史">版本历史</Button>
+          <Button size="small" onClick={() => setImpactFor(detail)} aria-label={`影响分析 ${detail.requirement_key}`}>影响分析</Button>
         </Space>
         <Descriptions column={1} size="small">
           <Descriptions.Item label="背景"><SafeMarkdown text={detail.content.background} /></Descriptions.Item>
@@ -338,6 +348,7 @@ export function Requirements() {
       </>}
     </Modal>
 
+    {impactFor && <ImpactPanel requirement={impactFor} open onClose={() => setImpactFor(null)} />}
     <Modal title={historyFor ? `${historyFor.requirement_key} 的版本历史` : ''} open={historyFor !== null}
       onCancel={closeHistory} footer={null} width={860}>
       {formError && historyFor && !editOpen && !createOpen && <Alert type="error" showIcon message="操作失败"

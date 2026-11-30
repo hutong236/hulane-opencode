@@ -240,6 +240,8 @@ export interface RequirementContent {
   background: string;
   goal: string;
   scope: string;
+  /** 部署环境与依赖：影响分析规则的静态输入。缺省表示未填。 */
+  environment?: string;
   acceptanceCriteria: RequirementAcceptanceCriterion[];
   priority: RequirementPriority;
   risk: string;
@@ -979,4 +981,251 @@ export async function streamSessionEvents(
   } finally {
     void reader.cancel().catch(() => undefined);
   }
+}
+
+/** One JSON write to the impact or signal routes, with its failure mapping. */
+async function postJson<T>(path: string, method: 'POST' | 'PUT' | 'PATCH', body: unknown, decode: (value: unknown) => T,
+  signal?: AbortSignal): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method, signal, cache: 'no-store',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new ApiError('无法连接本地 API，请确认服务已启动');
+  }
+  if (response.status === 204) return undefined as T;
+  if (!response.ok) {
+    let described = '';
+    try {
+      const payload = (await response.json()) as { error?: unknown } | null;
+      if (typeof payload?.error === 'string') described = payload.error;
+    } catch { /* the failure is the status */ }
+    if (described) throw new ApiError(described, response.status);
+    throw new ApiError(`API 请求失败：HTTP ${response.status}`, response.status);
+  }
+  try { return decode(await response.json()); }
+  catch (error) {
+    if (error instanceof ApiError) throw error;
+    throw new ApiError('API 返回的数据结构不正确', response.status);
+  }
+}
+
+/** The impact routes of one requirement. A path that is not an API path never leaves the page. */
+function impactPath(requirementId: string, rest = ''): string {
+  if (!PROJECT_ID.test(requirementId)) throw new ApiError('需求 ID 无效', 400);
+  return `/api/requirements/${requirementId}/impact${rest}`;
+}
+
+/* ------------------------- WB-007 impact analysis -------------------------- */
+
+export interface ProjectTags {
+  capability: string[];
+  dependency: string[];
+}
+export interface ProjectInterfaceView {
+  id: string;
+  path: string;
+  description: string;
+}
+export interface ImpactEvidenceView {
+  kind: 'capability' | 'dependency' | 'interface' | 'name';
+  value: string;
+  pointer: string;
+}
+export interface ImpactAnalysisView {
+  id: string;
+  requirement_id: string;
+  requirement_version_id: string;
+  created_at: string;
+  updated_at: string;
+}
+export interface ImpactCandidateView {
+  id: string;
+  analysis_id: string;
+  project_id: string;
+  project_slug: string;
+  project_name: string;
+  source: 'rule' | 'ai' | 'manual';
+  status: 'pending' | 'approved' | 'rejected';
+  reasons: string[];
+  revision: number;
+}
+/** The gate: only the projects whose candidate a person approved may ever be triggered. */
+export interface ImpactRead {
+  analysis: ImpactAnalysisView;
+  candidates: ImpactCandidateView[];
+  approved: string[];
+}
+export interface ImpactAnalysisSummary {
+  id: string;
+  requirement_id: string;
+  created_at: string;
+}
+export interface RecordedImpact {
+  id: string;
+  requirement_id: string;
+  requirement_version_id: string;
+  created_at: string;
+}
+
+const stringsOf = (value: unknown, field: string): string[] => {
+  if (!Array.isArray(value) || value.some(item => typeof item !== 'string')) {
+    throw new Error(`Invalid ${field}`);
+  }
+  return value as string[];
+};
+
+export function decodeProjectTags(value: unknown): ProjectTags {
+  if (!value || typeof value !== 'object') throw new Error('Invalid tags');
+  const row = value as Record<string, unknown>;
+  return { capability: stringsOf(row.capability, 'tags'), dependency: stringsOf(row.dependency, 'tags') };
+}
+export function decodeInterface(value: unknown): ProjectInterfaceView {
+  if (!value || typeof value !== 'object') throw new Error('Invalid interface');
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || typeof row.path !== 'string' || row.path.length < 2 ||
+      !(row.description === undefined || typeof row.description === 'string')) {
+    throw new Error('Invalid interface');
+  }
+  return { id: row.id, path: row.path, description: typeof row.description === 'string' ? row.description : '' };
+}
+function decodeAnalysis(value: unknown): ImpactAnalysisView {
+  if (!value || typeof value !== 'object') throw new Error('Invalid analysis');
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || typeof row.requirement_id !== 'string' ||
+      typeof row.requirement_version_id !== 'string' ||
+      typeof row.created_at !== 'string' || typeof row.updated_at !== 'string') {
+    throw new Error('Invalid analysis');
+  }
+  return {
+    id: row.id, requirement_id: row.requirement_id, requirement_version_id: row.requirement_version_id,
+    created_at: row.created_at, updated_at: row.updated_at,
+  };
+}
+function decodeCandidate(value: unknown): ImpactCandidateView {
+  if (!value || typeof value !== 'object') throw new Error('Invalid candidate');
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || typeof row.analysis_id !== 'string' || typeof row.project_id !== 'string' ||
+      typeof row.project_slug !== 'string' || typeof row.project_name !== 'string' ||
+      !['rule', 'ai', 'manual'].includes(row.source as string) ||
+      !['pending', 'approved', 'rejected'].includes(row.status as string) ||
+      !Array.isArray(row.reasons) || row.reasons.some(reason => typeof reason !== 'string') ||
+      typeof row.revision !== 'number') {
+    throw new Error('Invalid candidate');
+  }
+  return {
+    id: row.id, analysis_id: row.analysis_id, project_id: row.project_id, project_slug: row.project_slug,
+    project_name: row.project_name, source: row.source as ImpactCandidateView['source'],
+    status: row.status as ImpactCandidateView['status'], reasons: row.reasons as string[], revision: row.revision,
+  };
+}
+function decodeImpactRead(value: unknown): ImpactRead {
+  if (!value || typeof value !== 'object') throw new Error('Invalid impact read');
+  const row = value as Record<string, unknown>;
+  if (!(row.analysis && typeof row.analysis === 'object') || !Array.isArray(row.candidates) ||
+      !Array.isArray(row.approved) || row.approved.some(item => typeof item !== 'string')) {
+    throw new Error('Invalid impact read');
+  }
+  return {
+    analysis: decodeAnalysis(row.analysis),
+    candidates: row.candidates.map(decodeCandidate),
+    approved: row.approved as string[],
+  };
+}
+
+export function getProjectTags(id: string, signal?: AbortSignal): Promise<ProjectTags> {
+  return requestJson(`/api/projects/${id}/tags`, decodeProjectTags, signal);
+}
+export function putProjectTags(
+  id: string, input: { capability: string[]; dependency: string[]; expectedRevision: number }, signal?: AbortSignal,
+): Promise<ProjectTags> {
+  return postJson(`/api/projects/${id}/tags`, 'PUT', input, decodeProjectTags, signal);
+}
+export function getProjectInterfaces(id: string, signal?: AbortSignal): Promise<ProjectInterfaceView[]> {
+  return requestJson(`/api/projects/${id}/interfaces`, (value) => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { interfaces?: unknown }).interfaces)) {
+      throw new Error('Invalid interfaces');
+    }
+    return ((value as { interfaces: unknown[] }).interfaces).map(decodeInterface);
+  }, signal);
+}
+export function addProjectInterface(
+  id: string, input: { path: string; description?: string }, signal?: AbortSignal,
+): Promise<ProjectInterfaceView> {
+  return postJson(`/api/projects/${id}/interfaces`, 'POST', input, decodeInterface, signal);
+}
+export async function removeProjectInterface(id: string, interfaceId: string, signal?: AbortSignal): Promise<void> {
+  const path = `/api/projects/${id}/interfaces`;
+  const response = await fetch(`${path}/${interfaceId}`, { method: 'DELETE', signal, cache: 'no-store' }).catch(() => null);
+  if (response === null || (response.status !== 204 && response.status !== 404)) {
+    throw new ApiError('删除接口路径失败，请重试', response?.status ?? 0);
+  }
+}
+
+export function analyzeImpact(requirementId: string, signal?: AbortSignal): Promise<ImpactRead & { created: boolean }> {
+  return postJson(impactPath(requirementId, ''), 'POST', {}, (value) => {
+    if (!value || typeof value !== 'object' || typeof (value as { created?: unknown }).created !== 'boolean') {
+      throw new Error('Invalid impact analysis');
+    }
+    return { ...decodeImpactRead(value), created: (value as { created: boolean }).created };
+  }, signal);
+}
+export function getImpactAnalyses(requirementId: string, signal?: AbortSignal): Promise<RecordedImpact[]> {
+  return requestJson(impactPath(requirementId, ''), (value) => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { analyses?: unknown }).analyses)) {
+      throw new Error('Invalid impact analyses');
+    }
+    return ((value as { analyses: unknown[] }).analyses).map((item) => {
+      if (!item || typeof item !== 'object') throw new Error('Invalid impact analyses');
+      const row = item as Record<string, unknown>;
+      if (typeof row.id !== 'string' || typeof row.requirement_id !== 'string' ||
+          typeof row.requirement_version_id !== 'string' || typeof row.created_at !== 'string') {
+        throw new Error('Invalid impact analyses');
+      }
+      return {
+        id: row.id, requirement_id: row.requirement_id, requirement_version_id: row.requirement_version_id,
+        created_at: row.created_at,
+      };
+    });
+  }, signal);
+}
+export function getImpactRead(requirementId: string, analysisId: string, signal?: AbortSignal): Promise<ImpactRead> {
+  return requestJson(impactPath(requirementId, `/${analysisId}`), decodeImpactRead, signal);
+}
+export function addImpactCandidate(
+  requirementId: string, analysisId: string, projectId: string, reasons: string[] = [], signal?: AbortSignal,
+): Promise<ImpactCandidateView> {
+  return postJson(impactPath(requirementId, `/${analysisId}/candidates`), 'POST',
+    { projectId, reasons }, decodeCandidate, signal);
+}
+export async function removeImpactCandidate(
+  requirementId: string, analysisId: string, candidateId: string, signal?: AbortSignal,
+): Promise<void> {
+  const response = await fetch(`${impactPath(requirementId, `/${analysisId}/candidates`)}/${candidateId}`, {
+    method: 'DELETE', signal, cache: 'no-store',
+  }).catch(() => null);
+  if (response === null || (response.status !== 204 && response.status !== 404)) {
+    throw new ApiError('移除候选失败，请重试', response?.status ?? 0);
+  }
+}
+/** A review change: status and/or reasons, against the revision the reader saw. A stale one is 409. */
+export function patchImpactCandidate(
+  requirementId: string, analysisId: string, candidateId: string,
+  input: { expectedRevision: number; status?: 'pending' | 'approved' | 'rejected'; reasons?: string[] },
+  signal?: AbortSignal,
+): Promise<{ candidate: ImpactCandidateView; approved: string[] }> {
+  return postJson(`${impactPath(requirementId, `/${analysisId}/candidates`)}/${candidateId}`, 'PATCH',
+    input, (value) => {
+      if (!value || typeof value !== 'object' || !Array.isArray((value as { approved?: unknown }).approved)) {
+        throw new Error('Invalid impact patch');
+      }
+      return {
+        candidate: decodeCandidate((value as { candidate: unknown }).candidate),
+        approved: (value as { approved: string[] }).approved,
+      };
+    }, signal);
 }
