@@ -100,8 +100,10 @@ jobs:
 
   platform-install-smoke:
     # macos-15 = Apple Silicon M1 arm64; ubuntu-24.04-arm = Linux aarch64
+    # 30 minutes: the timeout clock starts at job creation, and GitHub's arm64
+    # capacity queues can hold a macos-15 job for 15+ minutes before any step runs.
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
