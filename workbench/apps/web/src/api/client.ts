@@ -657,3 +657,326 @@ export async function compareRequirementVersions(
     throw malformed();
   }
 }
+
+/* -------------------------------- OpenCode --------------------------------- */
+
+const PROJECT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SESSION_ID = /^ses_[A-Za-z0-9]{2,120}$/;
+
+/** How the API says the project's OpenCode server is. After `running` come the ways it ended, then the failures. */
+export type OpenCodeServerState = string;
+export interface OpenCodeServerRecord {
+  id: string;
+  project_id: string;
+  kind: 'managed' | 'attached';
+  directory: string;
+  base_url: string | null;
+  pid: number | null;
+  version: string | null;
+  state: OpenCodeServerState;
+  readonly_agent: boolean;
+  started_at: string | null;
+  ended_at: string | null;
+}
+export interface OpenCodeServerStatus {
+  server: OpenCodeServerRecord | null;
+  /** Whether this Workbench process can stop the server and give a session a task. */
+  held: boolean;
+}
+/** A session of the project's server. `agent` is null until one was switched to the session. */
+export interface OpenCodeSessionView {
+  id: string;
+  title: string;
+  agent: string | null;
+  created: number;
+  updated: number;
+}
+export type OpenCodeMessagePart =
+  | { type: 'text' | 'reasoning'; text: string }
+  | { type: 'tool'; name: string; status: string; error: string | null };
+export interface OpenCodeMessageView {
+  id: string;
+  type: string;
+  created: number;
+  text: string;
+  parts: OpenCodeMessagePart[];
+  agent: string | null;
+  model: string | null;
+  outcome: string | null;
+  error: string | null;
+  changed: boolean;
+}
+export interface OpenCodePermissionView {
+  id: string;
+  action: string;
+  resources: string[];
+}
+
+/** What the Workbench remembers of a project's sessions while no server is running. */
+export interface RecordedSession {
+  session_id: string;
+  title: string;
+  created_at: string;
+  last_seen_at: string;
+  on_server: boolean;
+}
+
+function decodeServerRecord(value: unknown): OpenCodeServerRecord {
+  if (!value || typeof value !== 'object') throw new Error('Invalid server record');
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || typeof row.project_id !== 'string' ||
+      (row.kind !== 'managed' && row.kind !== 'attached') || typeof row.directory !== 'string' ||
+      !(typeof row.base_url === 'string' || row.base_url === null) ||
+      !(typeof row.pid === 'number' || row.pid === null) ||
+      !(typeof row.version === 'string' || row.version === null) ||
+      // A state the page does not know is shown as what it is; a newer API must not fail the whole panel.
+      typeof row.state !== 'string' || !row.state ||
+      typeof row.readonly_agent !== 'boolean' ||
+      !(typeof row.started_at === 'string' || row.started_at === null) ||
+      !(typeof row.ended_at === 'string' || row.ended_at === null)) {
+    throw new Error('Invalid server record');
+  }
+  return {
+    id: row.id, project_id: row.project_id, kind: row.kind, directory: row.directory, base_url: row.base_url,
+    pid: row.pid, version: row.version, state: row.state, readonly_agent: row.readonly_agent,
+    started_at: row.started_at, ended_at: row.ended_at,
+  };
+}
+function decodeServerStatus(value: unknown): OpenCodeServerStatus {
+  if (!value || typeof value !== 'object') throw new Error('Invalid server status');
+  const row = value as Record<string, unknown>;
+  if (typeof row.held !== 'boolean' || !(row.server === null || typeof row.server === 'object')) {
+    throw new Error('Invalid server status');
+  }
+  return { server: row.server === null ? null : decodeServerRecord(row.server), held: row.held };
+}
+function decodeSession(value: unknown): OpenCodeSessionView {
+  if (!value || typeof value !== 'object') throw new Error('Invalid session');
+  const row = value as Record<string, unknown>;
+  // A session the server itself made can come without a title, as the adapter also reads it.
+  if (typeof row.id !== 'string' || !SESSION_ID.test(row.id) ||
+      !(row.title === undefined || typeof row.title === 'string') ||
+      !(row.agent === null || typeof row.agent === 'string') ||
+      typeof row.created !== 'number' || typeof row.updated !== 'number') {
+    throw new Error('Invalid session');
+  }
+  return {
+    id: row.id, title: row.title ?? '', agent: row.agent ?? null, created: row.created, updated: row.updated,
+  };
+}
+function decodePart(value: unknown): OpenCodeMessagePart | null {
+  if (!value || typeof value !== 'object') return null;
+  const row = value as Record<string, unknown>;
+  if (row.type === 'text' || row.type === 'reasoning') {
+    return typeof row.text === 'string' ? { type: row.type, text: row.text } : null;
+  }
+  if (row.type !== 'tool' || typeof row.name !== 'string') return null;
+  return {
+    type: 'tool', name: row.name,
+    status: typeof row.status === 'string' ? row.status : 'pending',
+    error: typeof row.error === 'string' ? row.error : null,
+  };
+}
+function decodeMessage(value: unknown): OpenCodeMessageView {
+  if (!value || typeof value !== 'object') throw new Error('Invalid message');
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || !row.id || typeof row.type !== 'string' || typeof row.created !== 'number' ||
+      typeof row.text !== 'string' || !Array.isArray(row.parts) ||
+      !(row.agent === null || typeof row.agent === 'string') ||
+      !(row.model === null || typeof row.model === 'string') ||
+      !(row.outcome === null || typeof row.outcome === 'string') ||
+      !(row.error === null || typeof row.error === 'string') || typeof row.changed !== 'boolean') {
+    throw new Error('Invalid message');
+  }
+  const parts: OpenCodeMessagePart[] = [];
+  for (const item of row.parts) {
+    const part = decodePart(item);
+    // A part of a type the page does not know is left out, not the whole message.
+    if (part) parts.push(part);
+  }
+  return {
+    id: row.id, type: row.type, created: row.created, text: row.text, parts, agent: row.agent,
+    model: row.model, outcome: row.outcome, error: row.error, changed: row.changed,
+  };
+}
+function decodePermission(value: unknown): OpenCodePermissionView {
+  if (!value || typeof value !== 'object') throw new Error('Invalid permission');
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || !row.id || typeof row.action !== 'string' || !Array.isArray(row.resources) ||
+      row.resources.some(resource => typeof resource !== 'string')) {
+    throw new Error('Invalid permission');
+  }
+  return { id: row.id, action: row.action, resources: row.resources as string[] };
+}
+function decodeRecorded(value: unknown): RecordedSession {
+  if (!value || typeof value !== 'object') throw new Error('Invalid recorded session');
+  const row = value as Record<string, unknown>;
+  if (typeof row.session_id !== 'string' || typeof row.title !== 'string' || typeof row.created_at !== 'string' ||
+      typeof row.last_seen_at !== 'string' || typeof row.on_server !== 'boolean') {
+    throw new Error('Invalid recorded session');
+  }
+  return {
+    session_id: row.session_id, title: row.title, created_at: row.created_at,
+    last_seen_at: row.last_seen_at, on_server: row.on_server,
+  };
+}
+
+/** Reads one JSON answer of the OpenCode routes, turning its reason into the message the page shows. */
+async function opencodeJson<T>(path: string, decode: (value: unknown) => T, init: RequestInit & { signal?: AbortSignal } = {}): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      ...init, cache: 'no-store', headers: { Accept: 'application/json', ...(init.body ? { 'Content-Type': 'application/json' } : {}) },
+    });
+  } catch (error) {
+    if (init.signal?.aborted) throw error;
+    throw new ApiError('无法连接本地 API，请确认服务已启动');
+  }
+  if (response.ok) {
+    // 204 answers with nothing, and a reader of nothing is not a failure of the request.
+    if (response.status === 204) return undefined as T;
+    let json: unknown;
+    try { json = await response.json(); }
+    catch { throw new ApiError('API 返回无效 JSON', response.status); }
+    try { return decode(json); }
+    catch (error) {
+      if (error instanceof ApiError) throw error;
+      throw new ApiError('API 返回的数据结构不正确', response.status);
+    }
+  }
+  let reason = '';
+  let described = '';
+  try {
+    const payload = (await response.json()) as { reason?: unknown; error?: unknown } | null;
+    if (typeof payload?.reason === 'string') reason = payload.reason;
+    if (typeof payload?.error === 'string') described = payload.error;
+  } catch { /* the failure is the status */ }
+  if (response.status === 404 && (reason === 'not_found' || path.includes('/sessions/'))) {
+    throw new ApiError('该项目没有这样的会话', 404);
+  }
+  if (response.status === 409 && reason === 'no_server') throw new ApiError('该项目没有正在使用的工作台 OpenCode 服务', 409);
+  if (response.status === 409 && reason === 'not_readonly') throw new ApiError('该会话未运行经验证的只读 Agent，不派发任务', 409);
+  if (described) throw new ApiError(described, response.status);
+  throw new ApiError(`API 请求失败：HTTP ${response.status}`, response.status);
+}
+
+function projectPath(projectId: string, rest = ''): string {
+  if (!PROJECT_ID.test(projectId)) throw new ApiError('项目 ID 无效', 400);
+  return `/api/projects/${projectId}/opencode${rest}`;
+}
+
+export function getOpenCodeServer(projectId: string, signal?: AbortSignal): Promise<OpenCodeServerStatus> {
+  return opencodeJson(projectPath(projectId, '/server'), decodeServerStatus, { signal });
+}
+export function startOpenCodeServer(projectId: string, signal?: AbortSignal): Promise<OpenCodeServerStatus> {
+  return opencodeJson(projectPath(projectId, '/server'), value => {
+    if (!value || typeof value !== 'object' || !(value as { server?: unknown }).server) {
+      throw new Error('Invalid server record');
+    }
+    return { server: decodeServerRecord((value as { server: unknown }).server), held: true };
+  }, { method: 'POST', body: JSON.stringify({ mode: 'managed' }), signal });
+}
+export function stopOpenCodeServer(projectId: string, signal?: AbortSignal): Promise<{ result: string; server: OpenCodeServerRecord | null }> {
+  return opencodeJson(projectPath(projectId, '/server'), value => {
+    if (!value || typeof value !== 'object') throw new Error('Invalid stop result');
+    const row = value as { result?: unknown; server?: unknown };
+    if (typeof row.result !== 'string' || !(row.server === null || typeof row.server === 'object')) {
+      throw new Error('Invalid stop result');
+    }
+    return { result: row.result, server: row.server === null ? null : decodeServerRecord(row.server) };
+  }, { method: 'DELETE', signal });
+}
+export function listOpenCodeSessions(projectId: string, signal?: AbortSignal): Promise<{ sessions: OpenCodeSessionView[]; recorded: RecordedSession[] }> {
+  return opencodeJson(projectPath(projectId, '/sessions'), value => {
+    if (!value || typeof value !== 'object') throw new Error('Invalid session list');
+    const row = value as { sessions?: unknown; recorded?: unknown };
+    if (!Array.isArray(row.sessions) || !Array.isArray(row.recorded)) throw new Error('Invalid session list');
+    return { sessions: row.sessions.map(decodeSession), recorded: row.recorded.map(decodeRecorded) };
+  }, { signal });
+}
+export function createOpenCodeSession(projectId: string, title: string, signal?: AbortSignal): Promise<OpenCodeSessionView> {
+  return opencodeJson(projectPath(projectId, '/sessions'), value => {
+    if (!value || typeof value !== 'object' || !(value as { session?: unknown }).session) throw new Error('Invalid session');
+    return decodeSession((value as { session: unknown }).session);
+  }, { method: 'POST', body: JSON.stringify({ title }), signal });
+}
+function sessionPath(projectId: string, sessionId: string, rest = ''): string {
+  if (!SESSION_ID.test(sessionId)) throw new ApiError('会话 ID 无效', 400);
+  return projectPath(projectId, `/sessions/${sessionId}${rest}`);
+}
+export function getOpenCodeMessages(projectId: string, sessionId: string, signal?: AbortSignal): Promise<OpenCodeMessageView[]> {
+  return opencodeJson(sessionPath(projectId, sessionId, '/messages'), value => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { messages?: unknown }).messages)) {
+      throw new Error('Invalid message list');
+    }
+    return ((value as { messages: unknown[] }).messages).map(decodeMessage);
+  }, { signal });
+}
+/** The text is queued; the answer arrives later through the events of the session. */
+export function sendOpenCodePrompt(projectId: string, sessionId: string, text: string, signal?: AbortSignal): Promise<void> {
+  return opencodeJson(sessionPath(projectId, sessionId, '/prompt'), () => undefined,
+    { method: 'POST', body: JSON.stringify({ text }), signal });
+}
+export function abortOpenCodeSession(projectId: string, sessionId: string, signal?: AbortSignal): Promise<{ interrupted: boolean }> {
+  return opencodeJson(sessionPath(projectId, sessionId, '/abort'), value => {
+    if (!value || typeof value !== 'object' || typeof (value as { interrupted?: unknown }).interrupted !== 'boolean') {
+      throw new Error('Invalid abort result');
+    }
+    return { interrupted: (value as { interrupted: boolean }).interrupted };
+  }, { method: 'POST', signal });
+}
+export function getOpenCodePermissions(projectId: string, sessionId: string, signal?: AbortSignal): Promise<OpenCodePermissionView[]> {
+  return opencodeJson(sessionPath(projectId, sessionId, '/permissions'), value => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { permissions?: unknown }).permissions)) {
+      throw new Error('Invalid permission list');
+    }
+    return ((value as { permissions: unknown[] }).permissions).map(decodePermission);
+  }, { signal });
+}
+export function replyOpenCodePermission(
+  projectId: string, sessionId: string, requestID: string, decision: 'allow' | 'reject', signal?: AbortSignal,
+): Promise<void> {
+  if (!/^[\w-]{1,128}$/.test(requestID)) throw new ApiError('权限请求 ID 无效', 400);
+  if (decision !== 'allow' && decision !== 'reject') throw new ApiError('权限请求只能允许或拒绝', 400);
+  return opencodeJson(sessionPath(projectId, sessionId, `/permissions/${requestID}/reply`), () => undefined,
+    { method: 'POST', body: JSON.stringify({ decision }), signal });
+}
+
+/** One event of the session's stream, as the page reads it: its type and its parts. */
+export interface SessionEvent { type: string; [field: string]: unknown }
+
+/**
+ * Reads the events of one session until the signal is aborted or the stream ends. The head arrives before the first
+ * event, so a reader that waits for the answer and a stream that waits for something to tell do not hold each other.
+ */
+export async function streamSessionEvents(
+  projectId: string, sessionId: string, onEvent: (event: SessionEvent) => void, signal: AbortSignal,
+): Promise<void> {
+  const response = await fetch(sessionPath(projectId, sessionId, '/events'), { signal, cache: 'no-store' });
+  if (!response.ok || !(response.headers.get('content-type') ?? '').includes('text/event-stream')) {
+    throw new ApiError('无法打开会话事件流', response.status);
+  }
+  if (!response.body) throw new ApiError('会话事件流为空', response.status);
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let at;
+      while ((at = buffer.indexOf('\n\n')) >= 0) {
+        const frame = buffer.slice(0, at);
+        buffer = buffer.slice(at + 2);
+        for (const line of frame.split('\n')) {
+          if (!line.startsWith('data:')) continue;
+          try { onEvent(JSON.parse(line.slice(5))); }
+          catch { /* a frame that is not an event is skipped, not the stream */ }
+        }
+      }
+    }
+  } finally {
+    void reader.cancel().catch(() => undefined);
+  }
+}
