@@ -63,6 +63,8 @@ export interface MockOpenCode {
   permissions: Map<string, PermissionRow>;
   /** When `malformed`, a message list answers an entry that is not a message. */
   messageShape: 'ok' | 'malformed';
+  /** When set, the session list answers one entry that is not a session, bound to this directory. */
+  brokenListedSession: Record<string, unknown> | null;
   /** Adds what the model answered, as an assistant message with its parts. */
   answer(sessionID: string, answer?: Answer): void;
   /** Notes how a run ended, as an `idle` message. */

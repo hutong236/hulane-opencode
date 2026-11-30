@@ -105,7 +105,11 @@ export interface OpenCodeAdapter {
   createSession(input: { title: string }): Promise<OpenCodeSession>;
   /** The session, or null when there is none or it belongs to another project. */
   getSession(id: string): Promise<OpenCodeSession | null>;
-  /** The sessions of this project, in the order the server lists them, which is the newest first. */
+  /**
+   * The sessions of this project, in the order the server lists them, which is the newest first. The server lists
+   * the sessions of every directory together; one of another project that this adapter cannot read is skipped, and
+   * one of this project that it cannot read is a failure.
+   */
   listSessions(): Promise<OpenCodeSession[]>;
   /**
    * Switches the agent the session runs, and gives the session out only when it says it runs that agent now. The
@@ -243,9 +247,14 @@ export class OpenCodeHttpAdapter implements OpenCodeAdapter {
       if (!Array.isArray(value)) return null;
       const list: OpenCodeSession[] = [];
       for (const item of value) {
-        // An entry that is not a session is not passed over: it may be one of this project's.
-        const session = mustBeSession(readSession(item));
-        if (session.directory === this.directory) list.push(session);
+        const session = readSession(item);
+        if (session) {
+          if (session.directory === this.directory) list.push(session);
+          continue;
+        }
+        // An entry that does not decode is another project's to skip, or this project's to fail on.
+        const directory = (item as { location?: { directory?: unknown } } | null)?.location?.directory;
+        if (directory === this.directory) mustBeSession(session);
       }
       return list;
     });
@@ -527,14 +536,15 @@ function readSession(value: unknown): OpenCodeSession | null {
   const time = row.time as { created?: unknown; updated?: unknown } | undefined;
   const created = time?.created;
   const updated = time?.updated;
-  if (typeof row.id !== 'string' || !SESSION_ID.test(row.id) || typeof row.title !== 'string' ||
+  // A session the server itself made can come without a title; read on a real server's list on 2026-11-30.
+  if (typeof row.id !== 'string' || !SESSION_ID.test(row.id) ||
       typeof location?.directory !== 'string' || typeof row.projectID !== 'string' ||
       !Number.isSafeInteger(created) || !Number.isSafeInteger(updated)) {
     return null;
   }
   return {
-    id: row.id, title: row.title, directory: location.directory, projectID: row.projectID,
-    created: created as number, updated: updated as number,
+    id: row.id, title: typeof row.title === 'string' ? row.title : '', directory: location.directory,
+    projectID: row.projectID, created: created as number, updated: updated as number,
     agent: typeof row.agent === 'string' ? row.agent : null,
   };
 }

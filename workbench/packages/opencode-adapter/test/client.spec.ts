@@ -154,6 +154,28 @@ test('the agent a session runs is switched, and the session is given out only wh
   } finally { await server.close(); }
 });
 
+test('a session the server itself made, without a title, is listed, and a broken entry is judged by its directory',
+  async () => {
+    const { server, adapter } = await fixture();
+    try {
+      // A session the server itself made can come without a title (read on a real server's own list, 2026-11-30).
+      const bare = { ...server.sessions.values().next().value as object };
+      void bare;
+      await adapter().createSession({ title: 'first' });
+      const theirs = await adapter(TWO).createSession({ title: 'theirs' });
+      delete (server.sessions.get(theirs.id) as { title?: string }).title;
+      assert.deepEqual((await adapter(TWO).listSessions()).map(session => [session.id, session.title]),
+        [[theirs.id, '']]);
+
+      // An entry of another project that is not a session is skipped: it is not this project's to judge.
+      server.brokenListedSession = { id: 'not-a-session', projectID: 'x', location: { directory: TWO } };
+      assert.deepEqual((await adapter().listSessions()).map(session => session.title), ['first']);
+      // One of this project that is not a session is a failure, not an empty list.
+      server.brokenListedSession = { id: 'not-a-session', projectID: 'x', location: { directory: ONE } };
+      await assert.rejects(adapter().listSessions(), (error: unknown) => kindOf(error) === 'protocol');
+    } finally { await server.close(); }
+  });
+
 test('the sessions of the project are listed as the server lists them, and none of another project', async () => {
   const { server, adapter } = await fixture();
   try {

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Card, Empty, Form, Input, Modal, Space, Table, Typography } from 'antd';
 import { ConfirmAction } from './UiPrimitives';
+import { OpenCodePanel } from './OpenCodePanel';
 import {
   ApiError, getProjectStatus, getProjects, registerProject, renameProject, unregisterProject,
   type ProjectGitStatus, type RegisteredProject,
@@ -57,6 +58,8 @@ export function ProjectList() {
   const [renamePending, setRenamePending] = useState(false);
   const [renameError, setRenameError] = useState('');
   const [renameForm] = Form.useForm<RenameFields>();
+  // The project whose OpenCode sessions are open. One panel at a time.
+  const [sessionProject, setSessionProject] = useState<RegisteredProject | null>(null);
   const mounted = useRef(true);
   const pending = useRef<AbortController | null>(null);
   const unregisterPending = useRef<AbortController | null>(null);
@@ -212,8 +215,10 @@ export function ProjectList() {
                   </Typography.Text>
                 </div> },
               { title: '实时 Git 状态', key: 'git-health', width: 220, render: (_: unknown, item: RegisteredProject) => <ProjectHealth key={item.id} id={item.id} /> },
-              { title: '操作', key: 'actions', width: 180, render: (_: unknown, item: RegisteredProject) => <Space size="small">
+              { title: '操作', key: 'actions', width: 230, render: (_: unknown, item: RegisteredProject) => <Space size="small">
                   <Button size="small" disabled={busy} onClick={() => openRename(item)}>重命名</Button>
+                  <Button size="small" aria-label={`打开 ${item.name} 的 OpenCode 会话`} disabled={busy}
+                    onClick={() => setSessionProject(item)}>会话</Button>
                   <ConfirmAction label="取消登记" size="small" danger loading={unregistering === item.id} disabled={busy}
                     title={`确认取消登记「${item.name}」？`} okText="确认取消登记" cancelText="保留登记"
                     description={`只会移除工作台中的登记记录，不会删除本地仓库文件、分支或未提交的修改。\n仓库目录：${item.repo_root}`}
@@ -238,5 +243,6 @@ export function ProjectList() {
         {renameError && <Alert type="error" showIcon message="重命名失败" description={renameError} />}
       </Form>
     </Modal>}
+    {sessionProject && <OpenCodePanel project={sessionProject} open onClose={() => setSessionProject(null)} />}
   </Space>;
 }

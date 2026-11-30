@@ -121,6 +121,8 @@ export async function startMockOpenCode(options = {}) {
     permissions: new Map(),
     /** When `malformed`, a message list answers an entry that is not a message. */
     messageShape: 'ok',
+    /** When set, the session list answers one entry that is not a session, bound to this directory. */
+    brokenListedSession: null,
     emit: () => undefined,
     close: async () => undefined,
   };
@@ -244,7 +246,9 @@ export async function startMockOpenCode(options = {}) {
     }
     if (path === '/api/session' && method === 'GET') {
       // The real server lists sessions of every directory together, the newest first.
-      return json(response, 200, { data: [...state.sessions.values()].reverse(), cursor: { previous: 'ses_older', next: null } });
+      const listed = [...state.sessions.values()].reverse();
+      if (state.brokenListedSession) listed.push(state.brokenListedSession);
+      return json(response, 200, { data: listed, cursor: { previous: 'ses_older', next: null } });
     }
     if (path === '/api/session' && method === 'POST') {
       const created = Date.now();
