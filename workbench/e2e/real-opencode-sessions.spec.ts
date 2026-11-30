@@ -121,7 +121,9 @@ test('the page starts a real server, opens a real read-only session, and stops t
   await expect
     .poll(async () => panel.innerText(), { timeout: 150_000 })
     .toMatch(/运行中|连接超时|无法连接|版本不兼容|未找到 OpenCode CLI|只读 Agent 未通过验证|服务操作失败/);
-  await expect(page.getByText('运行中', { exact: true }).first()).toBeVisible({ timeout: 10_000 });
+  // Whatever it settled in is shown in the failure, so the next one names the state instead of a missing word.
+  const settled = (await panel.innerText()).replace(/\s+/g, ' ');
+  expect(settled, `the panel settled in: ${settled.slice(0, 400)}`).toContain('运行中');
   await expect(page.getByText('只读 Agent 已验证')).toBeVisible();
   await expect(page.getByText('OpenCode 2.2.7')).toBeVisible();
 

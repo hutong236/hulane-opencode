@@ -284,7 +284,9 @@ export class RunningOpenCodeServer {
       if (info.pid !== child.pid) {
         throw new ServerStartError('pid_mismatch', 'The server that answered is not the process that was started');
       }
-      const problems = await readonlyAgentOf(adapter, deadline, watch);
+      // The agents of a directory load in their own time, and a starved machine is slow about it: the start waits
+      // as long for the agent as it waited to hear the server listen, not a fixed two seconds.
+      const problems = await readonlyAgentOf(adapter, deadline, watch, Math.max(2_000, deadline - Date.now()));
       if (problems.length > 0) {
         throw new ServerStartError(
           'readonly_agent', `The server's "${READONLY_AGENT_ID}" agent is not proven read-only: ${problems.join('; ')}`,

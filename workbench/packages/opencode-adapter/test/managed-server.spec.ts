@@ -208,6 +208,17 @@ test('a server whose first listing is empty, or whose agent is still loading, is
   assert.equal((await late.adapter.getAgent('workbench-readonly'))?.mode, 'primary');
 });
 
+test('an agent that arrives past a fixed grace is still waited for, to the start deadline', { timeout: 30_000 }, async (t) => {
+  // Four seconds is past the two a fixed grace would allow; a starved machine is slow the same way. The start
+  // waits as long for the agent as it waited to hear the server listen.
+  const server = await start(
+    scratch(t), { FAKE_OPENCODE_AGENT: 'late', FAKE_OPENCODE_AGENT_LATE_MS: '4000' }, { startTimeoutMs: 10_000 },
+  );
+  stopsWith(t, server);
+  assert.equal(await server.check(), 'running');
+  assert.equal((await server.adapter.getAgent('workbench-readonly'))?.mode, 'primary');
+});
+
 test('a server that ignores SIGTERM is killed', { timeout: 30_000 }, async (t) => {
   const server = await start(scratch(t), { FAKE_OPENCODE_IGNORE_SIGTERM: '1' }, { stopTimeoutMs: 300 });
   stopsWith(t, server);

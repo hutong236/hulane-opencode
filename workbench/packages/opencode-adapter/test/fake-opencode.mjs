@@ -79,7 +79,8 @@ if (env.FAKE_OPENCODE_AGENT === 'slow') server.agentFirstListEmpty = true;
 process.on('SIGUSR1', () => { void server.close(); });
 if (env.FAKE_OPENCODE_AGENT === 'late') {
   server.agents.delete('workbench-readonly');
-  setTimeout(() => server.agents.set('workbench-readonly', late), 500).unref();
+  const wait = Number(env.FAKE_OPENCODE_AGENT_LATE_MS ?? 500);
+  setTimeout(() => server.agents.set('workbench-readonly', late), wait).unref();
 }
 const address = env.FAKE_OPENCODE_PRINT_ADDRESS ?? `http://${hostname}:${server.origin.slice('http://127.0.0.1:'.length)}`;
 process.stdout.write(`server listening on ${address}\n`);
