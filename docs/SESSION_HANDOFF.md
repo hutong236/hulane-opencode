@@ -1158,3 +1158,10 @@ npm test
 - Files: `workbench/package.json`.
 - Validation: local clean-state `npm run build` + root suites (73 / 52 / 91 / 6 / 42, adapter 40 + 2 skipped) all green; `npm run typecheck` from removed dist trees passes. New SHA CI pending.
 - Next: CI on this SHA; if green, WB-009 is delivered and waits for #13's acceptance.
+
+### WB-009 CI fix 2 — the adapter's entry point was never committed (2026-12-01)
+- Step / acceptance: CI on `031e806` still failed Typecheck with the same TS2307. The real root cause: the CP2 commit had missed `packages/hulane-adapter/src/index.ts` and the client's constant-export change — both sat uncommitted locally, so every local suite ran against a package that a clean checkout could not resolve (its `exports: "."` pointed at a `dist/index.d.ts` no clean build produced). The stale `workbench/package-lock.json` (missing apps/api's dependency edge) went with them, so `npm ci` now links the workspace.
+- Branch: `feat/workitem-sync`; parent verified `031e806`.
+- Files: `workbench/packages/hulane-adapter/src/{index,client}.ts`, `workbench/package-lock.json`.
+- Validation: the committed tree now contains the entry point; new SHA CI pending — this is the run that must be green.
+- Next: CI on `177c9c1`; if green, WB-009 is delivered and waits for #13's acceptance.
