@@ -369,6 +369,65 @@ CREATE TABLE requirement_dispatch_subtasks (
 );
 `,
   },
+  {
+    version: 9,
+    name: 'work_item_sync',
+    // WB-009: a global requirement links to the Hulane REQ/BUG work items that already live in each repository.
+    // `requirement_work_item_links` is the workbench-side anchor, one per project and requirement version, with the
+    // idempotency key that keeps a retried or restarted sync from creating anything twice. (The scaffold's own
+    // `work_items` table is the later execution domain and is not touched here.) `external_work_item_refs` mirrors
+    // what the Hulane side holds — its local id, the GitHub Issue it flushed to, and the external revision the next
+    // read is compared against (CAS): a mismatch is a conflict, never a silent success. `requirement_link_events`
+    // keeps the audit trail. The external state itself is written only by hulane's own tools, never by us.
+    sql: `
+CREATE TABLE requirement_work_item_links (
+  id TEXT PRIMARY KEY NOT NULL,
+  requirement_id TEXT NOT NULL REFERENCES requirements(id) ON DELETE RESTRICT,
+  requirement_version_id TEXT NOT NULL REFERENCES requirement_versions(id) ON DELETE RESTRICT,
+  version_sha256 TEXT NOT NULL CHECK(length(version_sha256) = 64),
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+  subtask_id TEXT REFERENCES requirement_subtasks(id) ON DELETE SET NULL,
+  idempotency_key TEXT NOT NULL CHECK(length(idempotency_key) BETWEEN 8 AND 128),
+  status TEXT NOT NULL DEFAULT 'linked' CHECK(status IN ('pending_local','synced','conflict')),
+  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision >= 1),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(requirement_version_id, project_id),
+  UNIQUE(idempotency_key),
+  CHECK(length(id) = 36)
+);
+
+CREATE INDEX ix_requirement_work_item_links_requirement ON requirement_work_item_links(requirement_id, status);
+
+CREATE TABLE external_work_item_refs (
+  id TEXT PRIMARY KEY NOT NULL,
+  work_item_id TEXT NOT NULL UNIQUE REFERENCES requirement_work_item_links(id) ON DELETE CASCADE,
+  hulane_work_item_id TEXT NOT NULL CHECK(hulane_work_item_id GLOB 'REQ-*' OR hulane_work_item_id GLOB 'BUG-*'),
+  github_issue_url TEXT CHECK(github_issue_url IS NULL OR (github_issue_url LIKE 'https://github.com/%' AND length(github_issue_url) <= 300)),
+  github_issue_number INTEGER CHECK(github_issue_number IS NULL OR github_issue_number >= 1),
+  issue_pending INTEGER NOT NULL DEFAULT 1 CHECK(issue_pending IN (0,1)),
+  external_status TEXT NOT NULL DEFAULT '' CHECK(length(external_status) <= 60),
+  external_revision INTEGER NOT NULL DEFAULT 0 CHECK(external_revision >= 0),
+  last_synced_at TEXT,
+  last_verified_at TEXT,
+  updated_at TEXT NOT NULL,
+  CHECK(length(id) = 36)
+);
+
+CREATE TABLE requirement_link_events (
+  id TEXT PRIMARY KEY NOT NULL,
+  work_item_id TEXT NOT NULL REFERENCES requirement_work_item_links(id) ON DELETE CASCADE,
+  actor TEXT NOT NULL CHECK(length(actor) BETWEEN 1 AND 100),
+  action TEXT NOT NULL CHECK(action IN
+    ('linked','pending','flush_synced','verified','conflict','conflict_resolved','unlinked')),
+  detail_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(detail_json)),
+  created_at TEXT NOT NULL,
+  CHECK(length(id) = 36)
+);
+
+CREATE INDEX ix_requirement_link_events_item ON requirement_link_events(work_item_id, created_at);
+`,
+  },
 ] as const;
 
 export const EXPECTED_TABLES = [
@@ -378,6 +437,7 @@ export const EXPECTED_TABLES = [
   'project_interfaces', 'impact_analyses', 'impact_candidates',
   'requirement_subtasks', 'requirement_subtask_dependencies', 'requirement_subtask_events',
   'requirement_dispatches', 'requirement_dispatch_subtasks',
+  'requirement_work_item_links', 'external_work_item_refs', 'requirement_link_events',
 ] as const;
 
 export function verifySchema(db: Sqlite.Database): void {
