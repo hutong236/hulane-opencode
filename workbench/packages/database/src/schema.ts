@@ -292,6 +292,83 @@ CREATE TABLE impact_candidates (
 CREATE INDEX ix_impact_candidates_analysis ON impact_candidates(analysis_id, status);
 `,
   },
+  {
+    version: 8,
+    name: 'requirement_subtasks',
+    // WB-008: a requirement version's impact analysis splits into per-project subtasks. Every subtask is bound to
+    // one immutable requirement version (`requirement_version_id` plus the version's `content_sha256`, kept beside
+    // it so a row alone proves what it was written against) and to the analysis whose approved candidate it came
+    // from — unapproved candidates never become tasks. `draft` is editable and invisible to any runner; only a
+    // recorded dispatch moves tasks to `confirmed`, and only a confirmed task may be queued. A dispatch is the
+    // idempotency unit: its key replays to the same stored result without generating anything twice.
+    sql: `
+CREATE TABLE requirement_subtasks (
+  id TEXT PRIMARY KEY NOT NULL,
+  requirement_id TEXT NOT NULL REFERENCES requirements(id) ON DELETE RESTRICT,
+  requirement_version_id TEXT NOT NULL REFERENCES requirement_versions(id) ON DELETE RESTRICT,
+  version_sha256 TEXT NOT NULL CHECK(length(version_sha256) = 64),
+  analysis_id TEXT NOT NULL REFERENCES impact_analyses(id) ON DELETE RESTRICT,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+  title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 200),
+  objective TEXT NOT NULL CHECK(length(objective) BETWEEN 1 AND 2000),
+  boundary TEXT NOT NULL DEFAULT '' CHECK(length(boundary) <= 2000),
+  input_contract TEXT NOT NULL DEFAULT '' CHECK(length(input_contract) <= 2000),
+  output_contract TEXT NOT NULL DEFAULT '' CHECK(length(output_contract) <= 2000),
+  acceptance_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(acceptance_json)),
+  execution_order INTEGER NOT NULL DEFAULT 0 CHECK(execution_order >= 0),
+  risk TEXT NOT NULL DEFAULT '' CHECK(length(risk) <= 1000),
+  status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft','confirmed','queued')),
+  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision >= 1),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(requirement_version_id, project_id),
+  CHECK(length(id) = 36)
+);
+
+CREATE INDEX ix_requirement_subtasks_requirement ON requirement_subtasks(requirement_id, status);
+CREATE INDEX ix_requirement_subtasks_version ON requirement_subtasks(requirement_version_id, execution_order);
+
+CREATE TABLE requirement_subtask_dependencies (
+  subtask_id TEXT NOT NULL REFERENCES requirement_subtasks(id) ON DELETE CASCADE,
+  depends_on_id TEXT NOT NULL REFERENCES requirement_subtasks(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (subtask_id, depends_on_id),
+  CHECK(subtask_id <> depends_on_id)
+);
+
+CREATE TABLE requirement_subtask_events (
+  id TEXT PRIMARY KEY NOT NULL,
+  subtask_id TEXT NOT NULL REFERENCES requirement_subtasks(id) ON DELETE CASCADE,
+  actor TEXT NOT NULL CHECK(length(actor) BETWEEN 1 AND 100),
+  action TEXT NOT NULL CHECK(action IN
+    ('created','updated','confirmed','queued','deleted','dependency_added','dependency_removed')),
+  detail_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(detail_json)),
+  created_at TEXT NOT NULL,
+  CHECK(length(id) = 36)
+);
+
+CREATE INDEX ix_requirement_subtask_events_subtask ON requirement_subtask_events(subtask_id, created_at);
+
+CREATE TABLE requirement_dispatches (
+  id TEXT PRIMARY KEY NOT NULL,
+  requirement_id TEXT NOT NULL REFERENCES requirements(id) ON DELETE RESTRICT,
+  requirement_version_id TEXT NOT NULL REFERENCES requirement_versions(id) ON DELETE RESTRICT,
+  dispatch_key TEXT NOT NULL CHECK(length(dispatch_key) BETWEEN 8 AND 128),
+  actor TEXT NOT NULL CHECK(length(actor) BETWEEN 1 AND 100),
+  created_at TEXT NOT NULL,
+  UNIQUE(requirement_version_id, dispatch_key),
+  CHECK(length(id) = 36)
+);
+
+CREATE INDEX ix_requirement_dispatches_requirement ON requirement_dispatches(requirement_id, created_at);
+
+CREATE TABLE requirement_dispatch_subtasks (
+  dispatch_id TEXT NOT NULL REFERENCES requirement_dispatches(id) ON DELETE CASCADE,
+  subtask_id TEXT NOT NULL REFERENCES requirement_subtasks(id) ON DELETE CASCADE,
+  PRIMARY KEY (dispatch_id, subtask_id)
+);
+`,
+  },
 ] as const;
 
 export const EXPECTED_TABLES = [
@@ -299,6 +376,8 @@ export const EXPECTED_TABLES = [
   'work_items', 'workflow_definitions', 'workflow_runs', 'workflow_steps',
   'execution_events', 'approvals', 'project_tags', 'opencode_servers', 'opencode_sessions',
   'project_interfaces', 'impact_analyses', 'impact_candidates',
+  'requirement_subtasks', 'requirement_subtask_dependencies', 'requirement_subtask_events',
+  'requirement_dispatches', 'requirement_dispatch_subtasks',
 ] as const;
 
 export function verifySchema(db: Sqlite.Database): void {
