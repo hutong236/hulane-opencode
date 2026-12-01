@@ -37,8 +37,8 @@ interface Pending {
   timer: NodeJS.Timeout;
 }
 
-const DEFAULT_START_TIMEOUT = 15_000;
-const DEFAULT_CALL_TIMEOUT = 60_000;
+export const DEFAULT_START_TIMEOUT = 15_000;
+export const DEFAULT_CALL_TIMEOUT = 60_000;
 const PROTOCOL_VERSION = '2025-11-25';
 
 /**
@@ -70,15 +70,20 @@ export class HulaneMcpClient {
     child.stdout.on('data', (chunk: string) => this.consume(chunk));
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', () => undefined); // the server logs for humans; the protocol is on stdout
-    const exit = new Promise<void>(resolve => child.once('exit', () => resolve()));
-    void exit.then(() => {
-      this.exited = new Error('The hulane MCP server exited before answering');
+    // A spawn failure fires `error`, not `exit`; both say the server is gone.
+    const gone = (why: Error) => {
+      if (this.exited) return;
+      this.exited = new Error(
+        `The hulane MCP server is gone (${why.message}); cwd was ${this.options.cwd}`);
       for (const pending of this.pending.values()) {
         clearTimeout(pending.timer);
         pending.reject(this.exited);
       }
       this.pending.clear();
-    });
+    };
+    child.on('error', gone);
+    const exit = new Promise<void>(resolve => child.once('exit', () => resolve()));
+    void exit.then(() => gone(new Error('exited')));
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(0);
