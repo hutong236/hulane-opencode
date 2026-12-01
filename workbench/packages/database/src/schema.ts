@@ -428,6 +428,62 @@ CREATE TABLE requirement_link_events (
 CREATE INDEX ix_requirement_link_events_item ON requirement_link_events(work_item_id, created_at);
 `,
   },
+  {
+    version: 10,
+    name: 'job_queue',
+    // WB-012: durable jobs a standalone Worker owns, independent of any HTTP request. Enqueue is idempotent by
+    // key — a retried submission lands on the stored job. Claiming is one guarded transaction: a due job moves to
+    // `running` under a lease (worker id + deadline) and its attempt row opens the audit; two workers cannot hold
+    // the same job, and a second running job of one project is never handed out (per-project write mutex). A
+    // failure goes back to `pending` behind a bounded backoff while attempts remain, otherwise `failed`; a lease
+    // that dies is reclaimed with its own `lease_expired` audit outcome, and a job that ran out of budget that
+    // way becomes `needs_attention` — never a silent success. Cancellation of a running job is a request the
+    // worker acknowledges; an expired lease with a pending cancellation stops as `needs_attention`.
+    sql: `
+CREATE TABLE jobs (
+  id TEXT PRIMARY KEY NOT NULL,
+  kind TEXT NOT NULL CHECK(length(kind) BETWEEN 1 AND 100),
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+  opencode_session_id TEXT,
+  workflow_run_id TEXT REFERENCES workflow_runs(id) ON DELETE RESTRICT,
+  idempotency_key TEXT NOT NULL CHECK(length(idempotency_key) BETWEEN 8 AND 128),
+  state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN
+    ('pending','running','waiting_approval','succeeded','failed','cancelled','needs_attention')),
+  max_attempts INTEGER NOT NULL DEFAULT 3 CHECK(max_attempts BETWEEN 1 AND 20),
+  attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count >= 0),
+  payload_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(payload_json)),
+  result_json TEXT CHECK(result_json IS NULL OR json_valid(result_json)),
+  error TEXT,
+  next_run_at TEXT,
+  lease_owner TEXT,
+  lease_expires_at TEXT,
+  cancellation_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancellation_requested IN (0,1)),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(idempotency_key),
+  CHECK(length(id) = 36),
+  CHECK((lease_owner IS NULL) = (lease_expires_at IS NULL))
+);
+
+CREATE INDEX ix_jobs_due ON jobs(state, next_run_at);
+CREATE INDEX ix_jobs_project ON jobs(project_id, state);
+CREATE INDEX ix_jobs_lease ON jobs(lease_expires_at) WHERE lease_expires_at IS NOT NULL;
+
+CREATE TABLE job_attempts (
+  id TEXT PRIMARY KEY NOT NULL,
+  job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  worker_id TEXT NOT NULL CHECK(length(worker_id) BETWEEN 1 AND 100),
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  outcome TEXT CHECK(outcome IS NULL OR outcome IN ('succeeded','failed','lease_expired','cancelled')),
+  error TEXT,
+  CHECK(length(id) = 36),
+  CHECK((finished_at IS NULL) = (outcome IS NULL))
+);
+
+CREATE INDEX ix_job_attempts_job ON job_attempts(job_id, started_at);
+`,
+  },
 ] as const;
 
 export const EXPECTED_TABLES = [
@@ -438,6 +494,7 @@ export const EXPECTED_TABLES = [
   'requirement_subtasks', 'requirement_subtask_dependencies', 'requirement_subtask_events',
   'requirement_dispatches', 'requirement_dispatch_subtasks',
   'requirement_work_item_links', 'external_work_item_refs', 'requirement_link_events',
+  'jobs', 'job_attempts',
 ] as const;
 
 export function verifySchema(db: Sqlite.Database): void {
