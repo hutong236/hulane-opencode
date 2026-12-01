@@ -135,23 +135,42 @@ test('the Hulane template runs its stages with the gate decided on the page', as
   await expect(steps.getByText('等待审批')).toBeVisible();
   await expect(page.getByRole('button', { name: '批准门禁 gate' })).toBeVisible();
 
-  // The person decides on the page; the released advance finishes the rest.
+  // The person decides on the page; the released advance finishes the rest. The walk is polled through the
+  // API (the source of truth) with a generous budget; on timeout the actual run state lands in the error.
   await page.getByRole('button', { name: '批准门禁 gate' }).click();
-  // The list polls: wait until the run tag says the whole DAG is done, then re-read the fresh detail.
-  await expect(runRow.getByText('已完成')).toBeVisible({ timeout: 60_000 });
+  const deadline = Date.now() + 120_000;
+  let detail: any;
+  let finalState = '';
+  while (Date.now() < deadline) {
+    detail = (await (await fetch(`${api!.origin}/api/workflows/runs-list`)).json()).runs[0];
+    const read = (await (await fetch(`${api!.origin}/api/workflows/runs/${detail.id}`)).json());
+    finalState = read.run.status;
+    if (finalState === 'succeeded' || finalState === 'failed') {
+      if (finalState === 'failed') {
+        const errors = read.steps.map((row: { step_key: string; error: string | null }) =>
+          `${row.step_key}: ${row.error ?? '-'}`).join('; ');
+        throw new Error(`CI 上的运行失败：${finalState}；步骤错误：${errors}`);
+      }
+      break;
+    }
+    await new Promise(resolve => setTimeout(resolve, 500));
+  }
+  expect(finalState, `运行最终状态（步骤：${JSON.stringify(detail?.steps?.map((r: any) => [r.step_key, r.status, r.error]))}）`)
+    .toBe('succeeded');
+  // The list polls: the row's tag catches up once the walk settles.
   await runRow.click();
   await expect(steps.getByText('完成', { exact: true })).toHaveCount(8, { timeout: 30_000 });
 
   // The stored audit: the frozen checksum, the gate's request and the decision, in order.
   const list = await apiJson('GET', '/api/workflows/runs-list');
   const runId = list.body.runs[0].id as string;
-  const detail = (await apiJson('GET', `/api/workflows/runs/${runId}`)).body;
-  expect(detail.run.status).toBe('succeeded');
-  expect(detail.run.frozen_sha256).toHaveLength(64);
-  expect(detail.events.map((row: { event_type: string }) => row.event_type)).toContain('gate_requested');
-  expect(detail.events.map((row: { event_type: string }) => row.event_type)).toContain('gate_approved');
-  expect(detail.steps.find((row: { step_key: string }) => row.step_key === 'pr').status).toBe('succeeded');
-  expect(detail.steps.find((row: { step_key: string }) => row.step_key === 'worktree').depends_on)
+  const audit = (await apiJson('GET', `/api/workflows/runs/${runId}`)).body;
+  expect(audit.run.status).toBe('succeeded');
+  expect(audit.run.frozen_sha256).toHaveLength(64);
+  expect(audit.events.map((row: { event_type: string }) => row.event_type)).toContain('gate_requested');
+  expect(audit.events.map((row: { event_type: string }) => row.event_type)).toContain('gate_approved');
+  expect(audit.steps.find((row: { step_key: string }) => row.step_key === 'pr').status).toBe('succeeded');
+  expect(audit.steps.find((row: { step_key: string }) => row.step_key === 'worktree').depends_on)
     .toEqual(['gate']);
   await context.close();
 });

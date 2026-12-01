@@ -1235,3 +1235,10 @@ npm test
 - Files: `workbench/packages/database/src/{hulane-template,index}.ts`, `workbench/apps/api/src/jobs.ts` (runs-list + template + real error reasons), `workbench/apps/web/src/{api/client.ts,components/WorkflowRunsPanel.tsx,App.tsx}`, `workbench/e2e/real-workflow.spec.ts` (new).
 - Validation: browser suite **82/82** `--retries=0`; web unit 52/52; worker advance 5/5; database 106/106; API 78/78; `tsc --noEmit` clean on web/api/worker. New SHA CI pending.
 - Next: CI green → update PR #84 with CP4 + the acceptance table → #17 waits for the user's acceptance.
+
+### WB-013 CI fix — the acceptance walk polled through the API with its own diagnostics (2026-12-02)
+- Step / acceptance: the Workbench CI failed on `3e437bd`: the browser acceptance timed out waiting for the run row's 已完成 tag after the gate approval — locally the walk finishes in seconds, on the CI runner the 60 s budget ran out (the run row's live tag depends on the page's 3 s polling loop, whose catch-up plus the worker's walk exceeded it). The wait is now an API poll (the source of truth) with a 120 s budget that, on timeout, throws with the run's actual status, every step's state and each step's error inline — the diagnosis rides the failure. The row-tag assertion moved after the poll succeeds.
+- Branch: `feat/workflow-schema`; parent verified `3e437bd`.
+- Files: `workbench/e2e/real-workflow.spec.ts`.
+- Validation: the case passes locally (6.8 s — the walk settles in well under the budget); the full browser suite 82/82 `--retries=0`; web unit 52/52. New SHA CI pending.
+- Next: CI on this SHA; if green, WB-013 is delivered and waits for #17's acceptance.
