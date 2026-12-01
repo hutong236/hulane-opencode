@@ -5,6 +5,7 @@ import { RepositoryRootError, validateRepositoryRoot } from './repository-root.j
 import { readRepositoryStatus } from './repository-status.js';
 import { OpenCodeServers, registerOpenCodeRoutes, type OpenCodeOptions } from './opencode.js';
 import { registerImpactRoutes } from './impact.js';
+import { registerSubtaskRoutes } from './subtasks.js';
 import { registerProjectSignalRoutes } from './project-signals.js';
 import { registerRequirementRoutes } from './requirements.js';
 
@@ -136,6 +137,7 @@ export function buildApp(options: { database?: WorkbenchDatabase; opencode?: Ope
   registerRequirementRoutes(app, database);
   registerProjectSignalRoutes(app, database);
   registerImpactRoutes(app, database, () => opencode);
+  registerSubtaskRoutes(app, database);
   registerOpenCodeRoutes(app, () => opencode);
   return app;
 }

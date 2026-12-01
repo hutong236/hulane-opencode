@@ -22,6 +22,7 @@ test('every shipped migration keeps its published checksum', () => {
     [5, 'opencode_servers', '722ef24cd56c56c1571c60a2a552f792c3a90588d63b94e7ac071838495abc9f'],
     [6, 'opencode_sessions', 'e88012eba1209f0ea5979af20afe497957afb9d7d8d1a59a4467e860280bea52'],
     [7, 'impact_analysis', '9475aeea5fa6b4ecc4dfba6e029991239a02e37aeeccec53d6a4c5da0966c813'],
+    [8, 'requirement_subtasks', 'ee85e12e06da289d394e4c9250740ec4b2ba191dc6fc113f78ec62d983d01859'],
   ]);
 });
 

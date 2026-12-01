@@ -32,3 +32,9 @@ export type { AiRecommendation, ParsedAiRecommendation } from './impact.js';
 export type { ImpactEvidence, ImpactMatch, ImpactProjectInput } from './impact.js';
 export { ImpactAnalysisRepository, ImpactCandidateConflictError } from './impact-analyses.js';
 export type { ImpactAnalysisRecord, ImpactCandidateRecord } from './impact-analyses.js';
+export {
+  SubtaskRepository, SubtaskConflictError, SubtaskDependencyError,
+} from './subtasks.js';
+export type {
+  SubtaskRecord, SubtaskStatus, SubtaskEventRecord, SubtaskDraftInput, SubtaskPatch, DispatchRecord,
+} from './subtasks.js';
