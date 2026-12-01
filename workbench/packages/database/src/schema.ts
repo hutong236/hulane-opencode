@@ -484,6 +484,25 @@ CREATE TABLE job_attempts (
 CREATE INDEX ix_job_attempts_job ON job_attempts(job_id, started_at);
 `,
   },
+  {
+    version: 11,
+    name: 'workflow_engine',
+    // WB-013: the workflow engine's extras over the scaffold tables. A run freezes its definition at start —
+    // `frozen_json` with the checksum the definition row also carries — so editing a template can only ever
+    // produce a new version, never rewrite a started run. Steps carry their DAG (`depends_on_json`), the kind's
+    // timeout, the output of a finished step, and why a condition step was skipped; the audit stays in
+    // `execution_events`, the decisions in `approvals`, both scaffold tables this migration leaves alone.
+    sql: `
+ALTER TABLE workflow_runs ADD COLUMN frozen_json TEXT CHECK(frozen_json IS NULL OR json_valid(frozen_json));
+ALTER TABLE workflow_runs ADD COLUMN frozen_sha256 TEXT CHECK(frozen_sha256 IS NULL OR length(frozen_sha256) = 64);
+
+ALTER TABLE workflow_steps ADD COLUMN depends_on_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(depends_on_json));
+ALTER TABLE workflow_steps ADD COLUMN timeout_ms INTEGER CHECK(timeout_ms IS NULL OR timeout_ms BETWEEN 1000 AND 1800000);
+ALTER TABLE workflow_steps ADD COLUMN output_json TEXT CHECK(output_json IS NULL OR json_valid(output_json));
+ALTER TABLE workflow_steps ADD COLUMN error TEXT CHECK(error IS NULL OR length(error) <= 2000);
+ALTER TABLE workflow_steps ADD COLUMN skip_reason TEXT CHECK(skip_reason IS NULL OR length(skip_reason) <= 500);
+`,
+  },
 ] as const;
 
 export const EXPECTED_TABLES = [

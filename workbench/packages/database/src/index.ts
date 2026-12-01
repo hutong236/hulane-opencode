@@ -38,6 +38,16 @@ export {
 export { WorkItemRepository, WorkItemConflictError } from './work-items.js';
 export { JobRepository, JobConflictError } from './jobs.js';
 export type { JobRecord, JobState, JobAttemptRecord } from './jobs.js';
+export { WorkflowRepository, WorkflowDefinitionInvalidError } from './workflows.js';
+export type {
+  WorkflowDefinitionRecord, WorkflowRunRecord, WorkflowStepRecord, WorkflowRunDetail,
+} from './workflows.js';
+export {
+  validateWorkflowDefinition, readyStepKeys, STEP_KINDS,
+} from './workflow-schema.js';
+export type {
+  WorkflowStepDefinition, WorkflowDefinitionDocument, WorkflowDefinitionValidation, StepKind,
+} from './workflow-schema.js';
 export type {
   WorkItemRecord, WorkItemStatus, ExternalWorkItemRef, WorkItemEvent, WorkItemWithRef,
 } from './work-items.js';
