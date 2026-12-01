@@ -1181,3 +1181,10 @@ npm test
 - Validation: worker runtime 6/6 (success, retry+budget, two-runtimes mutex with in-flight holding, dead-lease reclaim with the ghost audit + survivor finish, gate pause/approve, unregistered kind + throwing handler); API 77/77 (4 new cases over real HTTP with a real Worker runtime sharing the fixture's database — enqueue/turn/read without any page, list filters, cancel/approve over HTTP driving the state machine the worker honors, the echo helper); root suites green across all workspaces (7 suites, 0 failures) from a **clean-state build** (all dist trees removed first). New SHA CI pending.
 - Debugging note recorded honestly: several ghost-flow "failures" were the tests running against a stale `packages/database/dist` (the reclaim fix sat in src; dbg scripts importing src succeeded while the suite failed). The rule from the last lesson held: when local and test disagree, check what the test actually resolves first.
 - Next: CP3 — the page (jobs list/echo enqueue/cancel/approve) and the browser acceptance case; then #16 evidence and PR description.
+
+### WB-012 CI fix — the worker joins the pre-build chain (2026-12-01)
+- Step / acceptance: the Workbench CI Typecheck failed on `2a079a4` with `Cannot find module '@hulane/workbench-worker'` — the same class as the hulane-adapter miss: the root `build`/`typecheck` scripts pre-built three packages and the new fourth (whose types the API's tests import) sat unbuilt when apps/api was typechecked. The worker now sits in the pre-build chain; verified from clean dist trees (worker + database + hulane-adapter removed → typecheck green). The lockfile already carried the workspace edge (checked in the committed tree this time).
+- Branch: `feat/worker-runtime`; parent verified `2a079a4`.
+- Files: `workbench/package.json`.
+- Validation: clean-state typecheck green; the run also confirmed root `npm test` fans out to every workspace, worker's 6 cases included. New SHA CI pending. The Hulane CI leg's failure on `2a079a4` was a cancelled macos-15 install smoke (capacity), not a code failure.
+- Next: CI on this SHA; then CP3 (the page and the browser acceptance case).
