@@ -35,6 +35,10 @@ export type { ImpactAnalysisRecord, ImpactCandidateRecord } from './impact-analy
 export {
   SubtaskRepository, SubtaskConflictError, SubtaskDependencyError,
 } from './subtasks.js';
+export { WorkItemRepository, WorkItemConflictError } from './work-items.js';
+export type {
+  WorkItemRecord, WorkItemStatus, ExternalWorkItemRef, WorkItemEvent, WorkItemWithRef,
+} from './work-items.js';
 export type {
   SubtaskRecord, SubtaskStatus, SubtaskEventRecord, SubtaskDraftInput, SubtaskPatch, DispatchRecord,
 } from './subtasks.js';

@@ -1455,3 +1455,173 @@ export async function removeSubtask(
     throw new ApiError('移除子任务失败，请重试', response?.status ?? 0);
   }
 }
+
+/** The Hulane work item links of WB-009: a requirement version's project points at a repository's REQ/BUG ticket. */
+export type WorkItemStatusView = 'pending_local' | 'synced' | 'conflict';
+export interface WorkItemLinkView {
+  item: {
+    id: string;
+    requirement_id: string;
+    requirement_version_id: string;
+    version_sha256: string;
+    project_id: string;
+    project_slug: string;
+    project_name: string;
+    subtask_id: string | null;
+    status: WorkItemStatusView;
+    revision: number;
+    created_at: string;
+    updated_at: string;
+  };
+  ref: {
+    id: string;
+    work_item_id: string;
+    hulane_work_item_id: string;
+    github_issue_url: string | null;
+    github_issue_number: number | null;
+    issue_pending: boolean;
+    external_status: string;
+    external_revision: number;
+    last_synced_at: string | null;
+    last_verified_at: string | null;
+    updated_at: string;
+  } | null;
+}
+export interface WorkItemEventView {
+  id: string;
+  work_item_id: string;
+  actor: string;
+  action: string;
+  detail: Record<string, unknown>;
+  created_at: string;
+}
+export interface WorkItemDetail extends WorkItemLinkView {
+  events: WorkItemEventView[];
+}
+
+function decodeWorkItemLink(value: unknown): WorkItemLinkView {
+  if (!value || typeof value !== 'object') throw new Error('Invalid work item link');
+  const row = value as Record<string, unknown>;
+  if (!(row.item && typeof row.item === 'object')) throw new Error('Invalid work item link');
+  const item = row.item as Record<string, unknown>;
+  if (typeof item.id !== 'string' || typeof item.requirement_id !== 'string' ||
+      typeof item.requirement_version_id !== 'string' || typeof item.version_sha256 !== 'string' ||
+      typeof item.project_id !== 'string' || typeof item.project_slug !== 'string' ||
+      typeof item.project_name !== 'string' ||
+      !['pending_local', 'synced', 'conflict'].includes(item.status as string) ||
+      typeof item.revision !== 'number' || typeof item.created_at !== 'string' ||
+      typeof item.updated_at !== 'string') {
+    throw new Error('Invalid work item link');
+  }
+  let ref: WorkItemLinkView['ref'] = null;
+  if (row.ref !== null && row.ref !== undefined) {
+    const r = row.ref as Record<string, unknown>;
+    if (typeof r.id !== 'string' || typeof r.work_item_id !== 'string' ||
+        typeof r.hulane_work_item_id !== 'string' ||
+        !(r.github_issue_url === null || typeof r.github_issue_url === 'string') ||
+        !(r.github_issue_number === null || typeof r.github_issue_number === 'number') ||
+        typeof r.issue_pending !== 'boolean' || typeof r.external_status !== 'string' ||
+        typeof r.external_revision !== 'number' ||
+        !(r.last_synced_at === null || typeof r.last_synced_at === 'string') ||
+        !(r.last_verified_at === null || typeof r.last_verified_at === 'string') ||
+        typeof r.updated_at !== 'string') {
+      throw new Error('Invalid work item link');
+    }
+    ref = {
+      id: r.id, work_item_id: r.work_item_id, hulane_work_item_id: r.hulane_work_item_id,
+      github_issue_url: r.github_issue_url as string | null,
+      github_issue_number: r.github_issue_number as number | null,
+      issue_pending: r.issue_pending, external_status: r.external_status,
+      external_revision: r.external_revision,
+      last_synced_at: r.last_synced_at as string | null, last_verified_at: r.last_verified_at as string | null,
+      updated_at: r.updated_at,
+    };
+  }
+  return {
+    item: {
+      id: item.id, requirement_id: item.requirement_id, requirement_version_id: item.requirement_version_id,
+      version_sha256: item.version_sha256, project_id: item.project_id, project_slug: item.project_slug,
+      project_name: item.project_name, subtask_id: (item.subtask_id as string | null) ?? null,
+      status: item.status as WorkItemStatusView, revision: item.revision,
+      created_at: item.created_at, updated_at: item.updated_at,
+    },
+    ref,
+  };
+}
+
+function workItemPath(requirementId: string, rest = ''): string {
+  if (!PROJECT_ID.test(requirementId)) throw new ApiError('需求 ID 无效', 400);
+  return `/api/requirements/${requirementId}/work-items${rest}`;
+}
+
+export function listWorkItems(requirementId: string, signal?: AbortSignal): Promise<WorkItemLinkView[]> {
+  return requestJson(workItemPath(requirementId), (value) => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { links?: unknown }).links)) {
+      throw new Error('Invalid work item list');
+    }
+    return ((value as { links: unknown[] }).links).map(decodeWorkItemLink);
+  }, signal);
+}
+export function getWorkItem(
+  requirementId: string, workItemId: string, signal?: AbortSignal,
+): Promise<WorkItemDetail> {
+  return requestJson(`${workItemPath(requirementId)}/${workItemId}`, (value) => {
+    if (!value || typeof value !== 'object' || !(value as { events?: unknown }).events) {
+      throw new Error('Invalid work item detail');
+    }
+    const base = decodeWorkItemLink(value);
+    const events = (value as { events: unknown[] }).events as Array<Record<string, unknown>>;
+    if (!Array.isArray(events) || events.some(event =>
+      typeof event.id !== 'string' || typeof event.actor !== 'string' || typeof event.action !== 'string' ||
+      typeof event.created_at !== 'string')) {
+      throw new Error('Invalid work item detail');
+    }
+    return {
+      ...base,
+      events: events.map(event => ({
+        id: event.id as string, work_item_id: event.work_item_id as string, actor: event.actor as string,
+        action: event.action as string, detail: (event.detail ?? {}) as Record<string, unknown>,
+        created_at: event.created_at as string,
+      })),
+    };
+  }, signal);
+}
+/** Links an existing ticket, or — with `create` — opens one offline in the repository's own Hulane state. */
+export function linkWorkItem(
+  requirementId: string,
+  input: {
+    projectId: string; idempotencyKey: string; actor: string; version?: number; subtaskId?: string;
+    hulaneWorkItemId?: string;
+    create?: { title: string; type: string; riskLevel: string; plannerSummary: string; acceptanceCriteria: string[] };
+  },
+  signal?: AbortSignal,
+): Promise<WorkItemLinkView> {
+  return postJson(workItemPath(requirementId), 'POST', input, decodeWorkItemLink, signal);
+}
+export function flushWorkItem(
+  requirementId: string, workItemId: string, input: { expectedRevision: number; actor: string },
+  signal?: AbortSignal,
+): Promise<WorkItemLinkView> {
+  return postJson(`${workItemPath(requirementId)}/${workItemId}/flush`, 'POST', input, decodeWorkItemLink, signal);
+}
+export function verifyWorkItem(
+  requirementId: string, workItemId: string, input: { expectedRevision: number; actor: string },
+  signal?: AbortSignal,
+): Promise<WorkItemLinkView> {
+  return postJson(`${workItemPath(requirementId)}/${workItemId}/verify`, 'POST', input, decodeWorkItemLink, signal);
+}
+export function resolveWorkItem(
+  requirementId: string, workItemId: string, input: { expectedRevision: number; actor: string },
+  signal?: AbortSignal,
+): Promise<WorkItemLinkView> {
+  return postJson(`${workItemPath(requirementId)}/${workItemId}/resolve`, 'POST', input, decodeWorkItemLink, signal);
+}
+export async function removeWorkItemLink(
+  requirementId: string, workItemId: string, actor: string, signal?: AbortSignal,
+): Promise<void> {
+  const path = `${workItemPath(requirementId)}/${workItemId}?actor=${encodeURIComponent(actor)}`;
+  const response = await fetch(path, { method: 'DELETE', signal, cache: 'no-store' }).catch(() => null);
+  if (response === null || (response.status !== 204 && response.status !== 404)) {
+    throw new ApiError('移除工单链接失败，请重试', response?.status ?? 0);
+  }
+}

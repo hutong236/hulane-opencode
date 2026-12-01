@@ -5,6 +5,7 @@ import { RepositoryRootError, validateRepositoryRoot } from './repository-root.j
 import { readRepositoryStatus } from './repository-status.js';
 import { OpenCodeServers, registerOpenCodeRoutes, type OpenCodeOptions } from './opencode.js';
 import { registerImpactRoutes } from './impact.js';
+import { HulaneSyncService, registerWorkItemRoutes, type HulaneOptions } from './hulane.js';
 import { registerSubtaskRoutes } from './subtasks.js';
 import { registerProjectSignalRoutes } from './project-signals.js';
 import { registerRequirementRoutes } from './requirements.js';
@@ -13,7 +14,7 @@ import { registerRequirementRoutes } from './requirements.js';
 const reasonOf = (error: unknown) => error instanceof RepositoryRootError ? error.reason : 'not_git_root';
 
 /** Build an application without opening a socket, so tests can use inject(). */
-export function buildApp(options: { database?: WorkbenchDatabase; opencode?: OpenCodeOptions } = {}) {
+export function buildApp(options: { database?: WorkbenchDatabase; opencode?: OpenCodeOptions; hulane?: HulaneOptions } = {}) {
   // A session's event stream is a connection the application's own lifecycle does not track, so ending the
   // application closes the connections itself instead of waiting for a reader that may never hang up.
   const app = Fastify({ logger: true, forceCloseConnections: true });
@@ -22,7 +23,9 @@ export function buildApp(options: { database?: WorkbenchDatabase; opencode?: Ope
   // In one hook, in this order: the servers are ended while their records can still be written.
   const opencode = new OpenCodeServers(database, options.opencode, options.opencode?.mayAsk);
   app.decorate('opencode', opencode);
+  const hulane = new HulaneSyncService(database, options.hulane);
   app.addHook('onClose', async () => {
+    await hulane.close();
     await opencode.close();
     ownedDatabase?.close();
   });
@@ -138,6 +141,7 @@ export function buildApp(options: { database?: WorkbenchDatabase; opencode?: Ope
   registerProjectSignalRoutes(app, database);
   registerImpactRoutes(app, database, () => opencode);
   registerSubtaskRoutes(app, database);
+  registerWorkItemRoutes(app, database, hulane);
   registerOpenCodeRoutes(app, () => opencode);
   return app;
 }
