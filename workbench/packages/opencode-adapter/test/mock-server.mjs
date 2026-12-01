@@ -123,6 +123,8 @@ export async function startMockOpenCode(options = {}) {
     messageShape: 'ok',
     /** When set, every prompt gets this text as the assistant's reply plus a succeeded idle — a deterministic model. */
     autoAnswer: options.autoAnswer ?? null,
+    /** When set above zero, the auto answer lands this many milliseconds after the prompt, like a real model's. */
+    autoAnswerDelayMs: options.autoAnswerDelayMs ?? 0,
     /** When set, the session list answers one entry that is not a session, bound to this directory. */
     brokenListedSession: null,
     emit: () => undefined,
@@ -131,7 +133,9 @@ export async function startMockOpenCode(options = {}) {
   const now = () => ({ created: Date.now() });
   /** Adds an entry to a session's message list, in the shapes the real server stores them. */
   const entry = (sessionID, row) => {
-    state.messages.get(sessionID)?.push({ id: id('msg'), sessionID, time: now(), ...row });
+    const stored = { id: id('msg'), sessionID, time: now(), ...row };
+    state.messages.get(sessionID)?.push(stored);
+    return stored;
   };
   /** What the model answered, for a test that has no model: text, reasoning, and calls of tools. */
   state.answer = (sessionID, answer = {}) => {
@@ -148,7 +152,7 @@ export async function startMockOpenCode(options = {}) {
         },
       });
     }
-    entry(sessionID, {
+    return entry(sessionID, {
       type: 'assistant', agent: answer.agent ?? 'build', model: { providerID: 'one', id: 'model' }, content,
       snapshot: { start: 'a'.repeat(40), end: (answer.changed ? 'b' : 'a').repeat(40), files: [] },
       ...(answer.error ? { error: { name: 'Error', message: answer.error } } : {}),
@@ -316,9 +320,21 @@ export async function startMockOpenCode(options = {}) {
         state.emit({ id: id('evt'), type: 'session.inbox.enqueued', data: { sessionID, inboxID: message.id } });
         // A deterministic model: the configured answer arrives right after the prompt is queued.
         if (state.autoAnswer !== null) {
-          state.answer(sessionID, { text: state.autoAnswer, agent: session.agent ?? 'build' });
-          state.idle(sessionID, 'succeeded');
-          state.running.delete(sessionID);
+          const agent = session.agent ?? 'build';
+          if (state.autoAnswerDelayMs > 0) {
+            // Like the real server, the assistant row is listed before its text arrives; the answer and the
+            // run's idle land only after the delay, in the very row that was listed first.
+            const row = state.answer(sessionID, { text: '', reasoning: 'thinking', agent });
+            setTimeout(() => {
+              row.content.push({ type: 'text', text: state.autoAnswer });
+              state.idle(sessionID, 'succeeded');
+              state.running.delete(sessionID);
+            }, state.autoAnswerDelayMs);
+          } else {
+            state.answer(sessionID, { text: state.autoAnswer, agent });
+            state.idle(sessionID, 'succeeded');
+            state.running.delete(sessionID);
+          }
         }
         return json(response, 200, { data: message });
       }

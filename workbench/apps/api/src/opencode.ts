@@ -461,19 +461,24 @@ export class OpenCodeServers {
     const deadline = Date.now() + 90_000;
     try {
       const sent = await adapter.sendPrompt(sessionId, { text: prompt });
-      // The answer arrives through the message list; poll until an assistant reply lands after our prompt.
+      // The answer is only complete once the run has ended: the real server lists the assistant row while the
+      // model is still answering, so its text must not be read before an idle entry follows our prompt.
+      const messageText = (row: OpenCodeMessage): string =>
+        row.text || row.parts.filter(part => part.type === 'text').map(part => part.text).join('\n');
       let answer: OpenCodeMessage | undefined;
       while (Date.now() < deadline) {
         await sleep(500);
         const messages = await adapter.getMessages(sessionId);
-        answer = messages.find(row => row.type === 'assistant' && row.created >= sent.created);
-        if (answer !== undefined) break;
+        if (!messages.some(row => row.type === 'idle' && row.created >= sent.created)) continue;
+        answer = messages.filter(row => row.type === 'assistant' && row.created >= sent.created).at(-1);
+        break;
       }
       if (answer === undefined) return aiErrorOf('模型未在 90 秒内回答');
-      const parsed = parseAiRecommendation(
-        answer.text || answer.parts.filter(part => part.type === 'text').map(part => part.text).join('\n'),
-        new Set(projects.map(project => project.id)),
-      );
+      const text = messageText(answer);
+      if (text.length === 0) {
+        return aiErrorOf(answer.error !== null ? `模型回答失败：${answer.error}` : '模型没有返回文本回答');
+      }
+      const parsed = parseAiRecommendation(text, new Set(projects.map(project => project.id)));
       if (parsed.error !== undefined) return aiErrorOf(parsed.error);
       const existing = new Set(
         this.database().impactAnalyses.candidatesOf(analysisId).map(row => row.project_id));

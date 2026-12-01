@@ -153,10 +153,6 @@ export function registerImpactRoutes(
     }
     try {
       const result = await servers().recommendViaAi(request.params.id, request.params.analysisId);
-      const read = result.aiError === undefined
-        ? { ...(await servers().status ? {} : {}), }
-        : {};
-      void read;
       const candidates = database().impactAnalyses.candidatesOf(request.params.analysisId);
       const approved = database().impactAnalyses.approvedProjectIds(request.params.analysisId);
       return { added: result.added, aiError: result.aiError ?? null, candidates, approved };

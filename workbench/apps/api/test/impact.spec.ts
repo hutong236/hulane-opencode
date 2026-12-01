@@ -266,19 +266,36 @@ test('the AI recommendation degrades without any held server', async (t) => {
     assert.deepEqual([degraded.status, degraded.json().aiError !== undefined, degraded.json().added, degraded.json().candidates.length],
       [200, true, [], candidates.length]);
   } finally { h.dispose(); }
-});test('the AI recommendation degrades without any held server', async (t) => {
-  const h = fixture();
-  try {
-    const requirement = h.database.requirements.create({
-      requirementKey: 'REQ-702',
-      content: { title: 't', background: '', goal: '', scope: '', acceptanceCriteria: [], priority: 'low', risk: '' },
-      actor: 'alice', summary: '初稿',
-    });
-    const versionId = h.database.requirements.versions(requirement.id).at(-1)!.id;
-    const { analysis, candidates } = h.database.impactAnalyses.analyze(requirement.id, versionId);
-    const degraded = await h.call('POST', `${impact(requirement.id)}/${analysis.id}/recommend`, {});
-    assert.deepEqual([degraded.status, degraded.json().aiError !== undefined, degraded.json().added, degraded.json().candidates.length],
-      [200, true, [], candidates.length]);
-  } finally { h.dispose(); }
+});test('the AI recommendation waits until the model answer is complete', async (t) => {
+  const FAKE = [process.execPath, fileURLToPath(new URL('../../../packages/opencode-adapter/test/fake-opencode.mjs', import.meta.url))];
+  const saved: Array<[string, string | undefined]> = [
+    ['FAKE_OPENCODE_ANSWER', process.env.FAKE_OPENCODE_ANSWER],
+    ['FAKE_OPENCODE_ANSWER_DELAY_MS', process.env.FAKE_OPENCODE_ANSWER_DELAY_MS],
+  ];
+  const h = fixture({ command: FAKE, startTimeoutMs: 10_000 });
+  t.after(async () => {
+    for (const [key, value] of saved) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    await h.app.close();
+  });
+  // Like the real server, the fake lists the assistant row before its text exists; the answer lands 1.5 s later,
+  // together with the idle that says the run has ended. A reader that takes the row early reads nothing.
+  process.env.FAKE_OPENCODE_ANSWER = JSON.stringify({ projects: [
+    { id: h.cmdb.id, reason: '稍后才到达的回答', confidence: 'medium', scope: '资产模型' },
+  ] });
+  process.env.FAKE_OPENCODE_ANSWER_DELAY_MS = '1500';
+
+  const requirement = h.database.requirements.create({
+    requirementKey: 'REQ-704',
+    content: { title: '纯文本需求', background: '', goal: '', scope: '',
+      environment: '整理文档，无服务依赖', acceptanceCriteria: [], priority: 'high', risk: '' },
+    actor: 'alice', summary: '初稿',
+  });
+  const versionId = h.database.requirements.versions(requirement.id).at(-1)!.id;
+  const { analysis } = h.database.impactAnalyses.analyze(requirement.id, versionId);
+  assert.equal((await h.call('POST', `/api/projects/${h.cmdb.id}/opencode/server`, { mode: 'managed' })).status, 201);
+
+  const answered = await h.call('POST', `${impact(requirement.id)}/${analysis.id}/recommend`, {});
+  assert.deepEqual([answered.status, answered.json().aiError], [200, null]);
+  assert.deepEqual((answered.json().added as Array<{ project_slug: string }>).map(row => row.project_slug), ['cmdb']);
 });
 
