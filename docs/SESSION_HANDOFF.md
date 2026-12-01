@@ -1096,3 +1096,11 @@ npm test
 - Concurrency: parallel sessions hold open PRs #77 (WB-021) and #79 (WB-011) — WB-008 (#12) chosen as the next plan item they do not touch; branch created from verified main.
 - Risk: deleted subtasks' event rows cascade away with the task (matches the repo's cascade style; noted honestly). No API or page yet — CP2 is the HTTP surface, CP3 the review UI.
 - Next: CP2 — the subtask API over HTTP (draft/update/depend/dispatch/queue/events), then the review page (CP3).
+
+### WB-008 CP2 — the subtask API over HTTP (2026-12-01)
+- Step / acceptance: `registerSubtaskRoutes` exposes the repository: `POST .../subtasks/draft` (201/200, gate refuses unapproved or unknown projects), `GET .../subtasks` (all versions or `?version=`), `GET .../subtasks/dispatchable?version=` (the only runner-visible answer), `GET/ PATCH .../subtasks/:subtaskId` (read carries dependencies + dependents + events; the edit carries expectedRevision + actor and 404s for a task named under another requirement), `POST .../subtasks/dispatch` (idempotency key replay, stale batch 409), `POST .../:subtaskId/queue`, `POST/ DELETE .../:subtaskId/dependencies[/:dependsOnId]` (cycle 409, foreign 404), `DELETE .../:subtaskId` (queued/depended-on 409).
+- Branch: `feat/subtask-decompose`; parent verified remote SHA `62458d0acdf6e1bad4049a116bb153bf62680744` (CP1, CI 4/4 success).
+- Files: `workbench/apps/api/src/{subtasks,app}.ts`, `workbench/apps/api/test/subtasks.spec.ts`.
+- Validation: API suite 69/69 (5 new cases over real HTTP via `app.inject`: drafting and the gate, idempotent dispatch + empty dispatchable list before confirm, edit/queue/history path, dependency guards and removal, list reads and requirement scoping incl. the cross-requirement PATCH 404). Root suites green (69/52/85/42). Deliberate breakages over HTTP: the dispatchable route serving drafts, and PATCH losing its ownership check — each caught. `tsc --noEmit` clean. New SHA CI pending.
+- Risk: dispatch names a non-UUID subtaskId → 409 (repository conflict) rather than 400; harmless, noted. The page (CP3) is next.
+- Next: CP3 — the review page (subtask panel over the requirement drawer) and the browser/e2e acceptance case.
