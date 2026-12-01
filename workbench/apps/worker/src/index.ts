@@ -1,7 +1,11 @@
+import { WorkbenchDatabase } from '@hulane/workbench-database';
 import { WorkerRuntime } from './runtime.js';
+import { createWorkflowAdvanceHandler } from './workflow-advance.js';
 
 export { WorkerRuntime } from './runtime.js';
 export type { JobHandler, WorkerRuntimeOptions } from './runtime.js';
+export { createWorkflowAdvanceHandler, enqueueWorkflowAdvance } from './workflow-advance.js';
+export type { AdvanceDelegate, WorkflowAdvanceOptions } from './workflow-advance.js';
 
 /**
  * The standalone Worker process of WB-012. It shares the Workbench's SQLite database (WORKBENCH_DATA_DIR) with
@@ -21,6 +25,14 @@ async function main(): Promise<void> {
     outcome: 'succeeded',
     result: { echoed: job.payload, kind: job.kind, at: new Date().toISOString() },
   }));
+  // The workflow engine's advance handler: the queue walks ready steps of frozen runs.
+  {
+    const shared = process.env.WORKBENCH_DATA_DIR;
+    if (shared !== undefined) {
+      const database = new WorkbenchDatabase({ dataDirectory: shared });
+      runtime.handle('workflow.advance', createWorkflowAdvanceHandler(database));
+    }
+  }
 
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.once(signal, () => {

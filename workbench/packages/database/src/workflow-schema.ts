@@ -43,9 +43,21 @@ function validatePayload(kind: StepKind, payload: Record<string, unknown> | unde
     return;
   }
   if (kind === 'condition') {
-    const expression = payload?.expression;
-    if (typeof expression !== 'string' || !expression.trim() || expression.length > 500) {
-      errors.push(`${key}: a condition payload carries an expression of at most 500 characters`);
+    // A condition decides either by a deterministic skip_when (step + field + equals) or by an expression
+    // string; exactly one of the two, so a step can never be both and neither.
+    const hasSkipWhen = payload?.skip_when !== undefined;
+    const hasExpression = typeof payload?.expression === 'string' && payload.expression.trim() !== '';
+    if (hasSkipWhen === hasExpression) {
+      errors.push(`${key}: a condition payload carries exactly one of skip_when or expression`);
+    }
+    if (hasSkipWhen) {
+      const rule = (payload as { skip_when?: Record<string, unknown> }).skip_when ?? {};
+      if (typeof rule.step !== 'string' || typeof rule.field !== 'string' ||
+          rule.step === '' || rule.field === '') {
+        errors.push(`${key}: skip_when names the step and the output field it compares`);
+      }
+    } else if (hasExpression && (payload!.expression as string).length > 500) {
+      errors.push(`${key}: an expression is at most 500 characters`);
     }
     return;
   }
