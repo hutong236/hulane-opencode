@@ -36,6 +36,8 @@ export {
   SubtaskRepository, SubtaskConflictError, SubtaskDependencyError,
 } from './subtasks.js';
 export { WorkItemRepository, WorkItemConflictError } from './work-items.js';
+export { JobRepository, JobConflictError } from './jobs.js';
+export type { JobRecord, JobState, JobAttemptRecord } from './jobs.js';
 export type {
   WorkItemRecord, WorkItemStatus, ExternalWorkItemRef, WorkItemEvent, WorkItemWithRef,
 } from './work-items.js';

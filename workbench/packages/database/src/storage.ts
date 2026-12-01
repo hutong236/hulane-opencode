@@ -12,6 +12,7 @@ import { ProjectInterfaceRepository } from './project-interfaces.js';
 import { ImpactAnalysisRepository } from './impact-analyses.js';
 import { SubtaskRepository } from './subtasks.js';
 import { WorkItemRepository } from './work-items.js';
+import { JobRepository } from './jobs.js';
 import { OpenCodeSessionRepository } from './opencode-sessions.js';
 import { ProjectRepository } from './projects.js';
 import { RequirementDiffRepository } from './requirement-diffs.js';
@@ -64,6 +65,7 @@ export class WorkbenchDatabase {
   readonly impactAnalyses: ImpactAnalysisRepository;
   readonly subtasks: SubtaskRepository;
   readonly workItems: WorkItemRepository;
+  readonly jobs: JobRepository;
 
   constructor(options: DatabaseOptions = {}) {
     const directory = ensureSafeDirectory(options.dataDirectory || defaultDataDirectory());
@@ -93,6 +95,7 @@ export class WorkbenchDatabase {
     this.impactAnalyses = new ImpactAnalysisRepository(this.connection);
     this.subtasks = new SubtaskRepository(this.connection);
     this.workItems = new WorkItemRepository(this.connection);
+    this.jobs = new JobRepository(this.connection, this.projects);
   }
 
   transaction<T>(callback: () => T): T {
