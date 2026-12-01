@@ -1172,3 +1172,9 @@ npm test
 - Files: `workbench/packages/database/src/{schema,jobs,storage,index}.ts`, `workbench/packages/database/test/{jobs,project-remote-url}.spec.ts`, this handoff.
 - Validation: database suite 99/99 (8 new cases: tables, idempotent enqueue, claim race + per-project mutex, heartbeat, complete/fail budget with backoff, lease-expiry reclaim with audit + needs_attention, cancellation paths, gate pause/approve); `tsc --noEmit` + build clean. Deliberate breakages: the per-project mutex disabled and the lease-expiry audit skipped — each caught. New SHA CI pending.
 - Next: CP2 — the standalone Worker process (poll/heartbeat/handler registry/graceful shutdown) + the Job API routes.
+
+### Merges — #80, #81, #82 landed linearly on main (2026-12-01)
+- Order: #80 (`feat/subtask-decompose`, head `394be90`, 16 checks SUCCESS) merged at `073b3c0`; #81 retargeted to main (`feat/workitem-sync`, head `38f9328`, 14 checks SUCCESS) merged at `e39e399`; #82 retargeted to main (`feat/job-queue`, head `d018d86`, checks SUCCESS) merged at `73f2ba0`. Each merge used `--match-head-commit` at its verified SHA. main's final head: `73f2ba0`.
+- WB-008, WB-009 and WB-012 CP1 are now on main. Issues #12, #13, #16 stay open for the user's acceptance. The two remaining open PRs (#77 WB-021, #79 WB-011) belong to the parallel session.
+- main CI on `73f2ba0`: started; confirm before the next task builds on main.
+- Next: confirm main CI; then continue WB-012 (CP2 worker + API on a branch from `73f2ba0`).
