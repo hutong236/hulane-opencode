@@ -1151,3 +1151,10 @@ npm test
 - Files: `workbench/apps/web/src/api/client.ts` (work item types, strict decoders, seven functions), `workbench/apps/web/src/components/WorkItemsPanel.tsx`, `workbench/apps/web/src/components/Requirements.tsx`, `workbench/e2e/work-item-sync.spec.ts` (new, mocked).
 - Validation: browser suite 80/80 `--retries=0` (the new case walks offline-create → flush → Issue link → verify → conflict stated in plain language → resolve → history, and asserts a synced link offers neither flush nor resolve); web unit tests 52/52; `tsc --noEmit` clean. CP3's CI (1f2735d): see the PR checks. New SHA CI pending.
 - Next: the PR description update; then #13 waits for the user's acceptance. WB-009's deliverables per the issue are complete (adapter, mapping tables, sync service, audit tests).
+
+### WB-009 CI fix — the hulane adapter joins the root pre-build chain (2026-12-01)
+- Step / acceptance: the Workbench CI Typecheck step failed on `5734d6a`: `apps/api/src/hulane.ts` imports `@hulane/workbench-hulane-adapter`, whose types live in `dist/`, but the root `build`/`typecheck` scripts only pre-built database and the opencode adapter — apps/api was typechecked against a package that had never been compiled. The root scripts now pre-build the hulane adapter too; verified from a clean state (all three dist trees removed → build → full suites green).
+- Branch: `feat/workitem-sync` (stacked; parent verified `5734d6a`).
+- Files: `workbench/package.json`.
+- Validation: local clean-state `npm run build` + root suites (73 / 52 / 91 / 6 / 42, adapter 40 + 2 skipped) all green; `npm run typecheck` from removed dist trees passes. New SHA CI pending.
+- Next: CI on this SHA; if green, WB-009 is delivered and waits for #13's acceptance.
