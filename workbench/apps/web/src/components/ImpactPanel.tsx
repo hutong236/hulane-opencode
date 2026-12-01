@@ -199,14 +199,15 @@ export function ImpactPanel({ requirement, open, onClose }: { requirement: Requi
                 </>}
               </Card>)}
             </Space>}
-        {state.read.candidates.length > 0 && <>
+        {/* The manual add stays available with zero candidates: the empty state promises it, so it must be here. */}
+        <Space size="small" wrap aria-label="手动添加候选">
           <Select style={{ width: 280 }} placeholder="手动添加候选项目…" aria-label="选择要手动添加的项目"
             value={pickedProject} onChange={value => setPickedProject(value)} loading={adding}
             options={projects.filter(row => !state.read.candidates.some(candidate => candidate.project_id === row.id))
               .map(row => ({ value: row.id, label: `${row.name}（${row.slug}）` }))} />
-          <Button style={{ marginLeft: 8 }} aria-label="添加手动候选" loading={adding} disabled={pickedProject === undefined}
+          <Button aria-label="添加手动候选" loading={adding} disabled={pickedProject === undefined}
             onClick={() => void addManual()}>添加候选</Button>
-        </>}
+        </Space>
         {aiError && <Alert type="warning" showIcon message="AI 推荐不可用（规则结果不受影响）" description={aiError} />}
       {actionError && <Alert type="error" showIcon message={actionError} />}
         <Card size="small" title="执行门禁" aria-label="已批准项目门禁">

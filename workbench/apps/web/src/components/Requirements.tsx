@@ -335,6 +335,7 @@ export function Requirements() {
           <Descriptions.Item label="背景"><SafeMarkdown text={detail.content.background} /></Descriptions.Item>
           <Descriptions.Item label="目标"><SafeMarkdown text={detail.content.goal} /></Descriptions.Item>
           <Descriptions.Item label="范围"><SafeMarkdown text={detail.content.scope} /></Descriptions.Item>
+          <Descriptions.Item label="环境"><SafeMarkdown text={detail.content.environment ?? ''} /></Descriptions.Item>
           <Descriptions.Item label="风险"><SafeMarkdown text={detail.content.risk} /></Descriptions.Item>
           <Descriptions.Item label="优先级">{PRIORITY_LABEL[detail.content.priority]}</Descriptions.Item>
           <Descriptions.Item label="验收条目">
@@ -416,6 +417,7 @@ export function Requirements() {
         <Descriptions.Item label="背景"><SafeMarkdown text={viewedVersion.content.background} /></Descriptions.Item>
         <Descriptions.Item label="目标"><SafeMarkdown text={viewedVersion.content.goal} /></Descriptions.Item>
         <Descriptions.Item label="范围"><SafeMarkdown text={viewedVersion.content.scope} /></Descriptions.Item>
+        <Descriptions.Item label="环境"><SafeMarkdown text={viewedVersion.content.environment ?? ''} /></Descriptions.Item>
         <Descriptions.Item label="风险"><SafeMarkdown text={viewedVersion.content.risk} /></Descriptions.Item>
       </Descriptions>}
     </Modal>

@@ -300,11 +300,15 @@ function decodeContent(value: unknown): RequirementContent {
     return { id: item.id, text: item.text };
   });
   if (!REQUIREMENT_PRIORITIES.includes(row.priority as RequirementPriority)) throw new Error('Invalid content');
-  return {
+  const decoded: RequirementContent = {
     title: row.title as string, background: row.background as string, goal: row.goal as string,
     scope: row.scope as string, acceptanceCriteria: criteria,
     priority: row.priority as RequirementPriority, risk: row.risk as string,
   };
+  // The environment is optional by contract and stays absent when the API left it out; dropping a present one
+  // would silently wipe it on the next saved revision.
+  if (typeof row.environment === 'string') decoded.environment = row.environment;
+  return decoded;
 }
 
 /** The requirement contract is strict like the project one: never render unvalidated API data. */
