@@ -5,6 +5,17 @@
   "type": "module",
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "typecheck": "tsc --noEmit -p tsconfig.json"
-  }
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "tsx --test test/*.spec.ts"
+  },
+  "dependencies": {
+    "@hulane/workbench-database": "0.1.0-dev"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "types": "./dist/index.d.ts"
 }
