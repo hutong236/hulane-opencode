@@ -17,6 +17,8 @@ export interface RequirementContent {
   background: string;
   goal: string;
   scope: string;
+  /** 部署环境与依赖：目标服务、接口路径等，是 WB-007 影响分析的静态规则输入。缺省表示未填。 */
+  environment?: string;
   acceptanceCriteria: RequirementAcceptanceCriterion[];
   priority: RequirementPriority;
   risk: string;
@@ -367,6 +369,10 @@ function normalizeContent(value: unknown): RequirementContent {
   const background = readText(row.background, 'background', 20_000);
   const goal = readText(row.goal, 'goal', 20_000);
   const scope = readText(row.scope, 'scope', 20_000);
+  // The environment field is what the impact rules read. Empty or absent means not filled in, and the canonical
+  // form then leaves the key out, so content written before this field keeps its stored shape and hash.
+  const environmentText = readText(row.environment, 'environment', 5_000);
+  const environment = environmentText.trim() ? environmentText : undefined;
   const risk = readText(row.risk, 'risk', 5_000);
   const criteriaInput = row.acceptanceCriteria ?? [];
   if (!Array.isArray(criteriaInput) || criteriaInput.length > 50) {
@@ -390,6 +396,7 @@ function normalizeContent(value: unknown): RequirementContent {
     background,
     goal,
     scope,
+    ...(environment === undefined ? {} : { environment }),
     acceptanceCriteria,
     priority: normalizePriority(row.priority),
     risk,
@@ -414,6 +421,7 @@ function canonicalJson(content: RequirementContent): string {
     background: content.background,
     goal: content.goal,
     scope: content.scope,
+    ...(content.environment === undefined ? {} : { environment: content.environment }),
     acceptanceCriteria: content.acceptanceCriteria.map(item => ({ id: item.id, text: item.text })),
     priority: content.priority,
     risk: content.risk,

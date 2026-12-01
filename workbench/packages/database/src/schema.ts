@@ -244,12 +244,61 @@ CREATE TABLE opencode_sessions (
 );
 `,
   },
+  {
+    version: 7,
+    name: 'impact_analysis',
+    // WB-007: what a requirement version may affect. `project_interfaces` holds the API path patterns a project
+    // exposes (the 接口契约/路径摘要 the static rules match against). One analysis row per requirement version —
+    // versions are immutable, so a re-analysis of the same version reads the stored row and edits its candidates.
+    // Candidates are the per-project outcomes; `pending` is unreviewed and must never trigger execution.
+    sql: `
+CREATE TABLE project_interfaces (
+  id TEXT PRIMARY KEY NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  path TEXT NOT NULL COLLATE NOCASE CHECK(length(path) BETWEEN 2 AND 200),
+  description TEXT NOT NULL DEFAULT '' CHECK(length(description) <= 500),
+  created_at TEXT NOT NULL,
+  UNIQUE(project_id, path),
+  CHECK(length(id) = 36)
+);
+
+CREATE INDEX ix_project_interfaces_project ON project_interfaces(project_id, path);
+
+CREATE TABLE impact_analyses (
+  id TEXT PRIMARY KEY NOT NULL,
+  requirement_id TEXT NOT NULL REFERENCES requirements(id) ON DELETE CASCADE,
+  requirement_version_id TEXT NOT NULL UNIQUE REFERENCES requirement_versions(id) ON DELETE RESTRICT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  CHECK(length(id) = 36)
+);
+
+CREATE INDEX ix_impact_analyses_requirement ON impact_analyses(requirement_id, created_at);
+
+CREATE TABLE impact_candidates (
+  id TEXT PRIMARY KEY NOT NULL,
+  analysis_id TEXT NOT NULL REFERENCES impact_analyses(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  source TEXT NOT NULL CHECK(source IN ('rule','ai','manual')),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')),
+  reasons_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(reasons_json)),
+  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision >= 1),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(analysis_id, project_id),
+  CHECK(length(id) = 36)
+);
+
+CREATE INDEX ix_impact_candidates_analysis ON impact_candidates(analysis_id, status);
+`,
+  },
 ] as const;
 
 export const EXPECTED_TABLES = [
   'projects', 'requirements', 'requirement_versions', 'requirement_diffs',
   'work_items', 'workflow_definitions', 'workflow_runs', 'workflow_steps',
   'execution_events', 'approvals', 'project_tags', 'opencode_servers', 'opencode_sessions',
+  'project_interfaces', 'impact_analyses', 'impact_candidates',
 ] as const;
 
 export function verifySchema(db: Sqlite.Database): void {

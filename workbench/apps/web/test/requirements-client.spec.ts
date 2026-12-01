@@ -36,6 +36,21 @@ test('a write posts the content beside the key, actor and summary, and decodes t
   } finally { globalThis.fetch = original; }
 });
 
+test('a content with an environment keeps it; one without stays without the key', async () => {
+  const original = globalThis.fetch;
+  try {
+    // A dropped environment would be wiped by the next saved revision, so the decoder must keep it.
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      ...requirement, content: { ...content, environment: '依赖 MySQL 8；调用 /api/assets' },
+    }), { status: 200 });
+    const withEnvironment = await getRequirement(UUID);
+    assert.equal(withEnvironment.content.environment, '依赖 MySQL 8；调用 /api/assets');
+    globalThis.fetch = async () => new Response(JSON.stringify(requirement), { status: 200 });
+    const without = await getRequirement(UUID);
+    assert.equal('environment' in without.content, false);
+  } finally { globalThis.fetch = original; }
+});
+
 test('a revision and a transition carry the revision the caller saw', async () => {
   const original = globalThis.fetch;
   try {
