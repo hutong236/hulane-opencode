@@ -117,13 +117,12 @@ export function createWorkflowAdvanceHandler(
           break;
         }
         default: {
-          // The coordination kinds record themselves — their real actions live in Hulane's own flows, and
-          // the workflow's job here is the trail. worktree waits for its hulane MCP delegate; any other
-          // kind without a delegate fails with a reason a person can act on.
-          const coordination = ['intake', 'design', 'review', 'pr_evidence'].includes(step.kind);
-          const delegate = coordination
-            ? async () => ({ outcome: 'succeeded' as const, output: { recorded: step.payload } })
-            : options.delegates?.[step.kind];
+          // The coordination kinds record themselves — their real actions live in Hulane's own control
+          // plane (the worktree, the PR and their guards are Hulane's; the workflow orders and records
+          // them). Injected delegates override the default when a real runner lands.
+          const coordination = ['intake', 'design', 'review', 'pr_evidence', 'worktree'].includes(step.kind);
+          const recorded = async () => ({ outcome: 'succeeded' as const, output: { recorded: step.payload } });
+          const delegate = options.delegates?.[step.kind] ?? (coordination ? recorded : undefined);
           if (delegate === undefined) {
             database.workflows.failStep(runId, key, `步骤类型 ${step.kind} 没有已注册的执行器`);
             return { outcome: 'failed', error: `步骤 ${key}（${step.kind}）缺少执行器`, retry: false };

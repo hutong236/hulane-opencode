@@ -139,15 +139,12 @@ test('a failing command stops the run; successors never run past the failure', a
   } finally { await f.dispose(); }
 });
 
-test('a delegated kind goes to its delegate; a missing delegate fails with a reason', async () => {
+test('coordination kinds record themselves; a failing delegate carries its reason', async () => {
   const f = fixture('wb-adv-delegate-');
   const runtime = new WorkerRuntime({ workerId: 'delegate-worker', pollIntervalMs: 50, database: f.database });
+  runtime.handle('workflow.advance', createWorkflowAdvanceHandler(f.database));
   try {
-    runtime.handle('workflow.advance', createWorkflowAdvanceHandler(f.database, {
-      delegates: {
-        worktree: async step => ({ outcome: 'succeeded', output: { branch: String((step.payload as { branch?: unknown }).branch) } }),
-      },
-    }));
+    // The coordination kinds (worktree among them) record their payload as the step's output.
     const definition = f.database.workflows.createDefinition('delegate-flow', {
       steps: [
         { key: 'worktree', kind: 'worktree', payload: { branch: 'hulane/req-910' } },
@@ -156,28 +153,29 @@ test('a delegated kind goes to its delegate; a missing delegate fails with a rea
     }).definition;
     const { run } = f.database.workflows.createRun(definition.id, f.itemId);
     f.enqueue(run.id);
-    await runtime.turn(); // the delegate worker turns, not the fixture's
+    await runtime.turn();
     const detail = f.database.workflows.detail(run.id)!;
     assert.equal(detail.steps.find(step => step.step_key === 'worktree')!.status, 'succeeded');
-    assert.deepEqual(detail.steps.find(step => step.step_key === 'worktree')!.output, { branch: 'hulane/req-910' });
-    // The coordination kinds record themselves; an unknown kind fails with a reason.
-    assert.equal(detail.steps.find(step => step.step_key === 'intake')!.status, 'succeeded');
-    assert.deepEqual(detail.steps.find(step => step.step_key === 'intake')!.output, { recorded: {} });
+    assert.deepEqual(detail.steps.find(step => step.step_key === 'worktree')!.output, { recorded: { branch: 'hulane/req-910' } });
     assert.equal(detail.run.status, 'succeeded');
 
-    // An unknown kind without a delegate fails the run with the actionable reason.
-    const unknown = f.database.workflows.createDefinition('unknown-kind-flow', {
-      steps: [{ key: 'mystery', kind: 'worktree', payload: {} }],
-    }).definition;
-    const runner = new WorkerRuntime({ workerId: 'unknown-worker', pollIntervalMs: 50, database: f.database });
-    runner.handle('workflow.advance', createWorkflowAdvanceHandler(f.database, { delegates: {} }));
+    // An injected delegate overrides the default; a failing one carries its reason into the step.
+    const runner = new WorkerRuntime({ workerId: 'failing-worker', pollIntervalMs: 50, database: f.database });
+    runner.handle('workflow.advance', createWorkflowAdvanceHandler(f.database, {
+      delegates: {
+        worktree: async () => ({ outcome: 'failed', error: 'hulane 侧建树失败' }),
+      },
+    }));
     try {
-      const { run: run2 } = f.database.workflows.createRun(unknown.id, f.itemId);
+      const again = f.database.workflows.createDefinition('failing-delegate-flow', {
+        steps: [{ key: 'worktree', kind: 'worktree', payload: { branch: 'hulane/x' } }],
+      }).definition;
+      const { run: run2 } = f.database.workflows.createRun(again.id, f.itemId);
       enqueueWorkflowAdvance(f.database, run2.id, f.cmdb.id);
       await runner.turn();
       const detail2 = f.database.workflows.detail(run2.id)!;
-      assert.match(detail2.steps.find(step => step.step_key === 'mystery')!.error!, /没有已注册的执行器/);
+      assert.match(detail2.steps.find(step => step.step_key === 'worktree')!.error!, /hulane 侧建树失败/);
       assert.equal(detail2.run.status, 'failed');
     } finally { await runner.stop(); }
-  } finally { await f.runtime.stop(); f.dispose(); }
+  } finally { await runtime.stop(); f.dispose(); }
 });
