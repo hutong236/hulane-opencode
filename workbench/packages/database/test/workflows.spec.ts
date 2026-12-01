@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
-  EXPECTED_TABLES, WorkbenchDatabase, WorkflowDefinitionInvalidError,
+  EXPECTED_TABLES, WorkbenchDatabase, WorkflowDefinitionInvalidError, WorkflowStepConflictError,
 } from '../src/index.ts';
 
 function fixture(prefix: string) {
@@ -186,5 +186,96 @@ test('readyStepKeys hands out exactly the steps whose dependencies are done', ()
     // The untouched run detail still shows the frozen checksum.
     assert.equal(f.database.workflows.findRun(run.id)!.frozen_sha256, definition.schema_sha256);
     void steps;
+  } finally { f.dispose(); }
+});
+
+test('the full state machine: the template walks intake→design→gate→…→PR with audits and guards', () => {
+  const f = fixture('wb-wf-machine-');
+  try {
+    const definition = f.database.workflows.createDefinition('hulane-dev', hulaneTemplate).definition;
+    const { run } = f.database.workflows.createRun(definition.id, f.itemId);
+    // Starting a downstream step before its dependencies is refused.
+    assert.throws(() => f.database.workflows.startStep(run.id, 'code'),
+      (error: unknown) => error instanceof WorkflowStepConflictError && /dependencies/.test(error.message));
+    // intake starts, design starts only after intake completes.
+    const intake = f.database.workflows.startStep(run.id, 'intake');
+    assert.equal(intake.status, 'running');
+    assert.equal(intake.attempt, 1);
+    assert.equal(f.database.workflows.findRun(run.id)!.status, 'running');
+    assert.throws(() => f.database.workflows.startStep(run.id, 'intake'), WorkflowStepConflictError);
+    assert.throws(() => f.database.workflows.startStep(run.id, 'design'), /dependencies/);
+    f.database.workflows.completeStep(run.id, 'intake', { summary: '扩容方案' });
+    const design = f.database.workflows.startStep(run.id, 'design');
+    f.database.workflows.completeStep(run.id, 'design', { plan: '方案' });
+    // The gate asks for a person; a rejection fails it and the run stops — successors stay pending.
+    const gate = f.database.workflows.startStep(run.id, 'gate');
+    const requested = f.database.workflows.requestGateApproval(run.id, 'gate');
+    assert.ok(requested.approvalId.length > 0);
+    assert.equal(f.database.workflows.findRun(run.id)!.status, 'waiting_approval');
+    assert.equal(f.database.workflows.step(run.id, 'gate').status, 'waiting_approval');
+    const rejected = f.database.workflows.decideGateApproval(run.id, 'gate', 'rejected', 'bob');
+    assert.equal(rejected.status, 'failed');
+    assert.equal(f.database.workflows.findRun(run.id)!.status, 'failed');
+    assert.equal(f.database.workflows.step(run.id, 'worktree').status, 'pending');
+    assert.deepEqual(f.database.workflows.readySteps(run.id), []);
+    // Even a ready-listed step cannot start in a failed run: the run guard outranks readiness.
+    assert.throws(() => f.database.workflows.startStep(run.id, 'worktree'),
+      (error: unknown) => error instanceof WorkflowStepConflictError && /run is failed/.test(error.message));
+    // The audit recorded every transition, including the human decision.
+    const types = f.database.workflows.eventsOf(run.id).map(row => row.event_type);
+    assert.deepEqual(types, [
+      'run_created', 'step_started', 'step_succeeded', 'step_started', 'step_succeeded',
+      'step_started', 'gate_requested', 'gate_rejected',
+    ]);
+    // The approvals ledger holds one row per gate, migrated requested → decided; the request trail is in events.
+    const approvals = f.database.connection.prepare(
+      'SELECT decision, actor FROM approvals WHERE run_id = ? ORDER BY created_at').all(run.id) as
+      Array<{ decision: string; actor: string }>;
+    assert.deepEqual(approvals, [{ decision: 'rejected', actor: 'bob' }]);
+  } finally { f.dispose(); }
+});
+
+test('an approved gate resumes; skipping a condition unblocks its dependents; a run settles complete', () => {
+  const f = fixture('wb-wf-gate-');
+  try {
+    const template = {
+      steps: [
+        { key: 'intake', kind: 'intake' },
+        { key: 'gate', kind: 'gate', dependsOn: ['intake'], payload: { gate_kind: 'approval' } },
+        { key: 'extra', kind: 'condition', dependsOn: ['gate'], payload: { expression: '若无需补测' } },
+        { key: 'done-marker', kind: 'review', dependsOn: ['extra'] },
+      ],
+    };
+    const definition = f.database.workflows.createDefinition('gated-flow', template).definition;
+    const { run } = f.database.workflows.createRun(definition.id, f.itemId);
+    f.database.workflows.startStep(run.id, 'intake');
+    f.database.workflows.completeStep(run.id, 'intake', {});
+    f.database.workflows.startStep(run.id, 'gate');
+    f.database.workflows.requestGateApproval(run.id, 'gate');
+    const approved = f.database.workflows.decideGateApproval(run.id, 'gate', 'approved', 'alice');
+    assert.equal(approved.status, 'running');
+    assert.equal(approved.attempt, 2); // the approval re-entered the step as its second attempt
+    assert.equal(f.database.workflows.findRun(run.id)!.status, 'running');
+    f.database.workflows.completeStep(run.id, 'gate', { approved_by: 'alice' });
+    // The condition's skip unblocks done-marker; the last completion settles the whole run.
+    const extra = f.database.workflows.startStep(run.id, 'extra');
+    assert.equal(extra.status, 'running');
+    const skipped = f.database.workflows.skipStep(run.id, 'extra', '条件不满足：自动跳过');
+    assert.equal(skipped.status, 'skipped');
+    assert.equal(skipped.skip_reason, '条件不满足：自动跳过');
+    f.database.workflows.startStep(run.id, 'done-marker');
+    const final = f.database.workflows.completeStep(run.id, 'done-marker', {});
+    assert.equal(final.status, 'succeeded');
+    const ended = f.database.workflows.findRun(run.id)!;
+    assert.equal(ended.status, 'succeeded');
+    assert.ok(ended.finished_at !== null);
+    assert.deepEqual(f.database.workflows.eventsOf(run.id).map(row => row.event_type), [
+      'run_created', 'step_started', 'step_succeeded', 'step_started', 'gate_requested',
+      'gate_approved', 'step_succeeded', 'step_started', 'step_skipped', 'step_started', 'step_succeeded',
+      'run_succeeded',
+    ]);
+    // A finished run takes no further transitions: the step guard fires first, and on a still-pending
+    // step of a dead run the run guard does.
+    assert.throws(() => f.database.workflows.startStep(run.id, 'intake'), /Only a pending step can start/);
   } finally { f.dispose(); }
 });

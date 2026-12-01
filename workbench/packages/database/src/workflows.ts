@@ -54,6 +54,14 @@ export interface WorkflowRunDetail {
   events: Array<{ seq: number; source: string; event_type: string; payload: Record<string, unknown>; occurred_at: string }>;
 }
 
+/** The step (or its run) was not in the state the transition needs: reload, re-decide, never force. */
+export class WorkflowStepConflictError extends Error {
+  constructor(message = 'The workflow step changed since it was loaded; reload and retry') {
+    super(message);
+    this.name = 'WorkflowStepConflictError';
+  }
+}
+
 /** The definition document did not pass validation: the errors are what the caller shows. */
 export class WorkflowDefinitionInvalidError extends Error {
   readonly errors: string[];
@@ -219,6 +227,192 @@ export class WorkflowRepository {
     if (run === null) return null;
     const definition = this.findDefinition(run.definition_id)!;
     return { run, definition, steps: this.stepsOf(runId), events: this.eventsOf(runId) };
+  }
+
+  /**
+   * Starts one step: pending, its dependencies all satisfied, and the run itself live. The attempt opens,
+   * `started_at` lands, the audit records the start.
+   */
+  startStep(runId: string, stepKey: string): WorkflowStepRecord {
+    const step = this.step(runId, stepKey);
+    if (step.status !== 'pending') throw new WorkflowStepConflictError('Only a pending step can start');
+    const run = this.findRun(runId)!;
+    if (['succeeded', 'failed', 'cancelled'].includes(run.status)) {
+      throw new WorkflowStepConflictError(`The run is ${run.status}; no step starts in it`);
+    }
+    const ready = this.readySteps(runId);
+    if (!ready.includes(stepKey)) {
+      throw new WorkflowStepConflictError(`"${stepKey}" waits on dependencies that are not done yet`);
+    }
+    const now = new Date().toISOString();
+    const changed = this.db.transaction((): boolean => {
+      const claimed = this.db.prepare(`
+        UPDATE workflow_steps SET status = 'running', attempt = attempt + 1, started_at = ?
+        WHERE id = ? AND status = 'pending'
+      `).run(now, step.id).changes === 1;
+      if (!claimed) return false;
+      if (run.started_at === null) {
+        this.db.prepare("UPDATE workflow_runs SET status = 'running', started_at = ? WHERE id = ?")
+          .run(now, runId);
+      }
+      this.appendEvent(runId, step.id, 'engine', 'step_started', { key: stepKey, attempt: step.attempt + 1 }, now);
+      return true;
+    }).immediate();
+    if (!changed) throw new WorkflowStepConflictError();
+    return this.step(runId, stepKey);
+  }
+
+  /** Finishes a started step with its output. The run completes when the last step does. */
+  completeStep(runId: string, stepKey: string, output: Record<string, unknown>): WorkflowStepRecord {
+    const step = this.step(runId, stepKey);
+    if (step.status !== 'running') throw new WorkflowStepConflictError('Only a running step can complete');
+    const now = new Date().toISOString();
+    const changed = this.db.transaction((): boolean => {
+      const settled = this.db.prepare(`
+        UPDATE workflow_steps SET status = 'succeeded', output_json = ?, finished_at = ?
+        WHERE id = ? AND status = 'running'
+      `).run(JSON.stringify(output ?? {}), now, step.id).changes === 1;
+      if (!settled) return false;
+      this.appendEvent(runId, step.id, 'engine', 'step_succeeded', { key: stepKey }, now);
+      this.settleRunIfComplete(runId, now);
+      return true;
+    }).immediate();
+    if (!changed) throw new WorkflowStepConflictError();
+    return this.step(runId, stepKey);
+  }
+
+  /** Marks a started step failed: the run stops — successors stay pending, never running past a failure. */
+  failStep(runId: string, stepKey: string, error: string): WorkflowStepRecord {
+    if (typeof error !== 'string' || !error.trim() || error.length > 2000) {
+      throw new Error('A step error is 1–2000 characters');
+    }
+    const step = this.step(runId, stepKey);
+    if (step.status !== 'running') throw new WorkflowStepConflictError('Only a running step can fail');
+    const now = new Date().toISOString();
+    const changed = this.db.transaction((): boolean => {
+      const marked = this.db.prepare(`
+        UPDATE workflow_steps SET status = 'failed', error = ?, finished_at = ?
+        WHERE id = ? AND status = 'running'
+      `).run(error, now, step.id).changes === 1;
+      if (!marked) return false;
+      this.db.prepare(`
+        UPDATE workflow_runs SET status = 'failed', finished_at = ?
+        WHERE id = ? AND status IN ('pending','running')
+      `).run(now, runId);
+      this.appendEvent(runId, step.id, 'engine', 'step_failed', { key: stepKey, error }, now);
+      return true;
+    }).immediate();
+    if (!changed) throw new WorkflowStepConflictError();
+    return this.step(runId, stepKey);
+  }
+
+  /** Records why a condition step was skipped; its dependents treat the skip as done. */
+  skipStep(runId: string, stepKey: string, reason: string): WorkflowStepRecord {
+    if (typeof reason !== 'string' || !reason.trim() || reason.length > 500) {
+      throw new Error('A skip reason is 1–500 characters');
+    }
+    const step = this.step(runId, stepKey);
+    if (step.status !== 'pending' && step.status !== 'running') {
+      throw new WorkflowStepConflictError('Only a pending or running step can be skipped');
+    }
+    const now = new Date().toISOString();
+    const changed = this.db.transaction((): boolean => {
+      const skipped = this.db.prepare(`
+        UPDATE workflow_steps SET status = 'skipped', skip_reason = ?, finished_at = ?
+        WHERE id = ? AND status IN ('pending','running')
+      `).run(reason, now, step.id).changes === 1;
+      if (!skipped) return false;
+      this.appendEvent(runId, step.id, 'engine', 'step_skipped', { key: stepKey, reason }, now);
+      this.settleRunIfComplete(runId, now);
+      return true;
+    }).immediate();
+    if (!changed) throw new WorkflowStepConflictError();
+    return this.step(runId, stepKey);
+  }
+
+  /**
+   * A gate step asks for a person: the step pauses at `waiting_approval` and the decision is recorded in
+   * `approvals`. The person approves or rejects; approve resumes the step to running (the engine re-enters it),
+   * a rejection fails it — the run stops, successors stay pending.
+   */
+  requestGateApproval(runId: string, stepKey: string): { step: WorkflowStepRecord; approvalId: string } {
+    const step = this.step(runId, stepKey);
+    if (step.status !== 'running') throw new WorkflowStepConflictError('Only a running gate can ask for approval');
+    const now = new Date().toISOString();
+    const approvalId = randomUUID();
+    const changed = this.db.transaction((): boolean => {
+      const paused = this.db.prepare(`
+        UPDATE workflow_steps SET status = 'waiting_approval' WHERE id = ? AND status = 'running'
+      `).run(step.id).changes === 1;
+      if (!paused) return false;
+      this.db.prepare(`
+        UPDATE workflow_runs SET status = 'waiting_approval' WHERE id = ?
+      `).run(runId);
+      this.db.prepare(`
+        INSERT INTO approvals(id, run_id, step_id, decision, actor, created_at) VALUES (?, ?, ?, 'requested', ?, ?)
+      `).run(approvalId, runId, step.id, 'engine', now);
+      this.appendEvent(runId, step.id, 'engine', 'gate_requested', { key: stepKey }, now);
+      return true;
+    }).immediate();
+    if (!changed) throw new WorkflowStepConflictError();
+    return { step: this.step(runId, stepKey), approvalId };
+  }
+
+  /** The person's decision on a gate: approve resumes the step; reject fails it and stops the run. */
+  decideGateApproval(runId: string, stepKey: string, decision: 'approved' | 'rejected', actor: string): WorkflowStepRecord {
+    if (typeof actor !== 'string' || !actor.trim() || actor.length > 100) throw new Error('Invalid actor');
+    const step = this.step(runId, stepKey);
+    if (step.status !== 'waiting_approval') {
+      throw new WorkflowStepConflictError('Only a step waiting for approval can be decided');
+    }
+    const now = new Date().toISOString();
+    const changed = this.db.transaction((): boolean => {
+      const open = this.db.prepare(`
+        SELECT id FROM approvals WHERE run_id = ? AND step_id = ? AND decision = 'requested'
+      `).get(runId, step.id) as { id: string } | undefined;
+      if (open === undefined) return false;
+      this.db.prepare('UPDATE approvals SET decision = ?, actor = ? WHERE id = ?')
+        .run(decision, actor, open.id);
+      if (decision === 'approved') {
+        this.db.prepare(`
+          UPDATE workflow_steps SET status = 'running', attempt = attempt + 1 WHERE id = ?
+        `).run(step.id);
+        this.db.prepare("UPDATE workflow_runs SET status = 'running' WHERE id = ?").run(runId);
+        this.appendEvent(runId, step.id, 'human', 'gate_approved', { key: stepKey, actor }, now);
+      } else {
+        this.db.prepare(`
+          UPDATE workflow_steps SET status = 'failed', error = '审批拒绝', finished_at = ? WHERE id = ?
+        `).run(now, step.id);
+        this.db.prepare(`
+          UPDATE workflow_runs SET status = 'failed', finished_at = ? WHERE id = ?
+        `).run(now, runId);
+        this.appendEvent(runId, step.id, 'human', 'gate_rejected', { key: stepKey, actor }, now);
+      }
+      return true;
+    }).immediate();
+    if (!changed) throw new WorkflowStepConflictError();
+    return this.step(runId, stepKey);
+  }
+
+  /** A run succeeded when every step is succeeded or skipped. */
+  private settleRunIfComplete(runId: string, now: string): void {
+    const open = this.db.prepare(`
+      SELECT COUNT(*) AS n FROM workflow_steps WHERE run_id = ? AND status NOT IN ('succeeded','skipped')
+    `).get(runId) as { n: number };
+    if (open.n === 0) {
+      this.db.prepare(`
+        UPDATE workflow_runs SET status = 'succeeded', finished_at = ? WHERE id = ?
+      `).run(now, runId);
+      this.appendEvent(runId, null, 'engine', 'run_succeeded', {}, now);
+    }
+  }
+
+  /** One step of a run, by its key. */
+  step(runId: string, stepKey: string): WorkflowStepRecord {
+    const row = this.db.prepare(`${SELECT_STEPS} WHERE s.run_id = ? AND s.step_key = ?`)
+      .get(runId, stepKey) as StepRow | undefined;
+    if (row === undefined) throw new Error('Workflow step not found');
+    return stepOf(row);
   }
 
   /** The steps a run may start next: pending, every dependency succeeded or skipped. */

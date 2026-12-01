@@ -38,7 +38,7 @@ export {
 export { WorkItemRepository, WorkItemConflictError } from './work-items.js';
 export { JobRepository, JobConflictError } from './jobs.js';
 export type { JobRecord, JobState, JobAttemptRecord } from './jobs.js';
-export { WorkflowRepository, WorkflowDefinitionInvalidError } from './workflows.js';
+export { WorkflowRepository, WorkflowDefinitionInvalidError, WorkflowStepConflictError } from './workflows.js';
 export type {
   WorkflowDefinitionRecord, WorkflowRunRecord, WorkflowStepRecord, WorkflowRunDetail,
 } from './workflows.js';
