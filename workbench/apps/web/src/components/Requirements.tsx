@@ -4,6 +4,7 @@ import {
 } from 'antd';
 import { ConfirmAction, DataTable } from './UiPrimitives';
 import { ImpactPanel } from './ImpactPanel';
+import { SubtasksPanel } from './SubtasksPanel';
 import { RequirementDiffView } from './RequirementDiffView';
 import { SafeMarkdown } from './SafeMarkdown';
 import {
@@ -121,6 +122,7 @@ export function Requirements() {
   const [detail, setDetail] = useState<Requirement | null>(null);
   const [historyFor, setHistoryFor] = useState<Requirement | null>(null);
   const [impactFor, setImpactFor] = useState<Requirement | null>(null);
+  const [splitFor, setSplitFor] = useState<Requirement | null>(null);
   const [versions, setVersions] = useState<RequirementVersion[] | null>(null);
   const [viewedVersion, setViewedVersion] = useState<RequirementVersion | null>(null);
   // The comparison of two versions: the selection, the stored comparisons and the one on show.
@@ -277,6 +279,7 @@ export function Requirements() {
             <Button size="small" onClick={() => openDetail(row)} aria-label="详情">详情</Button>
             <Button size="small" onClick={() => void openHistory(row)} aria-label="版本历史">版本历史</Button>
             <Button size="small" onClick={() => setImpactFor(row)} aria-label={`影响分析 ${row.requirement_key}`}>影响分析</Button>
+            <Button size="small" onClick={() => setSplitFor(row)} aria-label={`任务拆分 ${row.requirement_key}`}>任务拆分</Button>
           </Space> },
         ]} />
     </>}
@@ -350,6 +353,7 @@ export function Requirements() {
     </Modal>
 
     {impactFor && <ImpactPanel requirement={impactFor} open onClose={() => setImpactFor(null)} />}
+    {splitFor && <SubtasksPanel requirement={splitFor} open onClose={() => setSplitFor(null)} />}
     <Modal title={historyFor ? `${historyFor.requirement_key} 的版本历史` : ''} open={historyFor !== null}
       onCancel={closeHistory} footer={null} width={860}>
       {formError && historyFor && !editOpen && !createOpen && <Alert type="error" showIcon message="操作失败"

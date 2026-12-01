@@ -1253,3 +1253,205 @@ export function patchImpactCandidate(
       };
     }, signal);
 }
+
+/** The requirement subtasks of WB-008: a version's approved candidates split into per-project tasks. */
+export type SubtaskStatusView = 'draft' | 'confirmed' | 'queued';
+export interface SubtaskView {
+  id: string;
+  requirement_id: string;
+  requirement_version_id: string;
+  version_sha256: string;
+  analysis_id: string;
+  project_id: string;
+  project_slug: string;
+  project_name: string;
+  title: string;
+  objective: string;
+  boundary: string;
+  input_contract: string;
+  output_contract: string;
+  acceptance: string[];
+  execution_order: number;
+  risk: string;
+  status: SubtaskStatusView;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+export interface SubtaskEventView {
+  id: string;
+  subtask_id: string;
+  actor: string;
+  action: 'created' | 'updated' | 'confirmed' | 'queued' | 'deleted' |
+    'dependency_added' | 'dependency_removed';
+  detail: Record<string, unknown>;
+  created_at: string;
+}
+export interface SubtaskDetail {
+  subtask: SubtaskView;
+  dependencies: SubtaskView[];
+  dependents: SubtaskView[];
+  events: SubtaskEventView[];
+}
+export interface DispatchView {
+  dispatch: { id: string; dispatch_key: string; actor: string; created_at: string };
+  subtasks: SubtaskView[];
+  replayed: boolean;
+}
+
+function decodeSubtask(value: unknown): SubtaskView {
+  if (!value || typeof value !== 'object') throw new Error('Invalid subtask');
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || typeof row.requirement_id !== 'string' ||
+      typeof row.requirement_version_id !== 'string' || typeof row.version_sha256 !== 'string' ||
+      typeof row.analysis_id !== 'string' || typeof row.project_id !== 'string' ||
+      typeof row.project_slug !== 'string' || typeof row.project_name !== 'string' ||
+      typeof row.title !== 'string' || typeof row.objective !== 'string' ||
+      typeof row.boundary !== 'string' || typeof row.input_contract !== 'string' ||
+      typeof row.output_contract !== 'string' || !Array.isArray(row.acceptance) ||
+      row.acceptance.some(item => typeof item !== 'string') ||
+      typeof row.execution_order !== 'number' || typeof row.risk !== 'string' ||
+      !['draft', 'confirmed', 'queued'].includes(row.status as string) ||
+      typeof row.revision !== 'number' || typeof row.created_at !== 'string' ||
+      typeof row.updated_at !== 'string') {
+    throw new Error('Invalid subtask');
+  }
+  return { ...row, acceptance: row.acceptance as string[], status: row.status as SubtaskStatusView } as SubtaskView;
+}
+function decodeSubtaskList(value: unknown): SubtaskView[] {
+  if (!Array.isArray(value)) throw new Error('Invalid subtask list');
+  return value.map(decodeSubtask);
+}
+function decodeSubtaskEvent(value: unknown): SubtaskEventView {
+  if (!value || typeof value !== 'object') throw new Error('Invalid subtask event');
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || typeof row.subtask_id !== 'string' || typeof row.actor !== 'string' ||
+      typeof row.action !== 'string' || !(row.detail && typeof row.detail === 'object') ||
+      typeof row.created_at !== 'string') {
+    throw new Error('Invalid subtask event');
+  }
+  return { ...row, detail: row.detail as Record<string, unknown> } as SubtaskEventView;
+}
+
+function subtaskPath(requirementId: string, rest = ''): string {
+  if (!PROJECT_ID.test(requirementId)) throw new ApiError('需求 ID 无效', 400);
+  return `/api/requirements/${requirementId}/subtasks${rest}`;
+}
+
+/** Drafts per-project tasks from approved impact candidates; a repeat adds nothing for projects already drafted. */
+export function draftSubtasks(
+  requirementId: string,
+  drafts: Array<{ projectId: string; title: string; objective: string; boundary?: string;
+    inputContract?: string; outputContract?: string; acceptance?: string[]; executionOrder?: number; risk?: string }>,
+  actor: string, signal?: AbortSignal,
+): Promise<{ subtasks: SubtaskView[]; created: number }> {
+  return postJson(subtaskPath(requirementId, '/draft'), 'POST', { drafts, actor }, (value) => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { subtasks?: unknown }).subtasks) ||
+        typeof (value as { created?: unknown }).created !== 'number') {
+      throw new Error('Invalid subtask draft');
+    }
+    return {
+      subtasks: ((value as { subtasks: unknown[] }).subtasks).map(decodeSubtask),
+      created: (value as { created: number }).created,
+    };
+  }, signal);
+}
+export function listSubtasks(requirementId: string, signal?: AbortSignal): Promise<SubtaskView[]> {
+  return requestJson(subtaskPath(requirementId), decodeSubtaskList, signal);
+}
+export function getSubtask(requirementId: string, subtaskId: string, signal?: AbortSignal): Promise<SubtaskDetail> {
+  return requestJson(`${subtaskPath(requirementId)}/${subtaskId}`, (value) => {
+    if (!value || typeof value !== 'object' || !(value as { subtask?: unknown }).subtask ||
+        !Array.isArray((value as { dependencies?: unknown }).dependencies) ||
+        !Array.isArray((value as { dependents?: unknown }).dependents) ||
+        !Array.isArray((value as { events?: unknown }).events)) {
+      throw new Error('Invalid subtask detail');
+    }
+    const row = value as { subtask: unknown; dependencies: unknown[]; dependents: unknown[]; events: unknown[] };
+    return {
+      subtask: decodeSubtask(row.subtask),
+      dependencies: row.dependencies.map(decodeSubtask),
+      dependents: row.dependents.map(decodeSubtask),
+      events: row.events.map(decodeSubtaskEvent),
+    };
+  }, signal);
+}
+/** The runner-visible answer: confirmed and queued tasks of one version, drafts absent by construction. */
+export function getDispatchableSubtasks(
+  requirementId: string, version: number, signal?: AbortSignal,
+): Promise<SubtaskView[]> {
+  return requestJson(`${subtaskPath(requirementId)}/dispatchable?version=${version}`, (value) => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { subtasks?: unknown }).subtasks)) {
+      throw new Error('Invalid dispatchable list');
+    }
+    return ((value as { subtasks: unknown[] }).subtasks).map(decodeSubtask);
+  }, signal);
+}
+export function patchSubtask(
+  requirementId: string, subtaskId: string,
+  input: { expectedRevision: number; actor: string; patch: Partial<{
+    title: string; objective: string; boundary: string; inputContract: string; outputContract: string;
+    acceptance: string[]; executionOrder: number; risk: string;
+  }> },
+  signal?: AbortSignal,
+): Promise<SubtaskView> {
+  return postJson(`${subtaskPath(requirementId)}/${subtaskId}`, 'PATCH', input, decodeSubtask, signal);
+}
+/** One idempotency key for the batch: the same key replays to the stored dispatch. */
+export function dispatchSubtasks(
+  requirementId: string,
+  input: { dispatchKey: string; tasks: Array<{ subtaskId: string; expectedRevision: number }>; actor: string },
+  signal?: AbortSignal,
+): Promise<DispatchView> {
+  return postJson(subtaskPath(requirementId, '/dispatch'), 'POST', input, (value) => {
+    if (!value || typeof value !== 'object' || !(value as { dispatch?: unknown }).dispatch ||
+        !Array.isArray((value as { subtasks?: unknown }).subtasks) ||
+        typeof (value as { replayed?: unknown }).replayed !== 'boolean') {
+      throw new Error('Invalid dispatch');
+    }
+    const row = value as { dispatch: Record<string, unknown>; subtasks: unknown[]; replayed: boolean };
+    if (typeof row.dispatch.id !== 'string' || typeof row.dispatch.dispatch_key !== 'string') {
+      throw new Error('Invalid dispatch');
+    }
+    return {
+      dispatch: row.dispatch as DispatchView['dispatch'],
+      subtasks: row.subtasks.map(decodeSubtask),
+      replayed: row.replayed,
+    };
+  }, signal);
+}
+export function queueSubtask(
+  requirementId: string, subtaskId: string, input: { expectedRevision: number; actor: string },
+  signal?: AbortSignal,
+): Promise<SubtaskView> {
+  return postJson(`${subtaskPath(requirementId)}/${subtaskId}/queue`, 'POST', input, decodeSubtask, signal);
+}
+export function addSubtaskDependency(
+  requirementId: string, subtaskId: string, input: { dependsOnId: string; actor: string },
+  signal?: AbortSignal,
+): Promise<{ dependencies: SubtaskView[] }> {
+  return postJson(`${subtaskPath(requirementId)}/${subtaskId}/dependencies`, 'POST', input, (value) => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { dependencies?: unknown }).dependencies)) {
+      throw new Error('Invalid dependency');
+    }
+    return { dependencies: ((value as { dependencies: unknown[] }).dependencies).map(decodeSubtask) };
+  }, signal);
+}
+export async function removeSubtaskDependency(
+  requirementId: string, subtaskId: string, dependsOnId: string, actor: string, signal?: AbortSignal,
+): Promise<void> {
+  const path = `${subtaskPath(requirementId)}/${subtaskId}/dependencies/${dependsOnId}?actor=${encodeURIComponent(actor)}`;
+  const response = await fetch(path, { method: 'DELETE', signal, cache: 'no-store' }).catch(() => null);
+  if (response === null || (response.status !== 204 && response.status !== 404)) {
+    throw new ApiError('移除依赖失败，请重试', response?.status ?? 0);
+  }
+}
+export async function removeSubtask(
+  requirementId: string, subtaskId: string, signal?: AbortSignal,
+): Promise<void> {
+  const path = `${subtaskPath(requirementId)}/${subtaskId}`;
+  const response = await fetch(path, { method: 'DELETE', signal, cache: 'no-store' }).catch(() => null);
+  if (response === null || (response.status !== 204 && response.status !== 404)) {
+    throw new ApiError('移除子任务失败，请重试', response?.status ?? 0);
+  }
+}
