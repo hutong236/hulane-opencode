@@ -11,11 +11,22 @@
  */
 import process from 'node:process';
 import readline from 'node:readline';
+import { writeFileSync } from 'node:fs';
 
 const env = process.env;
 const items = new Map();
 let seq = 0;
 const now = () => new Date().toISOString();
+if (env.FAKE_HULANE_SEED) {
+  const [id, status, revision] = env.FAKE_HULANE_SEED.split(':');
+  const number = 55;
+  items.set(id, {
+    id, title: '预置工单', status, risk_level: 'low', delivery_required: false, skip_allowed: false,
+    human_approval: 'approved', issue_pending: false, issue_number: number,
+    github_issue_url: `https://github.com/example/repo/issues/${number}`,
+    revision: Number(revision), created_at: now(), updated_at: now(),
+  });
+}
 
 function send(message) {
   process.stdout.write(`${JSON.stringify(message)}\n`);
@@ -50,6 +61,7 @@ function openWorkItem(args) {
     updated_at: now(),
   };
   items.set(id, item);
+  persistStore();
   return {
     item,
     projection_file: '/fake/projection.md',
@@ -80,6 +92,13 @@ function flush(args) {
     issue_url: item.github_issue_url,
     reused_existing_issue: false,
   };
+}
+
+/** The fake's own store, mirrored to a file so a test can prove the hulane side got exactly one ticket. */
+function persistStore() {
+  if (env.FAKE_HULANE_STORE) {
+    try { writeFileSync(env.FAKE_HULANE_STORE, JSON.stringify([...items.values()])); } catch { /* best effort */ }
+  }
 }
 
 function status(args) {
