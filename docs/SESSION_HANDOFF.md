@@ -1242,3 +1242,10 @@ npm test
 - Files: `workbench/e2e/real-workflow.spec.ts`.
 - Validation: the case passes locally (6.8 s — the walk settles in well under the budget); the full browser suite 82/82 `--retries=0`; web unit 52/52. New SHA CI pending.
 - Next: CI on this SHA; if green, WB-013 is delivered and waits for #17's acceptance.
+
+### WB-013 CI fix 2 — the executor's own changes were never committed (2026-12-02)
+- Step / acceptance: CI on `42cd061` failed the browser acceptance with the inline diagnosis working exactly as designed: `worktree: 步骤类型 worktree 没有已注册的执行器` — the CP4 commit (`3e437bd`) carried the page/template/tests but its `git add` list omitted `workbench/apps/worker`, leaving the executor's worktree-coordination and injected-delegate-override changes uncommitted while every local suite ran green against the working tree. Both changes are now committed.
+- Branch: `feat/workflow-schema`; parent verified `42cd061`.
+- Files: `workbench/apps/worker/src/workflow-advance.ts`, `workbench/apps/worker/test/workflow-advance.spec.ts`.
+- Validation: local advance suite 5/5 against the committed tree; new SHA CI pending.
+- Next: CI on `5c75a0e`; if green, WB-013 is delivered and waits for #17's acceptance.
