@@ -310,13 +310,13 @@ export class JobRepository {
         }
         const exhausted = row.attempt_count >= row.max_attempts;
         const nextState = row.cancellation_requested === 1 || exhausted ? 'needs_attention' : 'pending';
+        // A reclaimed lease is due at once: the holder is dead, so no backoff guards anything here — the
+        // backoff belongs to failures, where the same world that broke the attempt is still there.
         this.db.prepare(`
           UPDATE jobs SET state = ?, lease_owner = NULL, lease_expires_at = NULL,
-            next_run_at = ?, updated_at = ?
+            next_run_at = NULL, updated_at = ?
           WHERE id = ? AND state = 'running' AND lease_expires_at < ?
-        `).run(nextState,
-          nextState === 'pending' ? new Date(Date.now() + backoffDelayMs(row.attempt_count)).toISOString() : null,
-          now, row.id, now);
+        `).run(nextState, now, row.id, now);
         reclaimed.push(jobOf(this.row(row.id)!));
       }
     }).immediate();

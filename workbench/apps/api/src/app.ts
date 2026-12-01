@@ -6,6 +6,7 @@ import { readRepositoryStatus } from './repository-status.js';
 import { OpenCodeServers, registerOpenCodeRoutes, type OpenCodeOptions } from './opencode.js';
 import { registerImpactRoutes } from './impact.js';
 import { HulaneSyncService, registerWorkItemRoutes, type HulaneOptions } from './hulane.js';
+import { registerJobRoutes } from './jobs.js';
 import { registerSubtaskRoutes } from './subtasks.js';
 import { registerProjectSignalRoutes } from './project-signals.js';
 import { registerRequirementRoutes } from './requirements.js';
@@ -142,6 +143,7 @@ export function buildApp(options: { database?: WorkbenchDatabase; opencode?: Ope
   registerImpactRoutes(app, database, () => opencode);
   registerSubtaskRoutes(app, database);
   registerWorkItemRoutes(app, database, hulane);
+  registerJobRoutes(app, database);
   registerOpenCodeRoutes(app, () => opencode);
   return app;
 }
