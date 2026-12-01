@@ -96,7 +96,7 @@ test('invalid documents are refused with every problem named', () => {
       [{ steps: [{ key: 'a', kind: 'intake' }, { key: 'a', kind: 'test', payload: { command: 'x' } }] }, /duplicate/],
       [{ steps: [{ key: 'a', kind: 'test', payload: {} }] }, /command/],
       [{ steps: [{ key: 'a', kind: 'gate', payload: {} }] }, /gate_kind/],
-      [{ steps: [{ key: 'a', kind: 'condition', payload: { expression: '' } }] }, /expression/],
+      [{ steps: [{ key: 'a', kind: 'condition', payload: { expression: '' } }] }, /exactly one of skip_when or expression/],
       [{ steps: [{ key: 'a', kind: 'intake', dependsOn: ['ghost'] }] }, /unknown step/],
       [{
         steps: [
@@ -253,10 +253,9 @@ test('an approved gate resumes; skipping a condition unblocks its dependents; a 
     f.database.workflows.startStep(run.id, 'gate');
     f.database.workflows.requestGateApproval(run.id, 'gate');
     const approved = f.database.workflows.decideGateApproval(run.id, 'gate', 'approved', 'alice');
-    assert.equal(approved.status, 'running');
-    assert.equal(approved.attempt, 2); // the approval re-entered the step as its second attempt
+    // The person's vote IS the gate's work: the step settles succeeded and the run resumes.
+    assert.equal(approved.status, 'succeeded');
     assert.equal(f.database.workflows.findRun(run.id)!.status, 'running');
-    f.database.workflows.completeStep(run.id, 'gate', { approved_by: 'alice' });
     // The condition's skip unblocks done-marker; the last completion settles the whole run.
     const extra = f.database.workflows.startStep(run.id, 'extra');
     assert.equal(extra.status, 'running');
@@ -271,7 +270,7 @@ test('an approved gate resumes; skipping a condition unblocks its dependents; a 
     assert.ok(ended.finished_at !== null);
     assert.deepEqual(f.database.workflows.eventsOf(run.id).map(row => row.event_type), [
       'run_created', 'step_started', 'step_succeeded', 'step_started', 'gate_requested',
-      'gate_approved', 'step_succeeded', 'step_started', 'step_skipped', 'step_started', 'step_succeeded',
+      'gate_approved', 'step_started', 'step_skipped', 'step_started', 'step_succeeded',
       'run_succeeded',
     ]);
     // A finished run takes no further transitions: the step guard fires first, and on a still-pending

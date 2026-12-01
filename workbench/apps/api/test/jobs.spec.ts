@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { WorkbenchDatabase, type RequirementContent } from '@hulane/workbench-database';
 import { WorkerRuntime } from '@hulane/workbench-worker';
 import { buildApp } from '../src/app.js';
+import { createWorkflowAdvanceHandler } from '@hulane/workbench-worker';
 
 const content: RequirementContent = {
   title: 't', background: '', goal: '', scope: '', priority: 'high', risk: '',
@@ -23,6 +24,15 @@ function fixture() {
   const cmdbRoot = join(temp, 'cmdb');
   mkdirSync(cmdbRoot, { recursive: true });
   const cmdb = database.projects.create({ slug: 'cmdb', name: 'CMDB', repoRoot: realpathSync(cmdbRoot) });
+  const requirement = database.requirements.create({
+    requirementKey: 'REQ-701',
+    content: {
+      title: 't', background: '', goal: '', scope: '', priority: 'high', risk: '',
+      environment: '扩容依赖 MySQL', acceptanceCriteria: [{ id: 'AC-1', text: 'a' }],
+    },
+    actor: 'alice', summary: '初稿',
+  });
+  const versionId = database.requirements.versions(requirement.id).at(-1)!.id;
   const app = buildApp({ database });
   const worker = new WorkerRuntime({ workerId: 'api-test-worker', pollIntervalMs: 50, database });
   worker.handle('workbench.echo', async job => ({
@@ -32,6 +42,8 @@ function fixture() {
   // The list test's kinds claim nothing fancy — they just need a handler so a claim settles them.
   worker.handle('k1', async job => ({ outcome: 'succeeded', result: { kind: job.kind } }));
   worker.handle('k2', async job => ({ outcome: 'succeeded', result: { kind: job.kind } }));
+  // The workflow engine rides the same queue: the fixture's worker advances runs like the process would.
+  worker.handle('workflow.advance', createWorkflowAdvanceHandler(database));
   const call = async (method: 'GET' | 'POST', url: string, payload?: unknown) => {
     const response = await app.inject({
       method, url, ...(payload === undefined ? {} : { payload: payload as Record<string, unknown> }),
@@ -39,7 +51,7 @@ function fixture() {
     return { status: response.statusCode, json: <T = any>() => response.json() as T };
   };
   return {
-    app, database, cmdb, worker, call,
+    app, database, cmdb, versionId, worker, call,
     dispose: async () => { await worker.stop(); await app.close(); database.close(); rmSync(temp, { recursive: true, force: true }); },
   };
 }
@@ -135,5 +147,54 @@ test('the echo helper enqueues the built-in kind a page can poll', async (t) => 
       projectId: f.cmdb.id, payload: {}, idempotencyKey: (created.json() as { idempotency_key: string }).idempotency_key,
     });
     assert.deepEqual([again.status, again.json().id], [200, created.json().id]);
+  } finally { await f.dispose(); }
+});
+
+test('the workflow API: define, start a run, the advance rides the queue, the gate decides', async (t) => {
+  const f = fixture();
+  try {
+    const defined = await f.call('POST', '/api/workflows', {
+      name: 'hulane-dev', document: { steps: [
+        { key: 'intake', kind: 'intake' },
+        { key: 'gate', kind: 'gate', dependsOn: ['intake'], payload: { gate_kind: 'approval' } },
+        { key: 'verify', kind: 'test', dependsOn: ['gate'], payload: { command: 'node --version' }, timeoutMs: 30000 },
+      ] },
+    });
+    assert.equal(defined.status, 201);
+    const definition = defined.json();
+    const invalid = await f.call('POST', '/api/workflows', {
+      name: 'hulane-dev', document: { steps: [{ key: 'BAD', kind: 'intake' }] },
+    });
+    assert.equal(invalid.status, 400);
+    assert.ok(Array.isArray(invalid.json().errors));
+    // A run needs an execution work item; create it the way the scaffold stores them.
+    const itemId = 'c1c1c1c1-0000-4000-8000-000000000001';
+    f.database.connection.prepare(`
+      INSERT INTO work_items(id, project_id, requirement_version_id, external_key, payload_json, created_at, updated_at)
+      VALUES (?, ?, ?, 'wb-013-api-1', '{}', ?, ?)
+    `).run(itemId, f.cmdb.id, f.versionId, new Date().toISOString(), new Date().toISOString());
+    const started = await f.call('POST', '/api/workflows/runs', { definitionId: definition.id, workItemId: itemId });
+    assert.equal(started.status, 201);
+    const runId = started.json().run.id;
+    assert.equal(started.json().steps.length, 3);
+    // The advance job rides the queue: the worker's turn walks intake and pauses the run at the gate.
+    await f.worker.turn();
+    const paused = await f.call('GET', `/api/workflows/runs/${runId}`);
+    assert.equal(paused.json().run.status, 'waiting_approval');
+    assert.deepEqual(paused.json().steps.map((row: { status: string }) => row.status),
+      ['succeeded', 'waiting_approval', 'pending']);
+    // The gate decision carries the person's name; then the released advance finishes the run.
+    const decided = await f.call('POST', `/api/workflows/runs/${runId}/gate/gate`,
+      { decision: 'approved', actor: 'alice' });
+    assert.equal(decided.json().status, 'succeeded');
+    await f.worker.turn();
+    const done = await f.call('GET', `/api/workflows/runs/${runId}`);
+    assert.equal(done.json().run.status, 'succeeded');
+    assert.deepEqual(done.json().steps.map((row: { status: string }) => row.status),
+      ['succeeded', 'succeeded', 'succeeded']);
+    // The audit is one GET away.
+    assert.deepEqual(done.json().events.map((row: { event_type: string }) => row.event_type),
+      ['run_created', 'step_started', 'step_succeeded', 'step_started', 'gate_requested',
+       'gate_approved', 'step_started', 'step_succeeded', 'run_succeeded']);
   } finally { await f.dispose(); }
 });

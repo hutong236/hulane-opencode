@@ -374,9 +374,10 @@ export class WorkflowRepository {
       this.db.prepare('UPDATE approvals SET decision = ?, actor = ? WHERE id = ?')
         .run(decision, actor, open.id);
       if (decision === 'approved') {
+        // The person's approval IS the gate's work: the step completes, the run resumes.
         this.db.prepare(`
-          UPDATE workflow_steps SET status = 'running', attempt = attempt + 1 WHERE id = ?
-        `).run(step.id);
+          UPDATE workflow_steps SET status = 'succeeded', finished_at = ? WHERE id = ?
+        `).run(now, step.id);
         this.db.prepare("UPDATE workflow_runs SET status = 'running' WHERE id = ?").run(runId);
         this.appendEvent(runId, step.id, 'human', 'gate_approved', { key: stepKey, actor }, now);
       } else {
