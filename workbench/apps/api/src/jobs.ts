@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import {
+  HULANE_DEV_TEMPLATE,
   JobConflictError, WorkbenchDatabase, WorkflowDefinitionInvalidError, type JobState,
 } from '@hulane/workbench-database';
 
@@ -125,24 +126,59 @@ export function registerJobRoutes(app: FastifyInstance, database: () => Workbenc
   app.post<{ Body: unknown }>('/api/workflows/runs', async (request, reply) => {
     const body = bodyOf(request.body);
     try {
-      if (typeof body.definitionId !== 'string' || typeof body.workItemId !== 'string') {
-        throw new Error('definitionId and workItemId are required');
+      if (typeof body.definitionId !== 'string' || !UUID.test(body.definitionId)) {
+        throw new Error('definitionId is required');
       }
+      if (typeof body.workItemId !== 'string' || !UUID.test(body.workItemId)) {
+        throw new Error('workItemId is required');
+      }
+      // The work item must exist before the run is created (its project is the advance's project).
+      const item = database().connection.prepare('SELECT id, project_id FROM work_items WHERE id = ?')
+        .get(body.workItemId) as { id: string; project_id: string } | undefined;
+      if (item === undefined) return reply.code(404).send({ error: 'Execution work item not found' });
       const { run, steps } = database().workflows.createRun(body.definitionId, body.workItemId);
       // The first advance rides the job queue; the page is never the owner of the walk.
-      const item = database().connection.prepare('SELECT project_id FROM work_items WHERE id = ?')
-        .get(body.workItemId) as { project_id: string } | undefined;
-      if (item === undefined) return reply.code(404).send({ error: 'Execution work item not found' });
       const { enqueueWorkflowAdvance } = await import('@hulane/workbench-worker');
       enqueueWorkflowAdvance(database(), run.id, item.project_id);
       return reply.code(201).send({ run, steps });
-    } catch (error) { return failure(reply, error); }
+    } catch (error) {
+      // Every failure here carries its real reason: the page shows why a run could not start.
+      const message = error instanceof Error ? error.message : '启动工作流失败';
+      const status = message === 'Workflow definition not found' || message === 'Execution work item not found' ? 404 : 400;
+      return reply.code(status).send({ error: message });
+    }
   });
 
   app.get<{ Params: { runId: string } }>('/api/workflows/runs/:runId', async (request, reply) => {
     const detail = database().workflows.detail(request.params.runId);
     if (detail === null) return reply.code(404).send({ error: 'Workflow run not found' });
     return detail;
+  });
+
+  // The page's list: every run of every definition, newest first.
+  app.get<{ Querystring: { workItemId?: string } }>('/api/workflows/runs-list', async (request, reply) => {
+    const query = request.query as { workItemId?: string };
+    const rows = database().connection.prepare(`
+      SELECT r.*, d.name AS definition_name, d.version AS definition_version
+      FROM workflow_runs r JOIN workflow_definitions d ON d.id = r.definition_id
+      ${query.workItemId !== undefined && UUID.test(query.workItemId) ? 'WHERE r.work_item_id = ?' : ''}
+      ORDER BY r.created_at DESC, r.rowid DESC
+    `).all(...(query.workItemId !== undefined && UUID.test(query.workItemId) ? [query.workItemId] : [])) as
+      Array<Record<string, unknown>>;
+    return { runs: rows };
+  });
+
+  // The built-in Hulane development template: get-or-create by its canonical bytes.
+  app.post<{ Body: unknown }>('/api/workflows/hulane-template', async (request, reply) => {
+    try {
+      const result = database().workflows.createDefinition('hulane-dev', HULANE_DEV_TEMPLATE);
+      return reply.code(result.created ? 201 : 200).send(result.definition);
+    } catch (error) {
+      if (error instanceof WorkflowDefinitionInvalidError) {
+        return reply.code(400).send({ error: error.message, errors: error.errors });
+      }
+      return failure(reply, error);
+    }
   });
 
   app.post<{ Params: { runId: string; stepKey: string }; Body: unknown }>(

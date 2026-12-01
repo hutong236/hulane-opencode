@@ -45,6 +45,7 @@ export type {
 export {
   validateWorkflowDefinition, readyStepKeys, STEP_KINDS,
 } from './workflow-schema.js';
+export { HULANE_DEV_TEMPLATE } from './hulane-template.js';
 export type {
   WorkflowStepDefinition, WorkflowDefinitionDocument, WorkflowDefinitionValidation, StepKind,
 } from './workflow-schema.js';

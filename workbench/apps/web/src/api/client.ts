@@ -1736,3 +1736,103 @@ export function cancelJob(jobId: string, signal?: AbortSignal): Promise<JobView>
 export function approveJob(jobId: string, signal?: AbortSignal): Promise<JobView> {
   return postJson(`/api/jobs/${jobId}/approve`, 'POST', {}, decodeJob, signal);
 }
+
+/** The workflow runs of WB-013: a frozen definition walked by the queue, steps audited per transition. */
+export interface WorkflowRunRow {
+  id: string;
+  definition_id: string;
+  work_item_id: string;
+  status: 'pending' | 'running' | 'waiting_approval' | 'succeeded' | 'failed' | 'cancelled' | 'needs_attention';
+  revision: number;
+  started_at: string | null;
+  finished_at: string | null;
+  created_at: string;
+  frozen_json: string | null;
+  frozen_sha256: string | null;
+  definition_name: string;
+  definition_version: number;
+}
+export interface WorkflowStepRow {
+  id: string;
+  run_id: string;
+  step_key: string;
+  kind: string;
+  status: string;
+  attempt: number;
+  depends_on: string[];
+  payload: Record<string, unknown>;
+  output: Record<string, unknown> | null;
+  error: string | null;
+  skip_reason: string | null;
+}
+export interface WorkflowEventRow {
+  seq: number;
+  source: string;
+  event_type: string;
+  payload: Record<string, unknown>;
+  occurred_at: string;
+}
+export interface WorkflowRunDetail {
+  run: {
+    id: string; definition_id: string; work_item_id: string; status: string;
+    started_at: string | null; finished_at: string | null; created_at: string;
+    frozen_json: string | null; frozen_sha256: string | null;
+  };
+  definition: { id: string; name: string; version: number; schema_sha256: string };
+  steps: WorkflowStepRow[];
+  events: WorkflowEventRow[];
+}
+export interface WorkflowDefinitionView {
+  id: string;
+  name: string;
+  version: number;
+  schema_sha256: string;
+  created_at: string;
+}
+
+export function listWorkflowRuns(signal?: AbortSignal): Promise<WorkflowRunRow[]> {
+  return requestJson('/api/workflows/runs-list', (value) => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { runs?: unknown }).runs)) {
+      throw new Error('Invalid runs list');
+    }
+    return (value as { runs: unknown[] }).runs as WorkflowRunRow[];
+  }, signal);
+}
+export function getHulaneTemplate(signal?: AbortSignal): Promise<WorkflowDefinitionView> {
+  return postJson('/api/workflows/hulane-template', 'POST', {}, (value) => {
+    if (!value || typeof value !== 'object' || typeof (value as { id?: unknown }).id !== 'string') {
+      throw new Error('Invalid template definition');
+    }
+    const row = value as Record<string, unknown>;
+    return {
+      id: row.id as string, name: row.name as string, version: row.version as number,
+      schema_sha256: row.schema_sha256 as string, created_at: row.created_at as string,
+    };
+  }, signal);
+}
+export function startWorkflowRun(
+  input: { definitionId: string; workItemId: string }, signal?: AbortSignal,
+): Promise<{ run: { id: string; status: string }; steps: WorkflowStepRow[] }> {
+  return postJson('/api/workflows/runs', 'POST', input, (value) => {
+    if (!value || typeof value !== 'object' || !(value as { run?: unknown }).run ||
+        !Array.isArray((value as { steps?: unknown }).steps)) {
+      throw new Error('Invalid run start');
+    }
+    return value as { run: { id: string; status: string }; steps: WorkflowStepRow[] };
+  }, signal);
+}
+export function getWorkflowRun(runId: string, signal?: AbortSignal): Promise<WorkflowRunDetail> {
+  return requestJson(`/api/workflows/runs/${runId}`, (value) => {
+    if (!value || typeof value !== 'object' || !(value as { steps?: unknown }).steps ||
+        !Array.isArray((value as { events?: unknown }).events)) {
+      throw new Error('Invalid workflow run detail');
+    }
+    return value as unknown as WorkflowRunDetail;
+  }, signal);
+}
+export function decideWorkflowGate(
+  runId: string, stepKey: string, input: { decision: 'approved' | 'rejected'; actor: string },
+  signal?: AbortSignal,
+): Promise<unknown> {
+  return postJson(`/api/workflows/runs/${runId}/gate/${stepKey}`, 'POST', input, (value) => value, signal);
+}
