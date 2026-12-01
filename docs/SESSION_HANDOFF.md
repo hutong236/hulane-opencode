@@ -1188,3 +1188,11 @@ npm test
 - Files: `workbench/package.json`.
 - Validation: clean-state typecheck green; the run also confirmed root `npm test` fans out to every workspace, worker's 6 cases included. New SHA CI pending. The Hulane CI leg's failure on `2a079a4` was a cancelled macos-15 install smoke (capacity), not a code failure.
 - Next: CI on this SHA; then CP3 (the page and the browser acceptance case).
+
+### WB-012 CP3 — the jobs page and the close-the-page acceptance (2026-12-01)
+- Step / acceptance: `/runs`（执行监控）mounts the `JobsPanel`: the live list (kind/project/state-tag/attempt budget/result-or-error) with a three-second poll, state filters, echo enqueue per project, per-row 取消 (pending/running) and 批准 (waiting_approval), and an expandable audit (idempotency key, next retry, per-attempt worker + outcome incl. 租约过期). The header states the architecture plainly: the Worker is its own process sharing the database — closing the page changes nothing.
+- **The acceptance case on the real stack** (`e2e/real-jobs.spec.ts`, nothing mocked): the page enqueues an echo job against a real registered project, sees it leave pending, and **closes the whole browser context**; a real separately-spawned Worker process (`apps/worker/src/index.ts`, sharing only WORKBENCH_DATA_DIR) finishes the job to `succeeded`; the API read asserts the result and the `[['e2e-worker','succeeded']]` attempt audit; the reopened page shows the succeeded row and the audit. Plus the two earlier acceptance lines already carried by CP1/CP2: two workers never hold one job with the per-project mutex (worker + database suites), and a crash never falsely succeeds — the ghost's attempt closes as `lease_expired` and the survivor finishes with both rows audited.
+- Branch: `feat/worker-runtime`; parent verified `4a979c1` (CI 4/4 success).
+- Files: `workbench/apps/web/src/api/client.ts` (job types, strict decoders, five functions), `workbench/apps/web/src/components/JobsPanel.tsx`, `workbench/apps/web/src/App.tsx`, `workbench/e2e/real-jobs.spec.ts` (new).
+- Validation: browser suite **81/81** `--retries=0` (the new real-stack case included); web unit 52/52; `tsc --noEmit` + `vite build` clean. New SHA CI pending.
+- Next: CI green → update PR #83 through CP3 with the acceptance table → #16 waits for the user's acceptance.
