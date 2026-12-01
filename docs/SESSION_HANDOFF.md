@@ -1,3 +1,8 @@
+### WB-007 acceptance — 2026-12-01: Issue #11 closed by owner authorization
+
+- The owner said 验收 #11 after the real verification round and the fix checkpoints. Issue #11 is **CLOSED** with a per-criterion acceptance comment: the environment example recommending the three projects with reasons on the real stack; add/remove/reasons with AI degradation (and, since `664f562`, the recommendation proven against the real model — three parsed recommendations in 33 s, a pending AI candidate in 38 s); results bound to the immutable version with the approved-only gate. Evidence SHA: `664f562` — the branch head when the acceptance was written; all four CI runs on it SUCCESS.
+- Not done here: the merge. PR #78 stays **Draft/OPEN** until the owner separately authorizes it; production acceptance remains #3's, untouched.
+- Do not reopen or re-verify #11 in a later session; the acceptance comment on the issue is the record.
 ### WB-007 fix checkpoint — 2026-12-01: what the owner's real verification exposed — the signals panel was never mounted, and the client decoder silently wiped 环境
 
 - Task: the owner ran the WB-007 page on their own database (路径二) and sent screenshots. Four real defects came out of that round; this checkpoint fixes all four. The largest one contradicts an earlier checkpoint's claim: CP3 said "Each project row gains 影响信号", but `ProjectSignalsPanel` was **never mounted anywhere** — the e2e for it exercised mock routes no UI ever called, so 74 green browser cases never caught it. The owner's screenshot of the projects page (重命名 / 会话 / 取消登记, no 影响信号) is the evidence that found it.
