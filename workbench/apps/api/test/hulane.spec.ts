@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { WorkbenchDatabase } from '@hulane/workbench-database';
 import { buildApp } from '../src/app.js';
-import { defaultHulaneSourceRoot } from '../src/hulane.js';
+import { defaultHulaneSourceRoot } from '../src/hulane-diagnostics.js';
 import { fixturePrefix } from './fixture-prefix.js';
 
 /** A registered repository with one commit on `main`. */

@@ -1,484 +1,371 @@
-import { execFile } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import type { Dirent } from 'node:fs';
-import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
-import type { FastifyInstance } from 'fastify';
-import type { WorkbenchDatabase } from '@hulane/workbench-database';
+import type { FastifyInstance, FastifyReply } from 'fastify';
+import {
+  RequirementNotFoundError, WorkbenchDatabase, WorkItemConflictError,
+  type WorkItemRecord, type WorkItemWithRef,
+} from '@hulane/workbench-database';
+import { HulaneMcpClient, HulaneToolError } from '@hulane/workbench-hulane-adapter';
 
-const execFileAsync = promisify(execFile);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const VERSION = /^[1-9][0-9]{0,8}$/;
 
-/** The three trees `bin/install.mjs` copies into a target project. */
-const TYPES = ['agents', 'commands', 'skills'] as const;
-type ArtifactType = typeof TYPES[number];
+function bodyOf(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
 
-type JsonObject = Record<string, unknown>;
+function failure(reply: FastifyReply, error: unknown) {
+  if (error instanceof RequirementNotFoundError) return reply.code(404).send({ error: 'Requirement not found' });
+  if (error instanceof WorkItemConflictError) {
+    return reply.code(409).send({ error: error.message, reason: 'conflict' });
+  }
+  if (error instanceof HulaneToolError) {
+    return reply.code(502).send({ error: error.message, reason: 'hulane', tool: error.tool });
+  }
+  if (error instanceof Error && error.message.includes('hulane MCP server')) {
+    return reply.code(502).send({ error: error.message, reason: 'hulane' });
+  }
+  const message = error instanceof Error ? error.message : '';
+  if (message === 'Work item not found' || message === 'Project not found') {
+    return reply.code(404).send({ error: message });
+  }
+  return reply.code(400).send({ error: 'Invalid work item request' });
+}
 
 export interface HulaneOptions {
-  /** The Hulane source checkout whose installer and `opencode/` tree are read. Never taken from a request. */
-  sourceRoot?: string;
+  /** The command that serves the hulane-control MCP; tests inject the fake here. */
+  command?: readonly string[];
+  callTimeoutMs?: number;
 }
-
-/** The repository checkout this API belongs to: `workbench/apps/api/{src,dist}` is four levels below it. */
-export function defaultHulaneSourceRoot(): string {
-  return resolve(fileURLToPath(new URL('../../../../', import.meta.url)));
-}
-
-function isObject(value: unknown): value is JsonObject {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function objectAt(value: unknown, key: string): JsonObject {
-  return isObject(value) && isObject(value[key]) ? value[key] : {};
-}
-
-export type HulaneConfigState = 'absent' | 'parsed' | 'malformed' | 'not_object' | 'unreadable' | 'jsonc_only';
-
-interface ProjectConfig {
-  state: HulaneConfigState;
-  value: JsonObject;
-  text: string | null;
-  jsoncPresent: boolean;
-}
-
-/** Read `opencode.json` the way the installer does: JSON only, an object, never JSONC. */
-function readProjectConfig(repoRoot: string): ProjectConfig {
-  const jsonPath = join(repoRoot, 'opencode.json');
-  const jsoncPresent = existsSync(join(repoRoot, 'opencode.jsonc'));
-  if (!existsSync(jsonPath)) {
-    return { state: jsoncPresent ? 'jsonc_only' : 'absent', value: {}, text: null, jsoncPresent };
-  }
-  let text: string;
-  try { text = readFileSync(jsonPath, 'utf8'); }
-  catch { return { state: 'unreadable', value: {}, text: null, jsoncPresent }; }
-  let parsed: unknown;
-  try { parsed = JSON.parse(text); }
-  catch { return { state: 'malformed', value: {}, text, jsoncPresent }; }
-  if (!isObject(parsed)) return { state: 'not_object', value: {}, text, jsoncPresent };
-  return { state: 'parsed', value: parsed, text, jsoncPresent };
-}
-
-function expectedServer(sourceRoot: string) {
-  return {
-    type: 'local',
-    command: [process.execPath, join(sourceRoot, 'hulane', 'mcp', 'server.mjs')],
-    cwd: '.',
-    codemode: false,
-    disabled: false,
-  };
-}
-
-/** File names below one artifact directory, sorted, with `/` separators. */
-function walk(root: string, base = ''): string[] {
-  if (!existsSync(root)) return [];
-  let entries: Dirent[];
-  try { entries = readdirSync(root, { withFileTypes: true }); }
-  catch { return []; }
-  const names: string[] = [];
-  for (const entry of entries) {
-    const name = base ? `${base}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) names.push(...walk(join(root, entry.name), name));
-    else if (entry.isFile()) names.push(name);
-  }
-  return names.sort();
-}
-
-interface SourceFile {
-  type: ArtifactType;
-  path: string;
-  content: Buffer;
-}
-
-/** The files the installer would copy, read from the source checkout. */
-function sourceFiles(sourceRoot: string): SourceFile[] {
-  const files: SourceFile[] = [];
-  for (const type of TYPES) {
-    const root = join(sourceRoot, 'opencode', type);
-    for (const path of walk(root)) {
-      files.push({ type, path, content: readFileSync(join(root, path)) });
-    }
-  }
-  return files;
-}
-
-export type HulaneCheckLevel = 'ok' | 'warning' | 'error';
-
-export interface HulaneCheck {
-  code: string;
-  level: HulaneCheckLevel;
-  message: string;
-}
-
-export interface HulaneArtifacts {
-  /** The files the source checkout holds for this kind. */
-  expected: string[];
-  /** The files the target project holds for this kind. */
-  installed: string[];
-  missing: string[];
-  outdated: string[];
-  /** Project-owned files the installer does not own; they are left alone. */
-  extra: string[];
-}
-
-export type HulaneStatus = 'ready' | 'needs_install' | 'needs_review' | 'broken';
-
-export interface HulaneDiagnosis {
-  status: HulaneStatus;
-  installer: { version: string | null; installedVersion: string | null; available: boolean };
-  config: {
-    state: HulaneConfigState;
-    jsoncPresent: boolean;
-    plugin: { configured: boolean; current: boolean };
-    mcp: { present: boolean; matches: boolean; disabled: boolean };
-    permissions: { shellAsk: boolean; mcpDeny: boolean; denyLast: boolean; weakened: boolean };
-  };
-  artifacts: Record<ArtifactType, HulaneArtifacts>;
-  checks: HulaneCheck[];
-}
-
-function sourceVersion(sourceRoot: string): string | null {
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(join(sourceRoot, 'package.json'), 'utf8'));
-    return isObject(parsed) && typeof parsed.version === 'string' ? parsed.version : null;
-  } catch { return null; }
-}
-
-const check = (code: string, level: HulaneCheckLevel, message: string): HulaneCheck => ({ code, level, message });
 
 /**
- * Read a registered project and say whether it can run the Hulane agents, commands, skills and MCP server.
- * Nothing is written and no process is started.
+ * The hulane sync of WB-009: link a requirement version's project to a Hulane work item — an existing one read
+ * through `hulane_status`, or a new one created offline through `hulane_open_work_item` — and flush it online when
+ * the window comes. Every write goes through the adapter, the mirror records the external revision as CAS, and a
+ * read that moved is a conflict a person resolves. One client per project, started lazily, ended with the app.
  */
-export function inspectHulane(repoRoot: string, sourceRoot: string): HulaneDiagnosis {
-  const source = sourceFiles(sourceRoot);
-  const config = readProjectConfig(repoRoot);
-  const expected = expectedServer(sourceRoot);
-  const checks: HulaneCheck[] = [];
+export class HulaneSyncService {
+  private readonly clients = new Map<string, HulaneMcpClient>();
 
-  const values = config.value;
-  const plugins = Array.isArray(values.plugins) ? values.plugins : [];
-  const pluginConfigured = plugins.length > 0;
-  const pluginCurrent = plugins.some((entry) =>
-    entry === sourceRoot || (isObject(entry) && entry.package === sourceRoot));
+  constructor(
+    private readonly database: () => WorkbenchDatabase,
+    private readonly options: HulaneOptions = {},
+  ) {}
 
-  const servers = objectAt(objectAt(values.mcp, 'servers'), 'hulane-control');
-  const mcpPresent = Object.prototype.hasOwnProperty.call(objectAt(values.mcp, 'servers'), 'hulane-control');
-  const mcpMatches = mcpPresent && JSON.stringify(servers) === JSON.stringify(expected);
-  const mcpDisabled = mcpPresent && servers.disabled === true;
-
-  const rules = Array.isArray(values.permissions) ? values.permissions.filter(isObject) : [];
-  const shellAsk = rules.some((rule) =>
-    rule.action === 'shell' && rule.resource === '*' && rule.effect === 'ask');
-  const mcpDeny = rules.some((rule) =>
-    rule.action === 'hulane-control_*' && rule.resource === '*' && rule.effect === 'deny');
-  const matchingRules = rules.filter((rule) =>
-    rule.resource === '*' && typeof rule.action === 'string' &&
-    (rule.action === '*' || rule.action.startsWith('hulane-control')));
-  const lastMatching = matchingRules[matchingRules.length - 1];
-  const denyLast = lastMatching !== undefined && lastMatching.effect === 'deny';
-  const weakened = mcpDeny && lastMatching !== undefined && lastMatching.effect !== 'deny';
-
-  const artifacts = {} as Record<ArtifactType, HulaneArtifacts>;
-  for (const type of TYPES) {
-    const wanted = source.filter((file) => file.type === type);
-    const installed = walk(join(repoRoot, '.opencode', type));
-    const installedSet = new Set(installed);
-    const missing = wanted.filter((file) => !installedSet.has(file.path)).map((file) => file.path);
-    const outdated = wanted
-      .filter((file) => installedSet.has(file.path) &&
-        !readFileSync(join(repoRoot, '.opencode', type, file.path)).equals(file.content))
-      .map((file) => file.path);
-    const wantedSet = new Set(wanted.map((file) => file.path));
-    const extra = installed.filter((path) => !wantedSet.has(path));
-    artifacts[type] = { expected: wanted.map((file) => file.path), installed, missing, outdated, extra };
+  /** Links an existing Hulane work item: its current state is read first and mirrored as-is. */
+  async linkExisting(
+    requirementId: string, versionId: string, projectId: string,
+    input: { hulaneWorkItemId: string; idempotencyKey: string; subtaskId?: string | null; actor: string },
+  ): Promise<WorkItemWithRef> {
+    // The replay check comes before every adapter call: a retried link touches no server at all.
+    const replayed = this.database().workItems.byIdempotencyKey(input.idempotencyKey);
+    if (replayed !== null) return replayed;
+    const status = await (await this.clientFor(projectId)).call<Record<string, any>>('hulane_status',
+      { id: input.hulaneWorkItemId });
+    const item = status.structured.item as Record<string, any>;
+    const result = this.database().workItems.link(requirementId, versionId, projectId, {
+      hulaneWorkItemId: input.hulaneWorkItemId,
+      idempotencyKey: input.idempotencyKey,
+      subtaskId: input.subtaskId ?? null,
+      issuePending: item.issue_pending === true,
+      externalStatus: String(item.status ?? ''),
+      externalRevision: Number(item.revision ?? 0),
+      actor: input.actor,
+    });
+    return result.link;
   }
 
-  const installerAvailable = existsSync(join(sourceRoot, 'bin', 'install.mjs'));
-  const version = sourceVersion(sourceRoot);
-  const installedVersion = pluginCurrent ? version : null;
-
-  if (!installerAvailable) {
-    checks.push(check('installer.source', 'error', 'bin/install.mjs was not found in the Hulane source checkout.'));
-  }
-  if (version === null) {
-    checks.push(check('installer.version', 'warning', 'The Hulane source checkout has no readable package version.'));
-  }
-  if (config.state === 'malformed') {
-    checks.push(check('config.malformed', 'error',
-      'opencode.json is malformed or JSONC; the installer will not merge it, so merge the configuration manually.'));
-  } else if (config.state === 'not_object') {
-    checks.push(check('config.not_object', 'error', 'opencode.json must be a JSON object.'));
-  } else if (config.state === 'unreadable') {
-    checks.push(check('config.unreadable', 'error', 'opencode.json cannot be read.'));
-  } else if (config.state === 'jsonc_only') {
-    checks.push(check('config.jsonc_only', 'error',
-      'opencode.jsonc exists without opencode.json; the installer refuses it, so merge the configuration manually.'));
-  } else if (config.state === 'parsed' && config.jsoncPresent) {
-    checks.push(check('config.jsonc_present', 'warning',
-      'opencode.jsonc is ignored while opencode.json exists; review it for settings that are not applied.'));
-  }
-  if (config.state === 'parsed' || config.state === 'absent') {
-    checks.push(pluginCurrent
-      ? check('config.plugin', 'ok', 'The Hulane plugin of this source checkout is configured.')
-      : check('config.plugin_missing', 'warning', 'The Hulane plugin of this source checkout is not configured.'));
-    if (mcpMatches) checks.push(check('config.mcp', 'ok', 'mcp.servers.hulane-control matches the installer baseline.'));
-    else if (!mcpPresent) checks.push(check('config.mcp_missing', 'warning', 'mcp.servers.hulane-control is not configured.'));
-    else checks.push(check('config.mcp_conflict', 'error',
-      'mcp.servers.hulane-control differs from the installer baseline; installing needs an explicit force.'));
-    if (mcpDisabled) {
-      checks.push(check('config.mcp_disabled', 'warning', 'mcp.servers.hulane-control is disabled in the project.'));
-    }
-    checks.push(shellAsk
-      ? check('permissions.shell_ask', 'ok', 'Shell commands ask before running.')
-      : check('permissions.shell_ask_missing', 'warning', 'The shell "ask" baseline rule is missing.'));
-    checks.push(mcpDeny
-      ? check('permissions.mcp_deny', 'ok', 'The Hulane MCP deny baseline rule is present.')
-      : check('permissions.mcp_deny_missing', 'error', 'The Hulane MCP deny baseline rule is missing.'));
-    if (weakened) {
-      checks.push(check('permissions.mcp_deny_weakened', 'error',
-        'A Hulane MCP permission rule after the deny turns it back into allow or ask.'));
-    }
-  }
-  for (const type of TYPES) {
-    const artifact = artifacts[type];
-    const problems: string[] = [];
-    if (artifact.missing.length) problems.push(`${artifact.missing.length} missing`);
-    if (artifact.outdated.length) problems.push(`${artifact.outdated.length} outdated`);
-    checks.push(problems.length
-      ? check(`artifacts.${type}`, 'warning', `${type} differ from the source checkout: ${problems.join(', ')}.`)
-      : check(`artifacts.${type}`, 'ok', `${type} match the source checkout (${artifact.expected.length}).`));
-  }
-
-  const broken = !installerAvailable ||
-    (config.state !== 'parsed' && config.state !== 'absent');
-  const review = !broken && (mcpPresent && !mcpMatches || weakened);
-  const needsInstall = !broken && !review && (
-    !pluginCurrent || !mcpPresent || !mcpMatches ||
-    !shellAsk || !mcpDeny ||
-    TYPES.some((type) => artifacts[type].missing.length > 0 || artifacts[type].outdated.length > 0)
-  );
-  const status: HulaneStatus = broken ? 'broken' : review ? 'needs_review' : needsInstall ? 'needs_install' : 'ready';
-
-  return {
-    status,
-    installer: { version, installedVersion, available: installerAvailable },
-    config: {
-      state: config.state,
-      jsoncPresent: config.jsoncPresent,
-      plugin: { configured: pluginConfigured, current: pluginCurrent },
-      mcp: { present: mcpPresent, matches: mcpMatches, disabled: mcpDisabled },
-      permissions: { shellAsk, mcpDeny, denyLast, weakened },
+  /**
+   * Creates the Hulane work item offline first (zero network): the ticket exists in the repository's local state
+   * with `issue_pending`, and the workbench mirror records exactly that. The idempotency key is what makes a
+   * retried creation land on this row instead of a second ticket.
+   */
+  async createOffline(
+    requirementId: string, versionId: string, projectId: string,
+    input: {
+      title: string; type: string; riskLevel: string; plannerSummary: string;
+      acceptanceCriteria: readonly string[]; idempotencyKey: string; subtaskId?: string | null; actor: string;
     },
-    artifacts,
-    checks,
-  };
-}
-
-export type HulaneConfigAction = 'none' | 'create' | 'update' | 'unchanged';
-
-export interface HulanePreviewFile {
-  /** Path below the project root, with `/` separators. */
-  path: string;
-  action: 'add' | 'update' | 'unchanged';
-}
-
-export interface HulanePreviewConflict {
-  kind: 'file_modified' | 'mcp_conflict' | 'config_malformed' | 'config_unreadable' | 'config_jsonc' |
-    'config_invalid' | 'installer_failed' | 'installer_missing' | 'repository_unavailable';
-  path?: string;
-  message: string;
-}
-
-export interface HulanePreview {
-  /** True when the installer would refuse even with a force, or cannot run at all. */
-  blocked: boolean;
-  /** True when an install would succeed without `--force`. */
-  canInstall: boolean;
-  /** True when the install needs an explicit force because files or the MCP entry differ. */
-  requiresForce: boolean;
-  files: HulanePreviewFile[];
-  config: { action: HulaneConfigAction; changes: Array<{ key: string; action: 'add' | 'update' }> };
-  conflicts: HulanePreviewConflict[];
-  dryRun: { ok: boolean; reason?: string; forced?: boolean } | null;
-}
-
-function dryRunConfig(stdout: string): JsonObject | null {
-  // `bin/install.mjs` prints three header lines, the last ending in " [dry run]", then the expected config.
-  const marker = '[dry run]\n';
-  const at = stdout.indexOf(marker);
-  if (at < 0) return null;
-  try {
-    const parsed: unknown = JSON.parse(stdout.slice(at + marker.length));
-    return isObject(parsed) ? parsed : null;
-  } catch { return null; }
-}
-
-function installerReason(stderr: string): string {
-  if (/JSONC or malformed/.test(stderr)) return 'config_malformed';
-  if (/opencode\.jsonc exists/.test(stderr)) return 'config_jsonc';
-  if (/Invalid project OpenCode config/.test(stderr)) return 'config_invalid';
-  if (/hulane-control entry conflicts/.test(stderr)) return 'mcp_conflict';
-  if (/does not exist/.test(stderr)) return 'repository_unavailable';
-  return 'installer_failed';
-}
-
-async function runInstallerDryRun(projectRoot: string, sourceRoot: string, force: boolean):
-Promise<{ ok: true; expected: JsonObject } | { ok: false; reason: string }> {
-  const script = join(sourceRoot, 'bin', 'install.mjs');
-  if (!existsSync(script)) return { ok: false, reason: 'installer_missing' };
-  try {
-    const args = [script, '--project', projectRoot, '--dry-run'];
-    // A conflicting MCP entry would make the installer refuse before printing its preview. A dry run writes
-    // nothing, so it may be asked what a forced install would produce; the result is marked as requiring force.
-    if (force) args.push('--force');
-    const { stdout } = await execFileAsync(process.execPath, args, {
-      timeout: 20_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true,
+  ): Promise<WorkItemWithRef> {
+    // The replay check comes before the offline creation: a retried create makes no second ticket.
+    const replayed = this.database().workItems.byIdempotencyKey(input.idempotencyKey);
+    if (replayed !== null) return replayed;
+    const opened = await (await this.clientFor(projectId)).call<Record<string, any>>('hulane_open_work_item', {
+      title: input.title,
+      type: input.type,
+      risk_level: input.riskLevel,
+      delivery_required: false,
+      skip_allowed: true,
+      planner_summary: input.plannerSummary,
+      acceptance_criteria: [...input.acceptanceCriteria],
     });
-    const expected = dryRunConfig(stdout);
-    return expected ? { ok: true, expected } : { ok: false, reason: 'installer_failed' };
-  } catch (error) {
-    const stderr = typeof (error as { stderr?: unknown }).stderr === 'string' ? (error as { stderr: string }).stderr : '';
-    return { ok: false, reason: installerReason(stderr) };
-  }
-}
-
-function conflictFor(reason: string): HulanePreviewConflict {
-  if (reason === 'config_malformed' || reason === 'config_unreadable' || reason === 'config_jsonc' ||
-      reason === 'config_invalid' || reason === 'installer_missing' || reason === 'repository_unavailable' ||
-      reason === 'mcp_conflict') {
-    const messages: Record<string, string> = {
-      config_malformed: 'opencode.json is malformed or JSONC; the installer will not merge it.',
-      config_unreadable: 'opencode.json cannot be read.',
-      config_jsonc: 'opencode.jsonc exists without opencode.json; merge the configuration manually.',
-      config_invalid: 'opencode.json is not a valid project configuration.',
-      installer_missing: 'bin/install.mjs was not found in the Hulane source checkout.',
-      repository_unavailable: 'The registered repository is not available.',
-      mcp_conflict: 'mcp.servers.hulane-control differs from the installer baseline.',
-    };
-    return { kind: reason, message: messages[reason] };
-  }
-  return { kind: 'installer_failed', message: 'The installer dry run did not answer with an expected configuration.' };
-}
-
-function configChanges(current: JsonObject, expected: JsonObject): Array<{ key: string; action: 'add' | 'update' }> {
-  const changes: Array<{ key: string; action: 'add' | 'update' }> = [];
-  for (const key of Object.keys(expected)) {
-    if (!Object.prototype.hasOwnProperty.call(current, key)) changes.push({ key, action: 'add' });
-    else if (JSON.stringify(current[key]) !== JSON.stringify(expected[key])) changes.push({ key, action: 'update' });
-  }
-  return changes;
-}
-
-/**
- * Ask the existing installer for its dry-run preview and compare it with the target project. The installer is
- * never run without `--dry-run` here, so no file of the project is written.
- */
-export async function previewHulaneInstall(repoRoot: string, sourceRoot: string): Promise<HulanePreview> {
-  const config = readProjectConfig(repoRoot);
-  if (config.state !== 'parsed' && config.state !== 'absent') {
-    const reason = config.state === 'jsonc_only' ? 'config_jsonc'
-      : config.state === 'malformed' ? 'config_malformed'
-        : config.state === 'unreadable' ? 'config_unreadable'
-          : 'config_invalid';
-    return {
-      blocked: true, canInstall: false, requiresForce: false, files: [],
-      config: { action: 'none', changes: [] }, conflicts: [conflictFor(reason)], dryRun: null,
-    };
+    const item = opened.structured.item as Record<string, any>;
+    const result = this.database().workItems.link(requirementId, versionId, projectId, {
+      hulaneWorkItemId: String(item.id),
+      idempotencyKey: input.idempotencyKey,
+      subtaskId: input.subtaskId ?? null,
+      issuePending: true,
+      externalStatus: String(item.status ?? ''),
+      externalRevision: Number(item.revision ?? 0),
+      actor: input.actor,
+    });
+    return result.link;
   }
 
-  const planned = sourceFiles(sourceRoot).map((file): HulanePreviewFile => {
-    const target = join(repoRoot, '.opencode', file.type, file.path);
-    const action = !existsSync(target) ? 'add'
-      : readFileSync(target).equals(file.content) ? 'unchanged' : 'update';
-    return { path: `.opencode/${file.type}/${file.path}`, action };
-  });
-  if (planned.length === 0) {
-    return {
-      blocked: true, canInstall: false, requiresForce: false, files: [],
-      config: { action: 'none', changes: [] }, conflicts: [conflictFor('installer_failed')],
-      dryRun: { ok: false, reason: 'artifacts_missing' },
-    };
-  }
-
-  const currentServers = objectAt(config.value.mcp, 'servers');
-  const currentMcp = currentServers['hulane-control'];
-  const mcpConflict = currentMcp !== undefined &&
-    JSON.stringify(currentMcp) !== JSON.stringify(expectedServer(sourceRoot));
-
-  const dry = await runInstallerDryRun(repoRoot, sourceRoot, mcpConflict);
-  if (!dry.ok) {
-    return {
-      blocked: true, canInstall: false, requiresForce: false, files: planned,
-      config: { action: 'none', changes: [] }, conflicts: [conflictFor(dry.reason)],
-      dryRun: { ok: false, reason: dry.reason, forced: mcpConflict },
-    };
-  }
-
-  const expectedText = JSON.stringify(dry.expected, null, 2) + '\n';
-  const action: HulaneConfigAction = config.state === 'absent' ? 'create'
-    : config.text === expectedText ? 'unchanged' : 'update';
-  const changes = action === 'unchanged' ? [] : configChanges(config.value, dry.expected);
-  const conflicts: HulanePreviewConflict[] = planned
-    .filter((file) => file.action === 'update')
-    .map((file) => ({
-      kind: 'file_modified',
-      path: file.path,
-      message: 'An existing Hulane file differs; installing needs an explicit force.',
-    }));
-  if (mcpConflict) {
-    conflicts.push({
-      kind: 'mcp_conflict',
-      message: 'mcp.servers.hulane-control differs from the installer baseline; installing needs an explicit force.',
+  /** The online window: flush the pending ticket to its GitHub Issue and record the produced evidence. */
+  async flush(workItemId: string, expectedRevision: number, actor: string): Promise<WorkItemWithRef> {
+    const link = this.database().workItems.find(workItemId);
+    if (link === null) throw new Error('Work item not found');
+    if (link.ref?.issue_pending !== true) {
+      throw new WorkItemConflictError('This work item has no pending GitHub Issue to flush');
+    }
+    const flushed = await (await this.clientFor(link.item.project_id)).call<Record<string, any>>('hulane_flush',
+      { id: link.ref.hulane_work_item_id, actor: 'orchestrator', evidence: `workbench flush by ${actor}` });
+    return this.database().workItems.recordFlush(workItemId, expectedRevision, {
+      githubIssueUrl: String(flushed.structured.issue_url),
+      githubIssueNumber: Number(flushed.structured.issue_number),
+      externalStatus: String((flushed.structured.item as Record<string, any>).status ?? ''),
+      externalRevision: Number((flushed.structured.item as Record<string, any>).revision ?? 0),
+      actor,
     });
   }
-  const requiresForce = planned.some((file) => file.action === 'update') || mcpConflict;
 
-  return {
-    blocked: false,
-    canInstall: !requiresForce,
-    requiresForce,
-    files: planned,
-    config: { action, changes },
-    conflicts,
-    dryRun: { ok: true, forced: mcpConflict },
-  };
+  /** The read-only truth check: the external revision moves, the mirror says conflict — never a silent success. */
+  async verify(workItemId: string, expectedRevision: number, actor: string): Promise<WorkItemWithRef> {
+    const link = this.database().workItems.find(workItemId);
+    if (link === null) throw new Error('Work item not found');
+    const pending = link.ref?.issue_pending === true;
+    const status = await (await this.clientFor(link.item.project_id)).call<Record<string, any>>('hulane_status',
+      { id: link.ref!.hulane_work_item_id, ...(pending ? {} : { refresh_from_github: true }) });
+    const item = status.structured.item as Record<string, any>;
+    return this.database().workItems.verify(workItemId, expectedRevision, {
+      externalRevision: Number(item.revision ?? 0),
+      externalStatus: String(item.status ?? ''),
+      issuePending: item.issue_pending === true,
+      githubIssueUrl: item.github_issue_url ?? null,
+      actor,
+    });
+  }
+
+  /** A person reads the conflict and records the external read as the truth. */
+  resolve(workItemId: string, expectedRevision: number, actor: string): WorkItemWithRef {
+    const link = this.database().workItems.find(workItemId);
+    if (link === null) throw new Error('Work item not found');
+    if (link.item.status !== 'conflict' || link.ref === null) {
+      throw new WorkItemConflictError('Only a conflicting work item can be resolved');
+    }
+    return this.database().workItems.resolveConflict(workItemId, expectedRevision, {
+      externalRevision: link.ref.external_revision,
+      externalStatus: link.ref.external_status,
+      actor,
+    });
+  }
+
+  async close(): Promise<void> {
+    const clients = [...this.clients.values()];
+    this.clients.clear();
+    await Promise.allSettled(clients.map(client => client.stop()));
+  }
+
+  /**
+   * One started client per project, built on the project's registered repository root. A client whose server
+   * fails to start is not cached: the next call tries again.
+   */
+  private async clientFor(projectId: string): Promise<HulaneMcpClient> {
+    const existing = this.clients.get(projectId);
+    if (existing) return existing;
+    const project = this.database().projects.find(projectId);
+    if (project === null) throw new Error('Project not found');
+    const client = new HulaneMcpClient({
+      ...(this.options.command === undefined ? {} : { command: this.options.command }),
+      cwd: project.repo_root,
+      ...(this.options.callTimeoutMs === undefined ? {} : { callTimeoutMs: this.options.callTimeoutMs }),
+    });
+    await client.start();
+    this.clients.set(projectId, client);
+    return client;
+  }
 }
 
-/** Diagnose and preview a registered project. Nothing is written and nothing is installed. */
-export function registerHulaneRoutes(
-  app: FastifyInstance,
-  database: () => WorkbenchDatabase,
-  options: HulaneOptions = {},
+/** The requirement version a work-item request names, or the requirement's current one. */
+function versionOf(
+  reply: FastifyReply, database: () => WorkbenchDatabase, requirementId: string, body: Record<string, unknown>,
+): string | null {
+  if (body.version === undefined) {
+    const current = database().requirements.versions(requirementId).at(-1);
+    if (current === undefined) {
+      reply.code(404).send({ error: 'Requirement not found' });
+      return null;
+    }
+    return current.id;
+  }
+  if (typeof body.version !== 'number' || !VERSION.test(String(body.version))) {
+    reply.code(400).send({ error: 'Invalid work item request' });
+    return null;
+  }
+  const version = database().requirements.version(requirementId, body.version);
+  if (version === null) {
+    reply.code(404).send({ error: 'Requirement version not found' });
+    return null;
+  }
+  return version.id;
+}
+
+function itemOf(database: () => WorkbenchDatabase, requirementId: string, workItemId: string): WorkItemRecord | null {
+  if (!UUID.test(workItemId)) return null;
+  const link = database().workItems.find(workItemId);
+  return link !== null && link.item.requirement_id === requirementId ? link.item : null;
+}
+
+export function registerWorkItemRoutes(
+  app: FastifyInstance, database: () => WorkbenchDatabase, hulane: HulaneSyncService,
 ): void {
-  const sourceRoot = resolve(options.sourceRoot ?? defaultHulaneSourceRoot());
+  const BASE = '/api/requirements/:id/work-items';
 
-  app.get<{ Params: { id: string } }>('/api/projects/:id/hulane', async (request, reply) => {
-    if (!UUID.test(request.params.id)) return reply.code(400).send({ error: 'Invalid project ID' });
-    const project = database().projects.find(request.params.id);
-    if (!project) return reply.code(404).send({ error: 'Project not found' });
-    if (!existsSync(project.repo_root)) {
-      return reply.code(409).send({ error: 'Registered repository is unavailable', reason: 'repository_unavailable' });
+  app.get<{ Params: { id: string }; Querystring: { version?: string } }>(BASE, async (request, reply) => {
+    if (!UUID.test(request.params.id)) return reply.code(400).send({ error: 'Invalid requirement ID' });
+    const query = request.query as { version?: string };
+    if (database().requirements.find(request.params.id) === null) {
+      return reply.code(404).send({ error: 'Requirement not found' });
     }
     try {
-      return { diagnosis: inspectHulane(project.repo_root, sourceRoot) };
-    } catch {
-      return reply.code(409).send({ error: 'Registered repository cannot be diagnosed', reason: 'repository_unavailable' });
-    }
+      if (query.version === undefined) return { links: database().workItems.list(request.params.id) };
+      const version = Number(query.version);
+      if (!Number.isSafeInteger(version) || !VERSION.test(String(version))) {
+        return reply.code(400).send({ error: 'Invalid work item request' });
+      }
+      const record = database().requirements.version(request.params.id, version);
+      if (record === null) return reply.code(404).send({ error: 'Requirement version not found' });
+      return { links: database().workItems.ofVersion(record.id) };
+    } catch (error) { return failure(reply, error); }
   });
 
-  app.post<{ Params: { id: string } }>('/api/projects/:id/hulane/preview', async (request, reply) => {
-    if (!UUID.test(request.params.id)) return reply.code(400).send({ error: 'Invalid project ID' });
-    const project = database().projects.find(request.params.id);
-    if (!project) return reply.code(404).send({ error: 'Project not found' });
-    if (!existsSync(project.repo_root)) {
-      return reply.code(409).send({ error: 'Registered repository is unavailable', reason: 'repository_unavailable' });
+  app.get<{ Params: { id: string } }>(`${BASE}/pending`, async (request, reply) => {
+    if (!UUID.test(request.params.id)) return reply.code(400).send({ error: 'Invalid requirement ID' });
+    if (database().requirements.find(request.params.id) === null) {
+      return reply.code(404).send({ error: 'Requirement not found' });
     }
-    try {
-      return { preview: await previewHulaneInstall(project.repo_root, sourceRoot) };
-    } catch {
-      return reply.code(409).send({ error: 'Registered repository cannot be previewed', reason: 'repository_unavailable' });
-    }
+    return { links: database().workItems.pendingSync(request.params.id) };
   });
+
+  app.post<{ Params: { id: string }; Body: unknown }>(BASE, async (request, reply) => {
+    if (!UUID.test(request.params.id)) return reply.code(400).send({ error: 'Invalid requirement ID' });
+    const body = bodyOf(request.body);
+    try {
+      if (typeof body.projectId !== 'string' || !UUID.test(body.projectId) ||
+          typeof body.idempotencyKey !== 'string' ||
+          typeof body.actor !== 'string' || !body.actor.trim()) {
+        throw new Error('projectId, idempotencyKey and actor are required');
+      }
+      const versionId = versionOf(reply, database, request.params.id, body);
+      if (versionId === null) return reply;
+      const subtaskId = body.subtaskId === undefined ? null
+        : (typeof body.subtaskId === 'string' && UUID.test(body.subtaskId) ? body.subtaskId : null);
+      // An existing ticket links by id; a missing one is created offline in the project's own Hulane state.
+      if (typeof body.hulaneWorkItemId === 'string' && body.hulaneWorkItemId.trim()) {
+        const link = await hulane.linkExisting(request.params.id, versionId, body.projectId, {
+          hulaneWorkItemId: body.hulaneWorkItemId.trim(),
+          idempotencyKey: body.idempotencyKey,
+          subtaskId,
+          actor: body.actor,
+        });
+        return reply.code(201).send(link);
+      }
+      const create = bodyOf(body.create);
+      if (typeof create.title !== 'string' || !create.title.trim() ||
+          typeof create.type !== 'string' ||
+          typeof create.riskLevel !== 'string' ||
+          typeof create.plannerSummary !== 'string' ||
+          !Array.isArray(create.acceptanceCriteria) ||
+          create.acceptanceCriteria.some(item => typeof item !== 'string') ||
+          create.acceptanceCriteria.length === 0) {
+        throw new Error('Creating offline needs title, type, riskLevel, plannerSummary and acceptanceCriteria');
+      }
+      const link = await hulane.createOffline(request.params.id, versionId, body.projectId, {
+        title: create.title, type: create.type, riskLevel: create.riskLevel,
+        plannerSummary: create.plannerSummary,
+        acceptanceCriteria: create.acceptanceCriteria as readonly string[],
+        idempotencyKey: body.idempotencyKey,
+        subtaskId,
+        actor: body.actor,
+      });
+      return reply.code(201).send(link);
+    } catch (error) { return failure(reply, error); }
+  });
+
+  app.get<{ Params: { id: string; workItemId: string } }>(`${BASE}/:workItemId`, async (request, reply) => {
+    if (!UUID.test(request.params.id) || !UUID.test(request.params.workItemId)) {
+      return reply.code(400).send({ error: 'Invalid requirement ID' });
+    }
+    const link = database().workItems.find(request.params.workItemId);
+    if (link === null || link.item.requirement_id !== request.params.id) {
+      return reply.code(404).send({ error: 'Work item not found' });
+    }
+    return { ...link, events: database().workItems.eventsOf(link.item.id) };
+  });
+
+  app.post<{ Params: { id: string; workItemId: string }; Body: unknown }>(
+    `${BASE}/:workItemId/flush`, async (request, reply) => {
+      if (!UUID.test(request.params.id) || !UUID.test(request.params.workItemId)) {
+        return reply.code(400).send({ error: 'Invalid requirement ID' });
+      }
+      const body = bodyOf(request.body);
+      if (itemOf(database, request.params.id, request.params.workItemId) === null) {
+        return reply.code(404).send({ error: 'Work item not found' });
+      }
+      try {
+        if (typeof body.expectedRevision !== 'number' || typeof body.actor !== 'string' || !body.actor.trim()) {
+          throw new Error('expectedRevision and actor are required');
+        }
+        return await hulane.flush(request.params.workItemId, body.expectedRevision, body.actor);
+      } catch (error) { return failure(reply, error); }
+    });
+
+  app.post<{ Params: { id: string; workItemId: string }; Body: unknown }>(
+    `${BASE}/:workItemId/verify`, async (request, reply) => {
+      if (!UUID.test(request.params.id) || !UUID.test(request.params.workItemId)) {
+        return reply.code(400).send({ error: 'Invalid requirement ID' });
+      }
+      const body = bodyOf(request.body);
+      if (itemOf(database, request.params.id, request.params.workItemId) === null) {
+        return reply.code(404).send({ error: 'Work item not found' });
+      }
+      try {
+        if (typeof body.expectedRevision !== 'number' || typeof body.actor !== 'string' || !body.actor.trim()) {
+          throw new Error('expectedRevision and actor are required');
+        }
+        return await hulane.verify(request.params.workItemId, body.expectedRevision, body.actor);
+      } catch (error) { return failure(reply, error); }
+    });
+
+  app.post<{ Params: { id: string; workItemId: string }; Body: unknown }>(
+    `${BASE}/:workItemId/resolve`, async (request, reply) => {
+      if (!UUID.test(request.params.id) || !UUID.test(request.params.workItemId)) {
+        return reply.code(400).send({ error: 'Invalid requirement ID' });
+      }
+      const body = bodyOf(request.body);
+      if (itemOf(database, request.params.id, request.params.workItemId) === null) {
+        return reply.code(404).send({ error: 'Work item not found' });
+      }
+      try {
+        if (typeof body.expectedRevision !== 'number' || typeof body.actor !== 'string' || !body.actor.trim()) {
+          throw new Error('expectedRevision and actor are required');
+        }
+        return hulane.resolve(request.params.workItemId, body.expectedRevision, body.actor);
+      } catch (error) { return failure(reply, error); }
+    });
+
+  app.delete<{ Params: { id: string; workItemId: string }; Querystring: { actor?: string } }>(
+    `${BASE}/:workItemId`, async (request, reply) => {
+      if (!UUID.test(request.params.id) || !UUID.test(request.params.workItemId)) {
+        return reply.code(400).send({ error: 'Invalid requirement ID' });
+      }
+      const actor = (request.query as { actor?: string }).actor;
+      if (typeof actor !== 'string' || !actor.trim()) {
+        return reply.code(400).send({ error: 'Invalid work item request' });
+      }
+      if (itemOf(database, request.params.id, request.params.workItemId) === null) {
+        return reply.code(404).send({ error: 'Work item not found' });
+      }
+      const removed = database().workItems.removeLink(request.params.workItemId, actor);
+      return removed ? reply.code(204).send() : reply.code(404).send({ error: 'Work item not found' });
+    });
 }

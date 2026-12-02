@@ -3,8 +3,12 @@ import { WorkbenchDatabase } from '@hulane/workbench-database';
 import { readRepositoryMetadata } from './repository-metadata.js';
 import { RepositoryRootError, validateRepositoryRoot } from './repository-root.js';
 import { readRepositoryStatus } from './repository-status.js';
-import { registerHulaneRoutes, type HulaneOptions } from './hulane.js';
 import { OpenCodeServers, registerOpenCodeRoutes, type OpenCodeOptions } from './opencode.js';
+import { registerImpactRoutes } from './impact.js';
+import { HulaneSyncService, registerWorkItemRoutes, type HulaneOptions } from './hulane.js';
+import { registerHulaneRoutes, type HulaneOptions as HulaneDiagnosticOptions } from './hulane-diagnostics.js';
+import { registerSubtaskRoutes } from './subtasks.js';
+import { registerProjectSignalRoutes } from './project-signals.js';
 import { registerRequirementRoutes } from './requirements.js';
 
 /** The reason names a kind of problem and is safe to show. The path itself is never echoed. */
@@ -12,7 +16,8 @@ const reasonOf = (error: unknown) => error instanceof RepositoryRootError ? erro
 
 /** Build an application without opening a socket, so tests can use inject(). */
 export function buildApp(options: {
-  database?: WorkbenchDatabase; opencode?: OpenCodeOptions; hulane?: HulaneOptions;
+  database?: WorkbenchDatabase; opencode?: OpenCodeOptions;
+  hulane?: HulaneOptions & HulaneDiagnosticOptions;
 } = {}) {
   // A session's event stream is a connection the application's own lifecycle does not track, so ending the
   // application closes the connections itself instead of waiting for a reader that may never hang up.
@@ -22,7 +27,9 @@ export function buildApp(options: {
   // In one hook, in this order: the servers are ended while their records can still be written.
   const opencode = new OpenCodeServers(database, options.opencode, options.opencode?.mayAsk);
   app.decorate('opencode', opencode);
+  const hulane = new HulaneSyncService(database, options.hulane);
   app.addHook('onClose', async () => {
+    await hulane.close();
     await opencode.close();
     ownedDatabase?.close();
   });
@@ -135,7 +142,11 @@ export function buildApp(options: {
     }
   });
   registerRequirementRoutes(app, database);
-  registerOpenCodeRoutes(app, () => opencode);
+  registerProjectSignalRoutes(app, database);
+  registerImpactRoutes(app, database, () => opencode);
+  registerSubtaskRoutes(app, database);
+  registerWorkItemRoutes(app, database, hulane);
   registerHulaneRoutes(app, database, options.hulane);
+  registerOpenCodeRoutes(app, () => opencode);
   return app;
 }

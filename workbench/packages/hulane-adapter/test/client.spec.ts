@@ -1,0 +1,115 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { HulaneMcpClient, HulaneToolError } from '../src/client.ts';
+
+const FAKE = [process.execPath, new URL('./fake-hulane.mjs', import.meta.url).pathname];
+
+/** A started client over the fake server; `env` injects FAKE_HULANE_* behavior for the case. */
+async function withClient(env: Record<string, string>, run: (client: HulaneMcpClient) => Promise<void>): Promise<void> {
+  const saved: Array<[string, string | undefined]> = Object.entries(env).map(([key, value]) => [key, process.env[key]]);
+  for (const [key, value] of Object.entries(env)) process.env[key] = value;
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), 'wb-hulane-adapter-'));
+  const client = new HulaneMcpClient({ command: FAKE, cwd: dir, startTimeoutMs: 10_000, callTimeoutMs: 5_000 });
+  try {
+    await client.start();
+    await run(client);
+  } finally {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await client.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const openArgs = {
+  title: 'CMDB 扩容接入',
+  type: 'feature',
+  risk_level: 'medium',
+  delivery_required: false,
+  skip_allowed: true,
+  planner_summary: '把影响候选拆进 CMDB 仓库',
+  acceptance_criteria: ['构建通过', '验收可见'],
+};
+
+test('the handshake completes and open_work_item returns the created item', async () => {
+  await withClient({ FAKE_HULANE_NEXT_ID: 'REQ-77' }, async (client) => {
+    const result = await client.call<Record<string, any>>('hulane_open_work_item', openArgs);
+    assert.equal(result.isError, false);
+    assert.equal(result.structured.issue_pending, true);
+    assert.equal(result.structured.item.id, 'REQ-77');
+    assert.equal(result.structured.item.revision, 1);
+    assert.ok(result.text.includes('REQ-77'));
+  });
+});
+
+test('flush binds the GitHub Issue and moves the revision; a second flush is refused', async () => {
+  await withClient({}, async (client) => {
+    const opened = await client.call<Record<string, any>>('hulane_open_work_item', openArgs);
+    const id = opened.structured.item.id;
+    const flushed = await client.call<Record<string, any>>('hulane_flush',
+      { id, actor: 'orchestrator', evidence: '联调在线窗口' });
+    assert.equal(flushed.structured.issue_number, 401);
+    assert.equal(flushed.structured.issue_url, 'https://github.com/example/repo/issues/401');
+    assert.equal(flushed.structured.item.issue_pending, false);
+    assert.equal(flushed.structured.item.revision, 2);
+    await assert.rejects(
+      () => client.call('hulane_flush', { id, actor: 'orchestrator', evidence: '再来一次' }),
+      (error: unknown) => error instanceof HulaneToolError && error.tool === 'hulane_flush' &&
+        /already bound/.test(error.message),
+    );
+  });
+});
+
+test('status reads the item and refresh_from_github moves the external truth', async () => {
+  await withClient({}, async (client) => {
+    const opened = await client.call<Record<string, any>>('hulane_open_work_item', openArgs);
+    const id = opened.structured.item.id;
+    const before = await client.call<Record<string, any>>('hulane_status', { id });
+    assert.equal(before.structured.item.revision, 1);
+    const refreshed = await client.call<Record<string, any>>('hulane_status', { id, refresh_from_github: true });
+    assert.equal(refreshed.structured.item.revision, 2);
+    assert.equal(refreshed.structured.item.status, 'review');
+  });
+});
+
+test('a tool failure arrives as isError and throws with the tool message', async () => {
+  await withClient({ FAKE_HULANE_FAIL_FLUSH: 'GitHub 不可达（模拟）' }, async (client) => {
+    const opened = await client.call<Record<string, any>>('hulane_open_work_item', openArgs);
+    await assert.rejects(
+      () => client.call('hulane_flush', { id: opened.structured.item.id, actor: 'orchestrator', evidence: 'e' }),
+      (error: unknown) => error instanceof HulaneToolError && error.tool === 'hulane_flush' &&
+        error.message.includes('GitHub 不可达'),
+    );
+  });
+});
+
+test('a hanging tool times out with a readable error', async () => {
+  await withClient({ FAKE_HULANE_HANG_TOOL: 'hulane_flush' }, async (client) => {
+    const opened = await client.call<Record<string, any>>('hulane_open_work_item', openArgs);
+    await assert.rejects(
+      () => client.call('hulane_flush', { id: opened.structured.item.id, actor: 'orchestrator', evidence: 'e' }),
+      /did not answer within/,
+    );
+    // The client is still usable for another call after the timeout.
+    const again = await client.call<Record<string, any>>('hulane_status', { id: opened.structured.item.id });
+    assert.equal(again.structured.item.id, opened.structured.item.id);
+  });
+});
+
+test('an unknown tool is a protocol error, not a crash', async () => {
+  await withClient({}, async (client) => {
+    const opened = await client.call<Record<string, any>>('hulane_open_work_item', openArgs);
+    await assert.rejects(
+      () => client.call('hulane_nonexistent', {}),
+      (error: unknown) => error instanceof HulaneToolError && /Unknown tool/.test(error.message),
+    );
+    // The client is still usable after the protocol error.
+    const still = await client.call<Record<string, any>>('hulane_status', { id: opened.structured.item.id });
+    assert.equal(still.structured.item.id, opened.structured.item.id);
+  });
+});

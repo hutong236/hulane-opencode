@@ -14,6 +14,8 @@
  *   FAKE_OPENCODE_PRINT_PASSWORD=1     prints the password, as the real one does when it makes its own
  *   FAKE_OPENCODE_PRINT_ADDRESS=<url>   says it listens there, wherever that is
  *   FAKE_OPENCODE_ORPHAN=1             stays when the process that started it is gone
+ *   FAKE_OPENCODE_ANSWER=<text>        every prompt gets this text as the assistant's reply
+ *   FAKE_OPENCODE_ANSWER_DELAY_MS=<n>  the answer lands this many milliseconds after the prompt, listed first without its text
  *   FAKE_OPENCODE_PIDS=<dir>            leaves an empty file named after its process number there until it ends
  *   FAKE_OPENCODE_AGENT=none           has no read-only agent
  *   FAKE_OPENCODE_AGENT=unsafe         its read-only agent may edit and run commands
@@ -61,7 +63,9 @@ if (env.FAKE_OPENCODE_AGENT === 'agents-key' && content !== null) {
   const parsed = JSON.parse(content);
   content = JSON.stringify({ ...parsed, agents: parsed.agent, agent: undefined });
 }
-const server = await startMockOpenCode({ password: env.OPENCODE_PASSWORD, configContent: content });
+const server = await startMockOpenCode({ password: env.OPENCODE_PASSWORD, configContent: content,
+  autoAnswer: env.FAKE_OPENCODE_ANSWER ?? null,
+  autoAnswerDelayMs: Number.parseInt(env.FAKE_OPENCODE_ANSWER_DELAY_MS ?? '0', 10) || 0 });
 // It does not outlive the process that started it, whatever a test forgot, unless it is told to stand alone.
 if (!env.FAKE_OPENCODE_ORPHAN) {
   const parent = process.ppid;

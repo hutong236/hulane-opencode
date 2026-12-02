@@ -25,3 +25,22 @@ export type {
 } from './opencode-servers.js';
 export { OpenCodeSessionRepository } from './opencode-sessions.js';
 export type { OpenCodeSessionRecord, SeenSession } from './opencode-sessions.js';
+export { ProjectInterfaceRepository } from './project-interfaces.js';
+export type { NewProjectInterface, ProjectInterface } from './project-interfaces.js';
+export { collectContentSignals, evidenceToReasons, interfacePathMatches, matchImpact, parseAiRecommendation } from './impact.js';
+export type { AiRecommendation, ParsedAiRecommendation } from './impact.js';
+export type { ImpactEvidence, ImpactMatch, ImpactProjectInput } from './impact.js';
+export { ImpactAnalysisRepository, ImpactCandidateConflictError } from './impact-analyses.js';
+export type { ImpactAnalysisRecord, ImpactCandidateRecord } from './impact-analyses.js';
+export {
+  SubtaskRepository, SubtaskConflictError, SubtaskDependencyError,
+} from './subtasks.js';
+export { WorkItemRepository, WorkItemConflictError } from './work-items.js';
+export { JobRepository, JobConflictError } from './jobs.js';
+export type { JobRecord, JobState, JobAttemptRecord } from './jobs.js';
+export type {
+  WorkItemRecord, WorkItemStatus, ExternalWorkItemRef, WorkItemEvent, WorkItemWithRef,
+} from './work-items.js';
+export type {
+  SubtaskRecord, SubtaskStatus, SubtaskEventRecord, SubtaskDraftInput, SubtaskPatch, DispatchRecord,
+} from './subtasks.js';
