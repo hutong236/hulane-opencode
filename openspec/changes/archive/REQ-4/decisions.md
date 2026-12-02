@@ -113,3 +113,10 @@
   `npm ci` 后 lint/typecheck/build/test,Playwright e2e `--retries=0`,根 `npm test`(pin)与
   `check:syntax`;各 workspace 数字见实现报告。version-10 旧库升级路径未低成本构造,如实标未跑
   (fresh 库路径由 database 测试的隔离库覆盖;sha256 守卫保证旧库升 11 时 1..10 校验失败即拒)。
+- 返工第 2 轮(2026-12-03)补齐:上句「未跑」为当时的如实记录;本切片已补提交升级测试
+  `workbench/packages/database/test/workflow-engine-upgrade.spec.ts` › `a version-10 database
+  gains the engine columns on the next start…`,v10→11 路径由该测试钉住(slice(0,10) 建库 →
+  下次启动仅追加迁移 11 `{11, workflow_engine}`,既有 scaffold 步骤经列 DEFAULT 读到
+  `depends_on_json` = '[]',两张 ALTER 表可插入引擎行,verifySchema 通过)。破坏验证:临时删去
+  迁移 11 的 `frozen_sha256` ALTER,该测试即红;还原后 database 包 107/107(106 旧 + 1 新)。
+  上条 SESSION_HANDOFF 同名行的「constructed and verified」过度声明一并更正为引用本测试。
