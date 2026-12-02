@@ -1,0 +1,150 @@
+# workbench-workflow-engine Specification
+
+## Purpose
+
+承载工作台 WB-013 CP1(版本化 Workflow Schema、运行冻结与受控步骤状态机)的行为基线:定义
+以(名称,版本)唯一发布、以规范化 JSON 与 sha256 摘要落库(`workflow_definitions`,脚手架表
+自迁移 1,引擎扩展列自迁移 11 workflow_engine);运行创建时把定义字节冻结进自身行
+(`frozen_json`/`frozen_sha256`),模板编辑只能产生新版本、永不改写已启动的运行;步骤按 DAG
+依赖推进,状态迁移以状态守卫与 revision 乐观锁保护,每次推进留序审计于 `execution_events`,
+审批决策留 `approvals`。推进由独立 Worker 经持久作业队列执行(`workflow.advance`),门禁挂
+起整个推进作业,人工批准后由队列续走。本规格描述的行为由 PR #84(feat/workflow-schema)
+交付,REQ-4 将其重落于 main `a177e96` 之上,措辞按实读的
+`workbench/packages/database/src/workflows.ts`、`workflow-schema.ts`、
+`workbench/apps/worker/src/workflow-advance.ts` 与 `workbench/apps/api/src/jobs.ts` 校准。
+
+## Requirements
+
+### Requirement: 定义按版本不可变发布
+
+系统 SHALL 以(名称,版本)唯一发布经校验的 workflow 定义文档:文档以规范化 JSON 存储,同
+名同字节重复发布 MUST 返回既有定义而非新版本;同名新文档版本号 SHALL 递增;已发布版本
+MUST 不可修改(不存在任何更新通道),名称为 2–64 个小写字母/数字/连字符/下划线,校验失败
+SHALL 以结构化错误清单拒绝。
+
+#### Scenario: 同名同字节重复发布
+
+- WHEN 以相同名称与相同文档字节再次发布定义
+- THEN 返回既有定义且 created 为 false,不产生新版本行
+
+#### Scenario: 校验失败被拒绝
+
+- WHEN 提交未通过 schema 校验的定义文档
+- THEN 发布被拒绝并返回逐项错误清单,不落任何定义行
+
+### Requirement: 运行冻结定义字节
+
+运行创建 SHALL 冻结其定义:运行行保存规范化文档字节与 sha256 快照,每个定义步骤生成一条
+pending 步骤行(携带依赖列表、超时与载荷),并留 run_created 审计;模板编辑只能产生新版本,
+MUST NOT 改写任何已启动运行的执行字节。
+
+#### Scenario: 模板编辑不影响已启动运行
+
+- WHEN 一个运行已启动而其定义发布了新版本
+- THEN 该运行继续按冻结字节执行,不受新版本影响
+
+#### Scenario: 运行创建展开步骤
+
+- WHEN 以定义 ID 与执行工作项创建运行
+- THEN 运行为 pending,每个定义步骤各有一条 pending 步骤行并记录 run_created 审计
+
+### Requirement: 运行与步骤状态机受控迁移
+
+Workflow 运行与步骤 SHALL 仅沿合法状态迁移:步骤仅 pending 可启动(且运行未终结、依赖就
+绪)、仅 running 可完成/失败、pending 或 running 可跳过、仅 running 的门禁可请求审批、仅
+waiting_approval 可被决策;步骤失败使运行终结为 failed(后继保持 pending 不越失败继续),
+全部步骤 succeeded 或 skipped 时运行结算为 succeeded;每次迁移以状态守卫 CAS 写入,竞争者
+MUST 收到冲突错误而非盲目覆盖。
+
+#### Scenario: 非法状态迁移被拒绝
+
+- WHEN 请求一条状态机不允许的迁移(如完成未启动的步骤)
+- THEN 迁移被拒绝且当前状态不变
+
+#### Scenario: 步骤失败停住运行
+
+- WHEN 一个 running 步骤失败
+- THEN 运行终结为 failed,其后继步骤保持 pending
+
+#### Scenario: 全部步骤完成即结算运行
+
+- WHEN 运行的每个步骤均为 succeeded 或 skipped
+- THEN 运行结算为 succeeded 并留 run_succeeded 审计
+
+### Requirement: 步骤推进依 DAG 就绪序
+
+系统 SHALL 以依赖 DAG 决定可启动步骤:仅当步骤为 pending 且其全部依赖已 succeeded 或
+skipped 时就绪;跳过的步骤其后继视其为已完成;依赖未就绪的启动尝试 MUST 被拒绝。
+
+#### Scenario: 依赖未就绪不得启动
+
+- WHEN 步骤的任一依赖尚未 succeeded 或 skipped
+- THEN 该步骤不得启动,启动尝试以冲突错误拒绝
+
+#### Scenario: 跳过视同完成放行后继
+
+- WHEN 条件步骤被跳过(留跳过原因)
+- THEN 依赖它的步骤按依赖已满足参与就绪判定
+
+### Requirement: 步骤推进留序审计
+
+每次步骤与运行的状态变化 SHALL 产生顺序执行事件:同一运行内 seq 严格递增且唯一,可按序回
+放;事件覆盖运行创建、步骤启动/成功/失败/跳过、门禁请求与人工决策、运行结算,人工决策事件
+SHALL 标记 human 来源并记录决策人与决策。
+
+#### Scenario: 推进产生顺序事件
+
+- WHEN 一个步骤被推进
+- THEN 产生 seq 严格递增的执行事件且可按序回放
+
+#### Scenario: 人工决策留名
+
+- WHEN 人员对门禁步骤作出批准或拒绝
+- THEN 审计出现 human 来源的 gate_approved/gate_rejected 事件,载荷含决策人
+
+### Requirement: 审批门挂起与恢复
+
+命中审批门的步骤 SHALL 挂起为 waiting_approval(运行同步挂起),审批决策留 `approvals`
+记录:批准使步骤以该决策为工作直接结算为 succeeded、运行恢复 running 并由队列续走下一次推
+进;拒绝使步骤失败(错误为审批拒绝)、运行终结为 failed 且后继保持 pending。决策仅对存在
+requested 决策行的 waiting_approval 步骤有效。
+
+#### Scenario: 审批门批准后恢复
+
+- WHEN 人员批准挂起步骤
+- THEN 步骤离开 waiting_approval 结算为 succeeded,运行恢复并由队列续走推进
+
+#### Scenario: 审批拒绝停住运行
+
+- WHEN 人员拒绝挂起步骤
+- THEN 步骤失败、运行终结为 failed,后继保持 pending
+
+#### Scenario: 门禁请求留决策记录
+
+- WHEN 运行中的门禁步骤请求审批
+- THEN 步骤与运行转为 waiting_approval,approvals 出现 requested 决策行
+
+### Requirement: 推进经作业队列驱动
+
+Workflow 推进 SHALL 经持久作业队列由独立 Worker 执行:每次推进为其自己的 `workflow.advance`
+作业(携带 workflow_run_id,幂等键含随机量,失败由队列预算退避重试),API 与页面 MUST NOT
+成为推进的所有者;推进处理器按就绪序推进步骤直至 DAG 阻塞或单轮推进预算用尽:门禁步骤使整
+个推进作业挂起为 waiting_approval(人工批准的 API 负责入队下一次推进),条件步骤按先前步骤
+的存量输出确定性判定,code/test 步骤以直接 argv(不经 shell)在运行所属项目仓库内执行并以
+超时与中止信号保护,委托步骤类型交其注册的执行器、无执行器的类型 MUST 失败并留人可读原因;
+终结状态(succeeded/failed/cancelled)的运行对推进 MUST 为无事可做的成功重放。
+
+#### Scenario: 推进以作业形式入队
+
+- WHEN 触发一次运行推进
+- THEN 生成 workflow.advance 队列作业,由 Worker 消费执行,页面关闭后推进继续
+
+#### Scenario: 门禁挂起推进作业
+
+- WHEN 推进遇到门禁步骤
+- THEN 门禁被请求审批,推进作业挂起为 waiting_approval,由人工批准后的入队续走
+
+#### Scenario: 终结运行的推进为无事可做
+
+- WHEN 对已终结状态的运行触发推进
+- THEN 推进作业成功返回且不改变任何步骤或运行状态

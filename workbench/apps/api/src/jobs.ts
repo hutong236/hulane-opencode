@@ -1,0 +1,228 @@
+import type { FastifyInstance, FastifyReply } from 'fastify';
+import {
+  HULANE_DEV_TEMPLATE,
+  JobConflictError, WorkbenchDatabase, WorkflowDefinitionInvalidError, type JobState,
+} from '@hulane/workbench-database';
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SESSION_ID = /^ses_[A-Za-z0-9]+$/;
+const STATES = new Set(['pending', 'running', 'waiting_approval', 'succeeded', 'failed', 'cancelled', 'needs_attention']);
+
+function bodyOf(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function failure(reply: FastifyReply, error: unknown) {
+  if (error instanceof JobConflictError) {
+    return reply.code(409).send({ error: error.message, reason: 'conflict' });
+  }
+  const message = error instanceof Error ? error.message : '';
+  if (message === 'Job not found' || message === 'Project not found') {
+    return reply.code(404).send({ error: message });
+  }
+  if (process.env.WB_DEBUG_ROUTES === '1') {
+    console.error('[dbg] route error:', message || String(error));
+  }
+  return reply.code(400).send({ error: 'Invalid job request' });
+}
+
+/**
+ * The job API of WB-012: enqueue (idempotent by key), read the queue and one job with its attempts, cancel,
+ * and approve what waited at a gate. Nothing here runs anything — the standalone Worker claims from the same
+ * database — so a job enqueued from a page keeps running with the page closed and the API restarted.
+ */
+export function registerJobRoutes(app: FastifyInstance, database: () => WorkbenchDatabase): void {
+  const BASE = '/api/jobs';
+
+  app.post<{ Body: unknown }>(BASE, async (request, reply) => {
+    const body = bodyOf(request.body);
+    try {
+      if (typeof body.kind !== 'string' || typeof body.projectId !== 'string' ||
+          typeof body.idempotencyKey !== 'string') {
+        throw new Error('kind, projectId and idempotencyKey are required');
+      }
+      const result = database().jobs.enqueue({
+        kind: body.kind,
+        projectId: body.projectId,
+        idempotencyKey: body.idempotencyKey,
+        ...(body.payload === undefined || (body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload))
+          ? { payload: body.payload as Record<string, unknown> }
+          : {}),
+        ...(body.maxAttempts === undefined ? {} : { maxAttempts: body.maxAttempts as number }),
+        ...(body.opencodeSessionId === undefined ? {} : { opencodeSessionId: body.opencodeSessionId as string }),
+        ...(body.workflowRunId === undefined ? {} : { workflowRunId: body.workflowRunId as string }),
+      });
+      return reply.code(result.created ? 201 : 200).send(result.job);
+    } catch (error) { return failure(reply, error); }
+  });
+
+  app.get<{ Querystring: { projectId?: string; state?: string } }>(BASE, async (request, reply) => {
+    const query = request.query as { projectId?: string; state?: string };
+    try {
+      if (query.projectId !== undefined && !UUID.test(query.projectId)) {
+        throw new Error('Invalid job request');
+      }
+      let states: JobState[] | undefined;
+      if (query.state !== undefined) {
+        states = query.state.split(',').map(part => part.trim()).filter(Boolean) as JobState[];
+        if (states.some(state => !STATES.has(state))) throw new Error('Invalid job request');
+      }
+      return { jobs: database().jobs.list({
+        ...(query.projectId === undefined ? {} : { projectId: query.projectId }),
+        ...(states === undefined || states.length === 0 ? {} : { states }),
+      }) };
+    } catch (error) { return failure(reply, error); }
+  });
+
+  const jobOf = (jobId: string) => (UUID.test(jobId) ? database().jobs.find(jobId) : null);
+
+  app.get<{ Params: { jobId: string } }>(`${BASE}/:jobId`, async (request, reply) => {
+    const job = jobOf(request.params.jobId);
+    if (job === null) return reply.code(404).send({ error: 'Job not found' });
+    return { job, attempts: database().jobs.attemptsOf(job.id) };
+  });
+
+  app.post<{ Params: { jobId: string }; Body: unknown }>(`${BASE}/:jobId/cancel`, async (request, reply) => {
+    try {
+      const job = jobOf(request.params.jobId);
+      if (job === null) return reply.code(404).send({ error: 'Job not found' });
+      return database().jobs.requestCancel(request.params.jobId, 1);
+    } catch (error) { return failure(reply, error); }
+  });
+
+  app.post<{ Params: { jobId: string }; Body: unknown }>(`${BASE}/:jobId/approve`, async (request, reply) => {
+    try {
+      const job = jobOf(request.params.jobId);
+      if (job === null) return reply.code(404).send({ error: 'Job not found' });
+      return database().jobs.approve(request.params.jobId);
+    } catch (error) { return failure(reply, error); }
+  });
+
+  // The workflow endpoints of WB-013: define, start a run (its advance rides the job queue), decide a gate.
+  app.post<{ Body: unknown }>('/api/workflows', async (request, reply) => {
+    const body = bodyOf(request.body);
+    try {
+      if (typeof body.name !== 'string' || body.document === undefined) {
+        throw new Error('name and document are required');
+      }
+      const result = database().workflows.createDefinition(body.name, body.document);
+      return reply.code(result.created ? 201 : 200).send(result.definition);
+    } catch (error) {
+      if (error instanceof WorkflowDefinitionInvalidError) {
+        return reply.code(400).send({ error: error.message, errors: error.errors });
+      }
+      return failure(reply, error);
+    }
+  });
+
+  app.get<{ Querystring: { name?: string } }>('/api/workflows', async (request, reply) => {
+    const query = request.query as { name?: string };
+    try {
+      if (query.name === undefined) throw new Error('A workflow name is required');
+      return { versions: database().workflows.versionsOf(query.name) };
+    } catch (error) { return failure(reply, error); }
+  });
+
+  app.post<{ Body: unknown }>('/api/workflows/runs', async (request, reply) => {
+    const body = bodyOf(request.body);
+    try {
+      if (typeof body.definitionId !== 'string' || !UUID.test(body.definitionId)) {
+        throw new Error('definitionId is required');
+      }
+      if (typeof body.workItemId !== 'string' || !UUID.test(body.workItemId)) {
+        throw new Error('workItemId is required');
+      }
+      // The work item must exist before the run is created (its project is the advance's project).
+      const item = database().connection.prepare('SELECT id, project_id FROM work_items WHERE id = ?')
+        .get(body.workItemId) as { id: string; project_id: string } | undefined;
+      if (item === undefined) return reply.code(404).send({ error: 'Execution work item not found' });
+      const { run, steps } = database().workflows.createRun(body.definitionId, body.workItemId);
+      // The first advance rides the job queue; the page is never the owner of the walk.
+      const { enqueueWorkflowAdvance } = await import('@hulane/workbench-worker');
+      enqueueWorkflowAdvance(database(), run.id, item.project_id);
+      return reply.code(201).send({ run, steps });
+    } catch (error) {
+      // Every failure here carries its real reason: the page shows why a run could not start.
+      const message = error instanceof Error ? error.message : '启动工作流失败';
+      const status = message === 'Workflow definition not found' || message === 'Execution work item not found' ? 404 : 400;
+      return reply.code(status).send({ error: message });
+    }
+  });
+
+  app.get<{ Params: { runId: string } }>('/api/workflows/runs/:runId', async (request, reply) => {
+    const detail = database().workflows.detail(request.params.runId);
+    if (detail === null) return reply.code(404).send({ error: 'Workflow run not found' });
+    return detail;
+  });
+
+  // The page's list: every run of every definition, newest first.
+  app.get<{ Querystring: { workItemId?: string } }>('/api/workflows/runs-list', async (request, reply) => {
+    const query = request.query as { workItemId?: string };
+    const rows = database().connection.prepare(`
+      SELECT r.*, d.name AS definition_name, d.version AS definition_version
+      FROM workflow_runs r JOIN workflow_definitions d ON d.id = r.definition_id
+      ${query.workItemId !== undefined && UUID.test(query.workItemId) ? 'WHERE r.work_item_id = ?' : ''}
+      ORDER BY r.created_at DESC, r.rowid DESC
+    `).all(...(query.workItemId !== undefined && UUID.test(query.workItemId) ? [query.workItemId] : [])) as
+      Array<Record<string, unknown>>;
+    return { runs: rows };
+  });
+
+  // The built-in Hulane development template: get-or-create by its canonical bytes.
+  app.post<{ Body: unknown }>('/api/workflows/hulane-template', async (request, reply) => {
+    try {
+      const result = database().workflows.createDefinition('hulane-dev', HULANE_DEV_TEMPLATE);
+      return reply.code(result.created ? 201 : 200).send(result.definition);
+    } catch (error) {
+      if (error instanceof WorkflowDefinitionInvalidError) {
+        return reply.code(400).send({ error: error.message, errors: error.errors });
+      }
+      return failure(reply, error);
+    }
+  });
+
+  app.post<{ Params: { runId: string; stepKey: string }; Body: unknown }>(
+    '/api/workflows/runs/:runId/gate/:stepKey', async (request, reply) => {
+      const body = bodyOf(request.body);
+      try {
+        if (typeof body.decision !== 'string' || !['approved', 'rejected'].includes(body.decision) ||
+            typeof body.actor !== 'string' || !body.actor.trim()) {
+          throw new Error('decision (approved|rejected) and actor are required');
+        }
+        const detail = database().workflows.detail(request.params.runId);
+        if (detail === null) return reply.code(404).send({ error: 'Workflow run not found' });
+        const step = database().workflows.decideGateApproval(
+          request.params.runId, request.params.stepKey, body.decision as 'approved' | 'rejected', body.actor);
+        // An approval re-enqueues the next advance: the walk resumes with no page and no request involved.
+        // (A rejection stopped the run — nothing walks on.)
+        if (body.decision === 'approved') {
+          const item = database().connection.prepare('SELECT project_id FROM work_items WHERE id = ?')
+            .get(detail.run.work_item_id) as { project_id: string } | undefined;
+          if (item !== undefined) {
+            const { enqueueWorkflowAdvance } = await import('@hulane/workbench-worker');
+            enqueueWorkflowAdvance(database(), request.params.runId, item.project_id);
+          }
+        }
+        return step;
+      } catch (error) { return failure(reply, error); }
+    });
+
+  // The demo echo job the built-in worker handler serves; real kinds arrive with the execution stages.
+  app.post<{ Body: unknown }>(`${BASE}/echo`, async (request, reply) => {
+    const body = bodyOf(request.body);
+    try {
+      if (typeof body.projectId !== 'string' || !UUID.test(body.projectId)) {
+        throw new Error('Invalid job request');
+      }
+      const result = database().jobs.enqueue({
+        kind: 'workbench.echo',
+        projectId: body.projectId,
+        idempotencyKey: typeof body.idempotencyKey === 'string' && body.idempotencyKey.length >= 8
+          ? body.idempotencyKey : `echo-${crypto.randomUUID()}`,
+        payload: typeof body.payload === 'object' && body.payload !== null && !Array.isArray(body.payload)
+          ? body.payload as Record<string, unknown> : {},
+      });
+      return reply.code(result.created ? 201 : 200).send(result.job);
+    } catch (error) { return failure(reply, error); }
+  });
+}

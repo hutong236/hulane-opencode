@@ -1625,3 +1625,214 @@ export async function removeWorkItemLink(
     throw new ApiError('移除工单链接失败，请重试', response?.status ?? 0);
   }
 }
+
+/** The durable jobs of WB-012: enqueued here, run by the standalone Worker, never tied to a page. */
+export type JobStateView =
+  | 'pending' | 'running' | 'waiting_approval'
+  | 'succeeded' | 'failed' | 'cancelled' | 'needs_attention';
+export interface JobView {
+  id: string;
+  kind: string;
+  project_id: string;
+  project_slug: string;
+  project_name: string;
+  opencode_session_id: string | null;
+  workflow_run_id: string | null;
+  idempotency_key: string;
+  state: JobStateView;
+  max_attempts: number;
+  attempt_count: number;
+  payload: Record<string, unknown>;
+  result: Record<string, unknown> | null;
+  error: string | null;
+  next_run_at: string | null;
+  lease_owner: string | null;
+  lease_expires_at: string | null;
+  cancellation_requested: boolean;
+  created_at: string;
+  updated_at: string;
+}
+export interface JobAttemptView {
+  id: string;
+  job_id: string;
+  worker_id: string;
+  started_at: string;
+  finished_at: string | null;
+  outcome: 'succeeded' | 'failed' | 'lease_expired' | 'cancelled' | null;
+  error: string | null;
+}
+
+function decodeJob(value: unknown): JobView {
+  if (!value || typeof value !== 'object') throw new Error('Invalid job');
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || typeof row.kind !== 'string' || typeof row.project_id !== 'string' ||
+      typeof row.project_slug !== 'string' || typeof row.project_name !== 'string' ||
+      !(row.opencode_session_id === null || typeof row.opencode_session_id === 'string') ||
+      !(row.workflow_run_id === null || typeof row.workflow_run_id === 'string') ||
+      typeof row.idempotency_key !== 'string' ||
+      !['pending', 'running', 'waiting_approval', 'succeeded', 'failed', 'cancelled', 'needs_attention']
+        .includes(row.state as string) ||
+      typeof row.max_attempts !== 'number' || typeof row.attempt_count !== 'number' ||
+      !(row.payload && typeof row.payload === 'object') ||
+      !(row.result === null || (row.result && typeof row.result === 'object')) ||
+      !(row.error === null || typeof row.error === 'string') ||
+      !(row.next_run_at === null || typeof row.next_run_at === 'string') ||
+      !(row.lease_owner === null || typeof row.lease_owner === 'string') ||
+      !(row.lease_expires_at === null || typeof row.lease_expires_at === 'string') ||
+      typeof row.cancellation_requested !== 'boolean' ||
+      typeof row.created_at !== 'string' || typeof row.updated_at !== 'string') {
+    throw new Error('Invalid job');
+  }
+  return { ...row, state: row.state as JobStateView } as JobView;
+}
+
+function decodeAttempt(value: unknown): JobAttemptView {
+  if (!value || typeof value !== 'object') throw new Error('Invalid job attempt');
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || typeof row.job_id !== 'string' || typeof row.worker_id !== 'string' ||
+      typeof row.started_at !== 'string' ||
+      !(row.finished_at === null || typeof row.finished_at === 'string') ||
+      !(row.outcome === null || ['succeeded', 'failed', 'lease_expired', 'cancelled'].includes(row.outcome as string)) ||
+      !(row.error === null || typeof row.error === 'string')) {
+    throw new Error('Invalid job attempt');
+  }
+  return row as unknown as JobAttemptView;
+}
+
+export function listJobs(filter: { projectId?: string; states?: string } = {}, signal?: AbortSignal): Promise<JobView[]> {
+  const params = new URLSearchParams();
+  if (filter.projectId !== undefined) params.set('projectId', filter.projectId);
+  if (filter.states !== undefined && filter.states !== '') params.set('state', filter.states);
+  const query = params.size > 0 ? `?${params.toString()}` : '';
+  return requestJson(`/api/jobs${query}`, (value) => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { jobs?: unknown }).jobs)) {
+      throw new Error('Invalid job list');
+    }
+    return ((value as { jobs: unknown[] }).jobs).map(decodeJob);
+  }, signal);
+}
+export function getJob(jobId: string, signal?: AbortSignal): Promise<{ job: JobView; attempts: JobAttemptView[] }> {
+  return requestJson(`/api/jobs/${jobId}`, (value) => {
+    if (!value || typeof value !== 'object' || !(value as { job?: unknown }).job ||
+        !Array.isArray((value as { attempts?: unknown }).attempts)) {
+      throw new Error('Invalid job detail');
+    }
+    return {
+      job: decodeJob((value as { job: unknown }).job),
+      attempts: ((value as { attempts: unknown[] }).attempts).map(decodeAttempt),
+    };
+  }, signal);
+}
+/** The built-in echo kind: a real job the Worker runs — enqueue it and poll. */
+export function enqueueEchoJob(
+  input: { projectId: string; payload?: Record<string, unknown>; idempotencyKey?: string },
+  signal?: AbortSignal,
+): Promise<JobView> {
+  return postJson('/api/jobs/echo', 'POST', input, decodeJob, signal);
+}
+export function cancelJob(jobId: string, signal?: AbortSignal): Promise<JobView> {
+  return postJson(`/api/jobs/${jobId}/cancel`, 'POST', {}, decodeJob, signal);
+}
+export function approveJob(jobId: string, signal?: AbortSignal): Promise<JobView> {
+  return postJson(`/api/jobs/${jobId}/approve`, 'POST', {}, decodeJob, signal);
+}
+
+/** The workflow runs of WB-013: a frozen definition walked by the queue, steps audited per transition. */
+export interface WorkflowRunRow {
+  id: string;
+  definition_id: string;
+  work_item_id: string;
+  status: 'pending' | 'running' | 'waiting_approval' | 'succeeded' | 'failed' | 'cancelled' | 'needs_attention';
+  revision: number;
+  started_at: string | null;
+  finished_at: string | null;
+  created_at: string;
+  frozen_json: string | null;
+  frozen_sha256: string | null;
+  definition_name: string;
+  definition_version: number;
+}
+export interface WorkflowStepRow {
+  id: string;
+  run_id: string;
+  step_key: string;
+  kind: string;
+  status: string;
+  attempt: number;
+  depends_on: string[];
+  payload: Record<string, unknown>;
+  output: Record<string, unknown> | null;
+  error: string | null;
+  skip_reason: string | null;
+}
+export interface WorkflowEventRow {
+  seq: number;
+  source: string;
+  event_type: string;
+  payload: Record<string, unknown>;
+  occurred_at: string;
+}
+export interface WorkflowRunDetail {
+  run: {
+    id: string; definition_id: string; work_item_id: string; status: string;
+    started_at: string | null; finished_at: string | null; created_at: string;
+    frozen_json: string | null; frozen_sha256: string | null;
+  };
+  definition: { id: string; name: string; version: number; schema_sha256: string };
+  steps: WorkflowStepRow[];
+  events: WorkflowEventRow[];
+}
+export interface WorkflowDefinitionView {
+  id: string;
+  name: string;
+  version: number;
+  schema_sha256: string;
+  created_at: string;
+}
+
+export function listWorkflowRuns(signal?: AbortSignal): Promise<WorkflowRunRow[]> {
+  return requestJson('/api/workflows/runs-list', (value) => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { runs?: unknown }).runs)) {
+      throw new Error('Invalid runs list');
+    }
+    return (value as { runs: unknown[] }).runs as WorkflowRunRow[];
+  }, signal);
+}
+export function getHulaneTemplate(signal?: AbortSignal): Promise<WorkflowDefinitionView> {
+  return postJson('/api/workflows/hulane-template', 'POST', {}, (value) => {
+    if (!value || typeof value !== 'object' || typeof (value as { id?: unknown }).id !== 'string') {
+      throw new Error('Invalid template definition');
+    }
+    const row = value as Record<string, unknown>;
+    return {
+      id: row.id as string, name: row.name as string, version: row.version as number,
+      schema_sha256: row.schema_sha256 as string, created_at: row.created_at as string,
+    };
+  }, signal);
+}
+export function startWorkflowRun(
+  input: { definitionId: string; workItemId: string }, signal?: AbortSignal,
+): Promise<{ run: { id: string; status: string }; steps: WorkflowStepRow[] }> {
+  return postJson('/api/workflows/runs', 'POST', input, (value) => {
+    if (!value || typeof value !== 'object' || !(value as { run?: unknown }).run ||
+        !Array.isArray((value as { steps?: unknown }).steps)) {
+      throw new Error('Invalid run start');
+    }
+    return value as { run: { id: string; status: string }; steps: WorkflowStepRow[] };
+  }, signal);
+}
+export function getWorkflowRun(runId: string, signal?: AbortSignal): Promise<WorkflowRunDetail> {
+  return requestJson(`/api/workflows/runs/${runId}`, (value) => {
+    if (!value || typeof value !== 'object' || !(value as { steps?: unknown }).steps ||
+        !Array.isArray((value as { events?: unknown }).events)) {
+      throw new Error('Invalid workflow run detail');
+    }
+    return value as unknown as WorkflowRunDetail;
+  }, signal);
+}
+export function decideWorkflowGate(
+  runId: string, stepKey: string, input: { decision: 'approved' | 'rejected'; actor: string },
+  signal?: AbortSignal,
+): Promise<unknown> {
+  return postJson(`/api/workflows/runs/${runId}/gate/${stepKey}`, 'POST', input, (value) => value, signal);
+}

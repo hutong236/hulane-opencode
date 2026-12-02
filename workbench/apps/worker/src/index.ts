@@ -1,3 +1,62 @@
-// WB-012 will implement the persistent task queue and execution worker.
-// This scaffold intentionally starts no code-writing OpenCode sessions.
-export const workerStatus = 'not-implemented' as const;
+import { WorkbenchDatabase } from '@hulane/workbench-database';
+import { WorkerRuntime } from './runtime.js';
+import { createWorkflowAdvanceHandler } from './workflow-advance.js';
+
+export { WorkerRuntime } from './runtime.js';
+export type { JobHandler, WorkerRuntimeOptions } from './runtime.js';
+export { createWorkflowAdvanceHandler, enqueueWorkflowAdvance } from './workflow-advance.js';
+export type { AdvanceDelegate, WorkflowAdvanceOptions } from './workflow-advance.js';
+
+/**
+ * The standalone Worker process of WB-012. It shares the Workbench's SQLite database (WORKBENCH_DATA_DIR) with
+ * the API and the page — no HTTP between them — so a job enqueued in a browser keeps running with the page
+ * closed and the API restarted. The built-in demonstration handler writes nothing outside the database; real
+ * kinds register their own handlers here as the execution stages land.
+ */
+async function main(): Promise<void> {
+  const workerId = process.env.WORKBENCH_WORKER_ID || undefined;
+  const runtime = new WorkerRuntime({
+    ...(workerId === undefined ? {} : { workerId }),
+    pollIntervalMs: numberFromEnv('WORKBENCH_WORKER_POLL_MS', 2_000),
+    leaseMs: numberFromEnv('WORKBENCH_WORKER_LEASE_MS', 60_000),
+  });
+
+  runtime.handle('workbench.echo', async job => ({
+    outcome: 'succeeded',
+    result: { echoed: job.payload, kind: job.kind, at: new Date().toISOString() },
+  }));
+  // The workflow engine's advance handler: the queue walks ready steps of frozen runs.
+  {
+    const shared = process.env.WORKBENCH_DATA_DIR;
+    if (shared !== undefined) {
+      const database = new WorkbenchDatabase({ dataDirectory: shared });
+      runtime.handle('workflow.advance', createWorkflowAdvanceHandler(database));
+    }
+  }
+
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    process.once(signal, () => {
+      const forced = setTimeout(() => process.exit(1), 10_000);
+      forced.unref();
+      void runtime.stop().finally(() => process.exit(0));
+    });
+  }
+  await runtime.run();
+}
+
+function numberFromEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value <= 0) throw new Error(`${name} must be a positive integer`);
+  return value;
+}
+
+// Running as the main module starts the worker; importing it (tests) does not.
+const invoked = process.argv[1] ? import.meta.url.endsWith(basename(process.argv[1])) : false;
+if (invoked) await main();
+
+function basename(path: string): string {
+  const parts = path.replaceAll('\\', '/').split('/');
+  return parts[parts.length - 1] ?? '';
+}

@@ -7,6 +7,7 @@ import { OpenCodeServers, registerOpenCodeRoutes, type OpenCodeOptions } from '.
 import { registerImpactRoutes } from './impact.js';
 import { HulaneSyncService, registerWorkItemRoutes, type HulaneOptions } from './hulane.js';
 import { registerHulaneRoutes, type HulaneOptions as HulaneDiagnosticOptions } from './hulane-diagnostics.js';
+import { registerJobRoutes } from './jobs.js';
 import { registerSubtaskRoutes } from './subtasks.js';
 import { registerProjectSignalRoutes } from './project-signals.js';
 import { registerRequirementRoutes } from './requirements.js';
@@ -147,6 +148,7 @@ export function buildApp(options: {
   registerSubtaskRoutes(app, database);
   registerWorkItemRoutes(app, database, hulane);
   registerHulaneRoutes(app, database, options.hulane);
+  registerJobRoutes(app, database);
   registerOpenCodeRoutes(app, () => opencode);
   return app;
 }

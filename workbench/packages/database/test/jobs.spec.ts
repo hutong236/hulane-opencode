@@ -149,10 +149,10 @@ test('an expired lease is reclaimed with its own audit and the exhausted budget 
     assert.equal(reclaimed.length, 1);
     assert.equal(reclaimed[0].id, job.id);
     assert.equal(reclaimed[0].state, 'pending'); // the first attempt still had budget
+    assert.equal(reclaimed[0].next_run_at, null); // a dead holder guards nothing: due at once
     assert.deepEqual(f.database.jobs.attemptsOf(job.id).map(row => row.outcome), ['lease_expired']);
-    // Past the backoff, the same job is claimed again and a cancellation requested while nobody watches
+    // The same job is claimed again immediately, and a cancellation requested while nobody watches
     // lands as needs_attention — not a blind retry into a world that may have changed.
-    f.database.connection.prepare("UPDATE jobs SET next_run_at = NULL WHERE id = ?").run(job.id);
     const second = f.database.jobs.claim('worker-2', { leaseMs: 60_000 });
     assert.equal(second.length, 1);
     f.database.connection.prepare("UPDATE jobs SET lease_expires_at = ?, cancellation_requested = 1 WHERE id = ?")
