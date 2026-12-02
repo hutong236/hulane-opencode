@@ -6,6 +6,7 @@ import { readRepositoryStatus } from './repository-status.js';
 import { OpenCodeServers, registerOpenCodeRoutes, type OpenCodeOptions } from './opencode.js';
 import { registerImpactRoutes } from './impact.js';
 import { HulaneSyncService, registerWorkItemRoutes, type HulaneOptions } from './hulane.js';
+import { registerHulaneRoutes, type HulaneOptions as HulaneDiagnosticOptions } from './hulane-diagnostics.js';
 import { registerSubtaskRoutes } from './subtasks.js';
 import { registerProjectSignalRoutes } from './project-signals.js';
 import { registerRequirementRoutes } from './requirements.js';
@@ -14,7 +15,10 @@ import { registerRequirementRoutes } from './requirements.js';
 const reasonOf = (error: unknown) => error instanceof RepositoryRootError ? error.reason : 'not_git_root';
 
 /** Build an application without opening a socket, so tests can use inject(). */
-export function buildApp(options: { database?: WorkbenchDatabase; opencode?: OpenCodeOptions; hulane?: HulaneOptions } = {}) {
+export function buildApp(options: {
+  database?: WorkbenchDatabase; opencode?: OpenCodeOptions;
+  hulane?: HulaneOptions & HulaneDiagnosticOptions;
+} = {}) {
   // A session's event stream is a connection the application's own lifecycle does not track, so ending the
   // application closes the connections itself instead of waiting for a reader that may never hang up.
   const app = Fastify({ logger: true, forceCloseConnections: true });
@@ -142,6 +146,7 @@ export function buildApp(options: { database?: WorkbenchDatabase; opencode?: Ope
   registerImpactRoutes(app, database, () => opencode);
   registerSubtaskRoutes(app, database);
   registerWorkItemRoutes(app, database, hulane);
+  registerHulaneRoutes(app, database, options.hulane);
   registerOpenCodeRoutes(app, () => opencode);
   return app;
 }

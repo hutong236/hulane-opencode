@@ -147,7 +147,7 @@ test("dogfood specs in this repository pass their own validator", () => {
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  assert.deepEqual(capabilities, ["hulane-execution-discipline", "hulane-release-workflow", "hulane-spec-layer", "hulane-work-item-lifecycle", "workbench-requirement-subtasks", "workbench-work-item-sync"]);
+  assert.deepEqual(capabilities, ["hulane-execution-discipline", "hulane-release-workflow", "hulane-spec-layer", "hulane-work-item-lifecycle", "workbench-hulane-diagnostics", "workbench-requirement-subtasks", "workbench-work-item-sync"]);
   const requirementCounts = {};
   for (const capability of capabilities) {
     const spec = validateSpecFile(
@@ -165,6 +165,8 @@ test("dogfood specs in this repository pass their own validator", () => {
   // REQ-1 追溯补规格:两个 workbench 能力各五个 ADDED 需求
   assert.equal(requirementCounts["workbench-requirement-subtasks"], 5);
   assert.equal(requirementCounts["workbench-work-item-sync"], 5);
+  // REQ-2 追溯补规格:PR #79 的 WB-011 诊断能力,五个需求(按实读路由校准)
+  assert.equal(requirementCounts["workbench-hulane-diagnostics"], 5);
 
   // 扫描全部决策史归档 delta:新增归档自动纳入校验
   const archiveRoot = path.join(repositoryRoot, "openspec", "changes", "archive");
