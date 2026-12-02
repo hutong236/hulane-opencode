@@ -240,6 +240,8 @@ export interface RequirementContent {
   background: string;
   goal: string;
   scope: string;
+  /** 部署环境与依赖：影响分析规则的静态输入。缺省表示未填。 */
+  environment?: string;
   acceptanceCriteria: RequirementAcceptanceCriterion[];
   priority: RequirementPriority;
   risk: string;
@@ -298,11 +300,15 @@ function decodeContent(value: unknown): RequirementContent {
     return { id: item.id, text: item.text };
   });
   if (!REQUIREMENT_PRIORITIES.includes(row.priority as RequirementPriority)) throw new Error('Invalid content');
-  return {
+  const decoded: RequirementContent = {
     title: row.title as string, background: row.background as string, goal: row.goal as string,
     scope: row.scope as string, acceptanceCriteria: criteria,
     priority: row.priority as RequirementPriority, risk: row.risk as string,
   };
+  // The environment is optional by contract and stays absent when the API left it out; dropping a present one
+  // would silently wipe it on the next saved revision.
+  if (typeof row.environment === 'string') decoded.environment = row.environment;
+  return decoded;
 }
 
 /** The requirement contract is strict like the project one: never render unvalidated API data. */
@@ -444,4 +450,1178 @@ export async function getRequirementVersions(id: string, signal?: AbortSignal): 
 export async function getRequirementVersion(id: string, version: number, signal?: AbortSignal): Promise<RequirementVersion> {
   if (!UUID.test(id) || !Number.isSafeInteger(version) || version < 1) throw new ApiError('需求版本无效', 400);
   return requestJson(`/api/requirements/${id}/versions/${version}`, decodeVersion, signal);
+}
+
+/* ----------------------------- Requirement diffs ---------------------------- */
+
+export type DiffOp = 'added' | 'modified' | 'deleted' | 'needs_review';
+export type NeedsReviewReason =
+  | 'duplicate_id' | 'unkeyed_array_changed' | 'reordered' | 'possible_rename' | 'ambiguous_match';
+export interface RequirementDiffChange {
+  op: DiffOp;
+  pointer: string;
+  value?: unknown;
+  old_value?: unknown;
+  new_value?: unknown;
+  reason?: NeedsReviewReason;
+  related?: string[];
+}
+export interface RequirementDiffSummary {
+  added: number;
+  modified: number;
+  deleted: number;
+  needs_review: number;
+  unchanged: number;
+}
+export interface RequirementDiff {
+  schema: 1;
+  base_sha256: string;
+  target_sha256: string;
+  summary: RequirementDiffSummary;
+  changes: RequirementDiffChange[];
+  unchanged: string[];
+}
+/** A comparison without its changes, as a list of comparisons gives it. */
+export interface RequirementDiffRecord {
+  id: string;
+  requirement_id: string;
+  base_version: number;
+  target_version: number;
+  base_version_id: string;
+  target_version_id: string;
+  base_sha256: string;
+  target_sha256: string;
+  diff_sha256: string;
+  summary: RequirementDiffSummary;
+  created_at: string;
+}
+export interface StoredRequirementDiff extends RequirementDiffRecord {
+  diff: RequirementDiff;
+}
+
+export const DIFF_OPS: readonly DiffOp[] = ['added', 'modified', 'deleted', 'needs_review'];
+export const NEEDS_REVIEW_REASONS: readonly NeedsReviewReason[] = [
+  'duplicate_id', 'unkeyed_array_changed', 'reordered', 'possible_rename', 'ambiguous_match',
+];
+const SHA256 = /^[0-9a-f]{64}$/;
+const malformed = (): ApiError => new ApiError('API 返回的数据结构不正确');
+
+function decodeDiffSummary(value: unknown): RequirementDiffSummary {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw malformed();
+  const row = value as Record<string, unknown>;
+  for (const key of ['added', 'modified', 'deleted', 'needs_review', 'unchanged'] as const) {
+    if (!Number.isSafeInteger(row[key]) || (row[key] as number) < 0) throw malformed();
+  }
+  return {
+    added: row.added as number, modified: row.modified as number, deleted: row.deleted as number,
+    needs_review: row.needs_review as number, unchanged: row.unchanged as number,
+  };
+}
+
+function decodeDiffChange(value: unknown): RequirementDiffChange {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw malformed();
+  const row = value as Record<string, unknown>;
+  if (!DIFF_OPS.includes(row.op as DiffOp) || typeof row.pointer !== 'string') throw malformed();
+  const has = (key: string): boolean => Object.hasOwn(row, key);
+  if (row.op === 'added' && !has('value')) throw malformed();
+  if ((row.op === 'deleted' || row.op === 'modified') && !has('old_value')) throw malformed();
+  if (row.op === 'modified' && !has('new_value')) throw malformed();
+  if (row.op === 'needs_review') {
+    if (!NEEDS_REVIEW_REASONS.includes(row.reason as NeedsReviewReason) || !Array.isArray(row.related) ||
+        !row.related.every(pointer => typeof pointer === 'string')) {
+      throw malformed();
+    }
+  }
+  const change: RequirementDiffChange = { op: row.op as DiffOp, pointer: row.pointer };
+  if (has('value')) change.value = row.value;
+  if (has('old_value')) change.old_value = row.old_value;
+  if (has('new_value')) change.new_value = row.new_value;
+  if (row.op === 'needs_review') {
+    change.reason = row.reason as NeedsReviewReason;
+    change.related = row.related as string[];
+  }
+  return change;
+}
+
+/** The diff of one comparison. The summary has to agree with the entries, or the answer is refused as a whole. */
+function decodeDiff(value: unknown): RequirementDiff {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw malformed();
+  const row = value as Record<string, unknown>;
+  if (row.schema !== 1 || typeof row.base_sha256 !== 'string' || !SHA256.test(row.base_sha256) ||
+      typeof row.target_sha256 !== 'string' || !SHA256.test(row.target_sha256)) {
+    throw malformed();
+  }
+  const summary = decodeDiffSummary(row.summary);
+  if (!Array.isArray(row.changes) || !Array.isArray(row.unchanged) ||
+      !row.unchanged.every(pointer => typeof pointer === 'string')) {
+    throw malformed();
+  }
+  const changes = row.changes.map(decodeDiffChange);
+  const counted = { added: 0, modified: 0, deleted: 0, needs_review: 0, unchanged: row.unchanged.length };
+  for (const change of changes) counted[change.op] += 1;
+  for (const key of Object.keys(counted) as (keyof RequirementDiffSummary)[]) {
+    if (counted[key] !== summary[key]) throw malformed();
+  }
+  return {
+    schema: 1, base_sha256: row.base_sha256, target_sha256: row.target_sha256, summary, changes,
+    unchanged: row.unchanged as string[],
+  };
+}
+
+function decodeDiffRecord(value: unknown): RequirementDiffRecord {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw malformed();
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || !UUID.test(row.id) || typeof row.requirement_id !== 'string' || !UUID.test(row.requirement_id)) {
+    throw malformed();
+  }
+  for (const field of ['base_version_id', 'target_version_id'] as const) {
+    if (typeof row[field] !== 'string' || !UUID.test(row[field])) throw malformed();
+  }
+  for (const field of ['base_version', 'target_version'] as const) {
+    if (!Number.isSafeInteger(row[field]) || (row[field] as number) < 1) throw malformed();
+  }
+  if ((row.base_version as number) === row.target_version) throw malformed();
+  for (const field of ['base_sha256', 'target_sha256', 'diff_sha256'] as const) {
+    if (typeof row[field] !== 'string' || !SHA256.test(row[field])) throw malformed();
+  }
+  if (typeof row.created_at !== 'string' || !row.created_at.trim()) throw malformed();
+  return {
+    id: row.id, requirement_id: row.requirement_id,
+    base_version: row.base_version as number, target_version: row.target_version as number,
+    base_version_id: row.base_version_id as string, target_version_id: row.target_version_id as string,
+    base_sha256: row.base_sha256 as string, target_sha256: row.target_sha256 as string,
+    diff_sha256: row.diff_sha256 as string, summary: decodeDiffSummary(row.summary), created_at: row.created_at,
+  };
+}
+
+function decodeStoredDiff(value: unknown): StoredRequirementDiff {
+  const record = decodeDiffRecord(value);
+  const diff = decodeDiff((value as Record<string, unknown>).diff);
+  // The diff names the two snapshots the record says were compared.
+  if (diff.base_sha256 !== record.base_sha256 || diff.target_sha256 !== record.target_sha256) throw malformed();
+  return { ...record, diff };
+}
+
+export async function getRequirementDiffs(id: string, signal?: AbortSignal): Promise<RequirementDiffRecord[]> {
+  if (!UUID.test(id)) throw new ApiError('需求 ID 无效', 400);
+  return requestJson(`/api/requirements/${id}/diffs`, value => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw malformed();
+    const data = value as Record<string, unknown>;
+    if (!Array.isArray(data.diffs)) throw malformed();
+    const ids = new Set<string>();
+    return data.diffs.map((item: unknown) => {
+      const record = decodeDiffRecord(item);
+      // A record of another requirement is not an answer to this question.
+      if (record.requirement_id !== id || ids.has(record.id)) throw malformed();
+      ids.add(record.id);
+      return record;
+    });
+  }, signal);
+}
+
+export async function getRequirementDiff(id: string, diffId: string, signal?: AbortSignal): Promise<StoredRequirementDiff> {
+  if (!UUID.test(id)) throw new ApiError('需求 ID 无效', 400);
+  if (!UUID.test(diffId)) throw new ApiError('差分 ID 无效', 400);
+  const stored = requestJson(`/api/requirements/${id}/diffs/${diffId}`, value => {
+    const record = decodeStoredDiff(value);
+    if (record.id !== diffId || record.requirement_id !== id) throw malformed();
+    return record;
+  }, signal);
+  return stored.catch(error => {
+    if (error instanceof ApiError && error.status === 404) throw new ApiError('这个差分不存在', 404);
+    throw error;
+  });
+}
+
+/** Compare two versions. The first comparison is stored; a later one for the same pair gives the stored result. */
+export async function compareRequirementVersions(
+  id: string, input: { baseVersion: number; targetVersion: number }, signal?: AbortSignal,
+): Promise<StoredRequirementDiff> {
+  if (!UUID.test(id)) throw new ApiError('需求 ID 无效', 400);
+  let response: Response;
+  try {
+    response = await fetch(`/api/requirements/${id}/diffs`, {
+      method: 'POST', signal, cache: 'no-store',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ baseVersion: input.baseVersion, targetVersion: input.targetVersion }),
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new ApiError('无法连接本地 API，请确认服务已启动');
+  }
+  if (!response.ok) {
+    if (response.status === 404) throw new ApiError('需求或版本不存在', 404);
+    if (response.status === 400) throw new ApiError('请选择两个不同的版本进行比较', 400);
+    throw new ApiError(`API 请求失败：HTTP ${response.status}`, response.status);
+  }
+  try {
+    const stored = decodeStoredDiff(await response.json());
+    if (stored.requirement_id !== id) throw malformed();
+    return stored;
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    throw malformed();
+  }
+}
+
+/* -------------------------------- OpenCode --------------------------------- */
+
+const PROJECT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SESSION_ID = /^ses_[A-Za-z0-9]{2,120}$/;
+
+/** How the API says the project's OpenCode server is. After `running` come the ways it ended, then the failures. */
+export type OpenCodeServerState = string;
+export interface OpenCodeServerRecord {
+  id: string;
+  project_id: string;
+  kind: 'managed' | 'attached';
+  directory: string;
+  base_url: string | null;
+  pid: number | null;
+  version: string | null;
+  state: OpenCodeServerState;
+  readonly_agent: boolean;
+  started_at: string | null;
+  ended_at: string | null;
+}
+export interface OpenCodeServerStatus {
+  server: OpenCodeServerRecord | null;
+  /** Whether this Workbench process can stop the server and give a session a task. */
+  held: boolean;
+}
+/** A session of the project's server. `agent` is null until one was switched to the session. */
+export interface OpenCodeSessionView {
+  id: string;
+  title: string;
+  agent: string | null;
+  created: number;
+  updated: number;
+}
+export type OpenCodeMessagePart =
+  | { type: 'text' | 'reasoning'; text: string }
+  | { type: 'tool'; name: string; status: string; error: string | null };
+export interface OpenCodeMessageView {
+  id: string;
+  type: string;
+  created: number;
+  text: string;
+  parts: OpenCodeMessagePart[];
+  agent: string | null;
+  model: string | null;
+  outcome: string | null;
+  error: string | null;
+  changed: boolean;
+}
+export interface OpenCodePermissionView {
+  id: string;
+  action: string;
+  resources: string[];
+}
+
+/** What the Workbench remembers of a project's sessions while no server is running. */
+export interface RecordedSession {
+  session_id: string;
+  title: string;
+  created_at: string;
+  last_seen_at: string;
+  on_server: boolean;
+}
+
+function decodeServerRecord(value: unknown): OpenCodeServerRecord {
+  if (!value || typeof value !== 'object') throw new Error('Invalid server record');
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || typeof row.project_id !== 'string' ||
+      (row.kind !== 'managed' && row.kind !== 'attached') || typeof row.directory !== 'string' ||
+      !(typeof row.base_url === 'string' || row.base_url === null) ||
+      !(typeof row.pid === 'number' || row.pid === null) ||
+      !(typeof row.version === 'string' || row.version === null) ||
+      // A state the page does not know is shown as what it is; a newer API must not fail the whole panel.
+      typeof row.state !== 'string' || !row.state ||
+      typeof row.readonly_agent !== 'boolean' ||
+      !(typeof row.started_at === 'string' || row.started_at === null) ||
+      !(typeof row.ended_at === 'string' || row.ended_at === null)) {
+    throw new Error('Invalid server record');
+  }
+  return {
+    id: row.id, project_id: row.project_id, kind: row.kind, directory: row.directory, base_url: row.base_url,
+    pid: row.pid, version: row.version, state: row.state, readonly_agent: row.readonly_agent,
+    started_at: row.started_at, ended_at: row.ended_at,
+  };
+}
+function decodeServerStatus(value: unknown): OpenCodeServerStatus {
+  if (!value || typeof value !== 'object') throw new Error('Invalid server status');
+  const row = value as Record<string, unknown>;
+  if (typeof row.held !== 'boolean' || !(row.server === null || typeof row.server === 'object')) {
+    throw new Error('Invalid server status');
+  }
+  return { server: row.server === null ? null : decodeServerRecord(row.server), held: row.held };
+}
+function decodeSession(value: unknown): OpenCodeSessionView {
+  if (!value || typeof value !== 'object') throw new Error('Invalid session');
+  const row = value as Record<string, unknown>;
+  // A session the server itself made can come without a title, as the adapter also reads it.
+  if (typeof row.id !== 'string' || !SESSION_ID.test(row.id) ||
+      !(row.title === undefined || typeof row.title === 'string') ||
+      !(row.agent === null || typeof row.agent === 'string') ||
+      typeof row.created !== 'number' || typeof row.updated !== 'number') {
+    throw new Error('Invalid session');
+  }
+  return {
+    id: row.id, title: row.title ?? '', agent: row.agent ?? null, created: row.created, updated: row.updated,
+  };
+}
+function decodePart(value: unknown): OpenCodeMessagePart | null {
+  if (!value || typeof value !== 'object') return null;
+  const row = value as Record<string, unknown>;
+  if (row.type === 'text' || row.type === 'reasoning') {
+    return typeof row.text === 'string' ? { type: row.type, text: row.text } : null;
+  }
+  if (row.type !== 'tool' || typeof row.name !== 'string') return null;
+  return {
+    type: 'tool', name: row.name,
+    status: typeof row.status === 'string' ? row.status : 'pending',
+    error: typeof row.error === 'string' ? row.error : null,
+  };
+}
+function decodeMessage(value: unknown): OpenCodeMessageView {
+  if (!value || typeof value !== 'object') throw new Error('Invalid message');
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || !row.id || typeof row.type !== 'string' || typeof row.created !== 'number' ||
+      typeof row.text !== 'string' || !Array.isArray(row.parts) ||
+      !(row.agent === null || typeof row.agent === 'string') ||
+      !(row.model === null || typeof row.model === 'string') ||
+      !(row.outcome === null || typeof row.outcome === 'string') ||
+      !(row.error === null || typeof row.error === 'string') || typeof row.changed !== 'boolean') {
+    throw new Error('Invalid message');
+  }
+  const parts: OpenCodeMessagePart[] = [];
+  for (const item of row.parts) {
+    const part = decodePart(item);
+    // A part of a type the page does not know is left out, not the whole message.
+    if (part) parts.push(part);
+  }
+  return {
+    id: row.id, type: row.type, created: row.created, text: row.text, parts, agent: row.agent,
+    model: row.model, outcome: row.outcome, error: row.error, changed: row.changed,
+  };
+}
+function decodePermission(value: unknown): OpenCodePermissionView {
+  if (!value || typeof value !== 'object') throw new Error('Invalid permission');
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || !row.id || typeof row.action !== 'string' || !Array.isArray(row.resources) ||
+      row.resources.some(resource => typeof resource !== 'string')) {
+    throw new Error('Invalid permission');
+  }
+  return { id: row.id, action: row.action, resources: row.resources as string[] };
+}
+function decodeRecorded(value: unknown): RecordedSession {
+  if (!value || typeof value !== 'object') throw new Error('Invalid recorded session');
+  const row = value as Record<string, unknown>;
+  if (typeof row.session_id !== 'string' || typeof row.title !== 'string' || typeof row.created_at !== 'string' ||
+      typeof row.last_seen_at !== 'string' || typeof row.on_server !== 'boolean') {
+    throw new Error('Invalid recorded session');
+  }
+  return {
+    session_id: row.session_id, title: row.title, created_at: row.created_at,
+    last_seen_at: row.last_seen_at, on_server: row.on_server,
+  };
+}
+
+/** Reads one JSON answer of the OpenCode routes, turning its reason into the message the page shows. */
+async function opencodeJson<T>(path: string, decode: (value: unknown) => T, init: RequestInit & { signal?: AbortSignal } = {}): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      ...init, cache: 'no-store', headers: { Accept: 'application/json', ...(init.body ? { 'Content-Type': 'application/json' } : {}) },
+    });
+  } catch (error) {
+    if (init.signal?.aborted) throw error;
+    throw new ApiError('无法连接本地 API，请确认服务已启动');
+  }
+  if (response.ok) {
+    // 204 answers with nothing, and a reader of nothing is not a failure of the request.
+    if (response.status === 204) return undefined as T;
+    let json: unknown;
+    try { json = await response.json(); }
+    catch { throw new ApiError('API 返回无效 JSON', response.status); }
+    try { return decode(json); }
+    catch (error) {
+      if (error instanceof ApiError) throw error;
+      throw new ApiError('API 返回的数据结构不正确', response.status);
+    }
+  }
+  let reason = '';
+  let described = '';
+  try {
+    const payload = (await response.json()) as { reason?: unknown; error?: unknown } | null;
+    if (typeof payload?.reason === 'string') reason = payload.reason;
+    if (typeof payload?.error === 'string') described = payload.error;
+  } catch { /* the failure is the status */ }
+  if (response.status === 404 && (reason === 'not_found' || path.includes('/sessions/'))) {
+    throw new ApiError('该项目没有这样的会话', 404);
+  }
+  if (response.status === 409 && reason === 'no_server') throw new ApiError('该项目没有正在使用的工作台 OpenCode 服务', 409);
+  if (response.status === 409 && reason === 'not_readonly') throw new ApiError('该会话未运行经验证的只读 Agent，不派发任务', 409);
+  if (described) throw new ApiError(described, response.status);
+  throw new ApiError(`API 请求失败：HTTP ${response.status}`, response.status);
+}
+
+function projectPath(projectId: string, rest = ''): string {
+  if (!PROJECT_ID.test(projectId)) throw new ApiError('项目 ID 无效', 400);
+  return `/api/projects/${projectId}/opencode${rest}`;
+}
+
+export function getOpenCodeServer(projectId: string, signal?: AbortSignal): Promise<OpenCodeServerStatus> {
+  return opencodeJson(projectPath(projectId, '/server'), decodeServerStatus, { signal });
+}
+export function startOpenCodeServer(projectId: string, signal?: AbortSignal): Promise<OpenCodeServerStatus> {
+  return opencodeJson(projectPath(projectId, '/server'), value => {
+    if (!value || typeof value !== 'object' || !(value as { server?: unknown }).server) {
+      throw new Error('Invalid server record');
+    }
+    return { server: decodeServerRecord((value as { server: unknown }).server), held: true };
+  }, { method: 'POST', body: JSON.stringify({ mode: 'managed' }), signal });
+}
+export function stopOpenCodeServer(projectId: string, signal?: AbortSignal): Promise<{ result: string; server: OpenCodeServerRecord | null }> {
+  return opencodeJson(projectPath(projectId, '/server'), value => {
+    if (!value || typeof value !== 'object') throw new Error('Invalid stop result');
+    const row = value as { result?: unknown; server?: unknown };
+    if (typeof row.result !== 'string' || !(row.server === null || typeof row.server === 'object')) {
+      throw new Error('Invalid stop result');
+    }
+    return { result: row.result, server: row.server === null ? null : decodeServerRecord(row.server) };
+  }, { method: 'DELETE', signal });
+}
+export function listOpenCodeSessions(projectId: string, signal?: AbortSignal): Promise<{ sessions: OpenCodeSessionView[]; recorded: RecordedSession[] }> {
+  return opencodeJson(projectPath(projectId, '/sessions'), value => {
+    if (!value || typeof value !== 'object') throw new Error('Invalid session list');
+    const row = value as { sessions?: unknown; recorded?: unknown };
+    if (!Array.isArray(row.sessions) || !Array.isArray(row.recorded)) throw new Error('Invalid session list');
+    return { sessions: row.sessions.map(decodeSession), recorded: row.recorded.map(decodeRecorded) };
+  }, { signal });
+}
+export function createOpenCodeSession(projectId: string, title: string, signal?: AbortSignal): Promise<OpenCodeSessionView> {
+  return opencodeJson(projectPath(projectId, '/sessions'), value => {
+    if (!value || typeof value !== 'object' || !(value as { session?: unknown }).session) throw new Error('Invalid session');
+    return decodeSession((value as { session: unknown }).session);
+  }, { method: 'POST', body: JSON.stringify({ title }), signal });
+}
+function sessionPath(projectId: string, sessionId: string, rest = ''): string {
+  if (!SESSION_ID.test(sessionId)) throw new ApiError('会话 ID 无效', 400);
+  return projectPath(projectId, `/sessions/${sessionId}${rest}`);
+}
+export function getOpenCodeMessages(projectId: string, sessionId: string, signal?: AbortSignal): Promise<OpenCodeMessageView[]> {
+  return opencodeJson(sessionPath(projectId, sessionId, '/messages'), value => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { messages?: unknown }).messages)) {
+      throw new Error('Invalid message list');
+    }
+    return ((value as { messages: unknown[] }).messages).map(decodeMessage);
+  }, { signal });
+}
+/** The text is queued; the answer arrives later through the events of the session. */
+export function sendOpenCodePrompt(projectId: string, sessionId: string, text: string, signal?: AbortSignal): Promise<void> {
+  return opencodeJson(sessionPath(projectId, sessionId, '/prompt'), () => undefined,
+    { method: 'POST', body: JSON.stringify({ text }), signal });
+}
+export function abortOpenCodeSession(projectId: string, sessionId: string, signal?: AbortSignal): Promise<{ interrupted: boolean }> {
+  return opencodeJson(sessionPath(projectId, sessionId, '/abort'), value => {
+    if (!value || typeof value !== 'object' || typeof (value as { interrupted?: unknown }).interrupted !== 'boolean') {
+      throw new Error('Invalid abort result');
+    }
+    return { interrupted: (value as { interrupted: boolean }).interrupted };
+  }, { method: 'POST', signal });
+}
+export function getOpenCodePermissions(projectId: string, sessionId: string, signal?: AbortSignal): Promise<OpenCodePermissionView[]> {
+  return opencodeJson(sessionPath(projectId, sessionId, '/permissions'), value => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { permissions?: unknown }).permissions)) {
+      throw new Error('Invalid permission list');
+    }
+    return ((value as { permissions: unknown[] }).permissions).map(decodePermission);
+  }, { signal });
+}
+export function replyOpenCodePermission(
+  projectId: string, sessionId: string, requestID: string, decision: 'allow' | 'reject', signal?: AbortSignal,
+): Promise<void> {
+  if (!/^[\w-]{1,128}$/.test(requestID)) throw new ApiError('权限请求 ID 无效', 400);
+  if (decision !== 'allow' && decision !== 'reject') throw new ApiError('权限请求只能允许或拒绝', 400);
+  return opencodeJson(sessionPath(projectId, sessionId, `/permissions/${requestID}/reply`), () => undefined,
+    { method: 'POST', body: JSON.stringify({ decision }), signal });
+}
+
+/** One event of the session's stream, as the page reads it: its type and its parts. */
+export interface SessionEvent { type: string; [field: string]: unknown }
+
+/**
+ * Reads the events of one session until the signal is aborted or the stream ends. The head arrives before the first
+ * event, so a reader that waits for the answer and a stream that waits for something to tell do not hold each other.
+ */
+export async function streamSessionEvents(
+  projectId: string, sessionId: string, onEvent: (event: SessionEvent) => void, signal: AbortSignal,
+): Promise<void> {
+  const response = await fetch(sessionPath(projectId, sessionId, '/events'), { signal, cache: 'no-store' });
+  if (!response.ok || !(response.headers.get('content-type') ?? '').includes('text/event-stream')) {
+    throw new ApiError('无法打开会话事件流', response.status);
+  }
+  if (!response.body) throw new ApiError('会话事件流为空', response.status);
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let at;
+      while ((at = buffer.indexOf('\n\n')) >= 0) {
+        const frame = buffer.slice(0, at);
+        buffer = buffer.slice(at + 2);
+        for (const line of frame.split('\n')) {
+          if (!line.startsWith('data:')) continue;
+          try { onEvent(JSON.parse(line.slice(5))); }
+          catch { /* a frame that is not an event is skipped, not the stream */ }
+        }
+      }
+    }
+  } finally {
+    void reader.cancel().catch(() => undefined);
+  }
+}
+
+/** One JSON write to the impact or signal routes, with its failure mapping. */
+async function postJson<T>(path: string, method: 'POST' | 'PUT' | 'PATCH', body: unknown, decode: (value: unknown) => T,
+  signal?: AbortSignal): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method, signal, cache: 'no-store',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new ApiError('无法连接本地 API，请确认服务已启动');
+  }
+  if (response.status === 204) return undefined as T;
+  if (!response.ok) {
+    let described = '';
+    try {
+      const payload = (await response.json()) as { error?: unknown } | null;
+      if (typeof payload?.error === 'string') described = payload.error;
+    } catch { /* the failure is the status */ }
+    if (described) throw new ApiError(described, response.status);
+    throw new ApiError(`API 请求失败：HTTP ${response.status}`, response.status);
+  }
+  try { return decode(await response.json()); }
+  catch (error) {
+    if (error instanceof ApiError) throw error;
+    throw new ApiError('API 返回的数据结构不正确', response.status);
+  }
+}
+
+/** The impact routes of one requirement. A path that is not an API path never leaves the page. */
+function impactPath(requirementId: string, rest = ''): string {
+  if (!PROJECT_ID.test(requirementId)) throw new ApiError('需求 ID 无效', 400);
+  return `/api/requirements/${requirementId}/impact${rest}`;
+}
+
+/* ------------------------- WB-007 impact analysis -------------------------- */
+
+export interface ProjectTags {
+  capability: string[];
+  dependency: string[];
+}
+export interface ProjectInterfaceView {
+  id: string;
+  path: string;
+  description: string;
+}
+export interface ImpactEvidenceView {
+  kind: 'capability' | 'dependency' | 'interface' | 'name';
+  value: string;
+  pointer: string;
+}
+export interface ImpactAnalysisView {
+  id: string;
+  requirement_id: string;
+  requirement_version_id: string;
+  created_at: string;
+  updated_at: string;
+}
+export interface ImpactCandidateView {
+  id: string;
+  analysis_id: string;
+  project_id: string;
+  project_slug: string;
+  project_name: string;
+  source: 'rule' | 'ai' | 'manual';
+  status: 'pending' | 'approved' | 'rejected';
+  reasons: string[];
+  revision: number;
+}
+/** The gate: only the projects whose candidate a person approved may ever be triggered. */
+export interface ImpactRead {
+  analysis: ImpactAnalysisView;
+  candidates: ImpactCandidateView[];
+  approved: string[];
+}
+export interface ImpactAnalysisSummary {
+  id: string;
+  requirement_id: string;
+  created_at: string;
+}
+export interface RecordedImpact {
+  id: string;
+  requirement_id: string;
+  requirement_version_id: string;
+  created_at: string;
+}
+
+const stringsOf = (value: unknown, field: string): string[] => {
+  if (!Array.isArray(value) || value.some(item => typeof item !== 'string')) {
+    throw new Error(`Invalid ${field}`);
+  }
+  return value as string[];
+};
+
+export function decodeProjectTags(value: unknown): ProjectTags {
+  if (!value || typeof value !== 'object') throw new Error('Invalid tags');
+  const row = value as Record<string, unknown>;
+  return { capability: stringsOf(row.capability, 'tags'), dependency: stringsOf(row.dependency, 'tags') };
+}
+export function decodeInterface(value: unknown): ProjectInterfaceView {
+  if (!value || typeof value !== 'object') throw new Error('Invalid interface');
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || typeof row.path !== 'string' || row.path.length < 2 ||
+      !(row.description === undefined || typeof row.description === 'string')) {
+    throw new Error('Invalid interface');
+  }
+  return { id: row.id, path: row.path, description: typeof row.description === 'string' ? row.description : '' };
+}
+function decodeAnalysis(value: unknown): ImpactAnalysisView {
+  if (!value || typeof value !== 'object') throw new Error('Invalid analysis');
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || typeof row.requirement_id !== 'string' ||
+      typeof row.requirement_version_id !== 'string' ||
+      typeof row.created_at !== 'string' || typeof row.updated_at !== 'string') {
+    throw new Error('Invalid analysis');
+  }
+  return {
+    id: row.id, requirement_id: row.requirement_id, requirement_version_id: row.requirement_version_id,
+    created_at: row.created_at, updated_at: row.updated_at,
+  };
+}
+function decodeCandidate(value: unknown): ImpactCandidateView {
+  if (!value || typeof value !== 'object') throw new Error('Invalid candidate');
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || typeof row.analysis_id !== 'string' || typeof row.project_id !== 'string' ||
+      typeof row.project_slug !== 'string' || typeof row.project_name !== 'string' ||
+      !['rule', 'ai', 'manual'].includes(row.source as string) ||
+      !['pending', 'approved', 'rejected'].includes(row.status as string) ||
+      !Array.isArray(row.reasons) || row.reasons.some(reason => typeof reason !== 'string') ||
+      typeof row.revision !== 'number') {
+    throw new Error('Invalid candidate');
+  }
+  return {
+    id: row.id, analysis_id: row.analysis_id, project_id: row.project_id, project_slug: row.project_slug,
+    project_name: row.project_name, source: row.source as ImpactCandidateView['source'],
+    status: row.status as ImpactCandidateView['status'], reasons: row.reasons as string[], revision: row.revision,
+  };
+}
+function decodeImpactRead(value: unknown): ImpactRead {
+  if (!value || typeof value !== 'object') throw new Error('Invalid impact read');
+  const row = value as Record<string, unknown>;
+  if (!(row.analysis && typeof row.analysis === 'object') || !Array.isArray(row.candidates) ||
+      !Array.isArray(row.approved) || row.approved.some(item => typeof item !== 'string')) {
+    throw new Error('Invalid impact read');
+  }
+  return {
+    analysis: decodeAnalysis(row.analysis),
+    candidates: row.candidates.map(decodeCandidate),
+    approved: row.approved as string[],
+  };
+}
+
+export function getProjectTags(id: string, signal?: AbortSignal): Promise<ProjectTags> {
+  return requestJson(`/api/projects/${id}/tags`, decodeProjectTags, signal);
+}
+export function putProjectTags(
+  id: string, input: { capability: string[]; dependency: string[]; expectedRevision: number }, signal?: AbortSignal,
+): Promise<ProjectTags> {
+  return postJson(`/api/projects/${id}/tags`, 'PUT', input, decodeProjectTags, signal);
+}
+export function getProjectInterfaces(id: string, signal?: AbortSignal): Promise<ProjectInterfaceView[]> {
+  return requestJson(`/api/projects/${id}/interfaces`, (value) => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { interfaces?: unknown }).interfaces)) {
+      throw new Error('Invalid interfaces');
+    }
+    return ((value as { interfaces: unknown[] }).interfaces).map(decodeInterface);
+  }, signal);
+}
+export function addProjectInterface(
+  id: string, input: { path: string; description?: string }, signal?: AbortSignal,
+): Promise<ProjectInterfaceView> {
+  return postJson(`/api/projects/${id}/interfaces`, 'POST', input, decodeInterface, signal);
+}
+export async function removeProjectInterface(id: string, interfaceId: string, signal?: AbortSignal): Promise<void> {
+  const path = `/api/projects/${id}/interfaces`;
+  const response = await fetch(`${path}/${interfaceId}`, { method: 'DELETE', signal, cache: 'no-store' }).catch(() => null);
+  if (response === null || (response.status !== 204 && response.status !== 404)) {
+    throw new ApiError('删除接口路径失败，请重试', response?.status ?? 0);
+  }
+}
+
+export function analyzeImpact(requirementId: string, signal?: AbortSignal): Promise<ImpactRead & { created: boolean }> {
+  return postJson(impactPath(requirementId, ''), 'POST', {}, (value) => {
+    if (!value || typeof value !== 'object' || typeof (value as { created?: unknown }).created !== 'boolean') {
+      throw new Error('Invalid impact analysis');
+    }
+    return { ...decodeImpactRead(value), created: (value as { created: boolean }).created };
+  }, signal);
+}
+/** The optional AI recommendation. A failure degrades: the rule candidates come back untouched. */
+export function recommendImpact(
+  requirementId: string, analysisId: string, signal?: AbortSignal,
+): Promise<{ added: ImpactCandidateView[]; aiError: string | null; candidates: ImpactCandidateView[]; approved: string[] }> {
+  return postJson(`${impactPath(requirementId, `/${analysisId}/recommend`)}`, 'POST', {}, (value) => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { candidates?: unknown }).candidates) ||
+        !Array.isArray((value as { approved?: unknown }).approved) ||
+        !(value as { aiError?: unknown }).aiError === undefined && typeof (value as { aiError?: unknown }).aiError !== 'string') {
+      throw new Error('Invalid impact recommendation');
+    }
+    return {
+      added: Array.isArray((value as { added?: unknown }).added)
+        ? ((value as { added: unknown[] }).added).map(decodeCandidate) : [],
+      aiError: (value as { aiError: string | null }).aiError,
+      candidates: ((value as { candidates: unknown[] }).candidates).map(decodeCandidate),
+      approved: (value as { approved: string[] }).approved,
+    };
+  }, signal);
+}
+
+export function getImpactAnalyses(requirementId: string, signal?: AbortSignal): Promise<RecordedImpact[]> {
+  return requestJson(impactPath(requirementId, ''), (value) => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { analyses?: unknown }).analyses)) {
+      throw new Error('Invalid impact analyses');
+    }
+    return ((value as { analyses: unknown[] }).analyses).map((item) => {
+      if (!item || typeof item !== 'object') throw new Error('Invalid impact analyses');
+      const row = item as Record<string, unknown>;
+      if (typeof row.id !== 'string' || typeof row.requirement_id !== 'string' ||
+          typeof row.requirement_version_id !== 'string' || typeof row.created_at !== 'string') {
+        throw new Error('Invalid impact analyses');
+      }
+      return {
+        id: row.id, requirement_id: row.requirement_id, requirement_version_id: row.requirement_version_id,
+        created_at: row.created_at,
+      };
+    });
+  }, signal);
+}
+export function getImpactRead(requirementId: string, analysisId: string, signal?: AbortSignal): Promise<ImpactRead> {
+  return requestJson(impactPath(requirementId, `/${analysisId}`), decodeImpactRead, signal);
+}
+export function addImpactCandidate(
+  requirementId: string, analysisId: string, projectId: string, reasons: string[] = [], signal?: AbortSignal,
+): Promise<ImpactCandidateView> {
+  return postJson(impactPath(requirementId, `/${analysisId}/candidates`), 'POST',
+    { projectId, reasons }, decodeCandidate, signal);
+}
+export async function removeImpactCandidate(
+  requirementId: string, analysisId: string, candidateId: string, signal?: AbortSignal,
+): Promise<void> {
+  const response = await fetch(`${impactPath(requirementId, `/${analysisId}/candidates`)}/${candidateId}`, {
+    method: 'DELETE', signal, cache: 'no-store',
+  }).catch(() => null);
+  if (response === null || (response.status !== 204 && response.status !== 404)) {
+    throw new ApiError('移除候选失败，请重试', response?.status ?? 0);
+  }
+}
+/** A review change: status and/or reasons, against the revision the reader saw. A stale one is 409. */
+export function patchImpactCandidate(
+  requirementId: string, analysisId: string, candidateId: string,
+  input: { expectedRevision: number; status?: 'pending' | 'approved' | 'rejected'; reasons?: string[] },
+  signal?: AbortSignal,
+): Promise<{ candidate: ImpactCandidateView; approved: string[] }> {
+  return postJson(`${impactPath(requirementId, `/${analysisId}/candidates`)}/${candidateId}`, 'PATCH',
+    input, (value) => {
+      if (!value || typeof value !== 'object' || !Array.isArray((value as { approved?: unknown }).approved)) {
+        throw new Error('Invalid impact patch');
+      }
+      return {
+        candidate: decodeCandidate((value as { candidate: unknown }).candidate),
+        approved: (value as { approved: string[] }).approved,
+      };
+    }, signal);
+}
+
+/** The requirement subtasks of WB-008: a version's approved candidates split into per-project tasks. */
+export type SubtaskStatusView = 'draft' | 'confirmed' | 'queued';
+export interface SubtaskView {
+  id: string;
+  requirement_id: string;
+  requirement_version_id: string;
+  version_sha256: string;
+  analysis_id: string;
+  project_id: string;
+  project_slug: string;
+  project_name: string;
+  title: string;
+  objective: string;
+  boundary: string;
+  input_contract: string;
+  output_contract: string;
+  acceptance: string[];
+  execution_order: number;
+  risk: string;
+  status: SubtaskStatusView;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+export interface SubtaskEventView {
+  id: string;
+  subtask_id: string;
+  actor: string;
+  action: 'created' | 'updated' | 'confirmed' | 'queued' | 'deleted' |
+    'dependency_added' | 'dependency_removed';
+  detail: Record<string, unknown>;
+  created_at: string;
+}
+export interface SubtaskDetail {
+  subtask: SubtaskView;
+  dependencies: SubtaskView[];
+  dependents: SubtaskView[];
+  events: SubtaskEventView[];
+}
+export interface DispatchView {
+  dispatch: { id: string; dispatch_key: string; actor: string; created_at: string };
+  subtasks: SubtaskView[];
+  replayed: boolean;
+}
+
+function decodeSubtask(value: unknown): SubtaskView {
+  if (!value || typeof value !== 'object') throw new Error('Invalid subtask');
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || typeof row.requirement_id !== 'string' ||
+      typeof row.requirement_version_id !== 'string' || typeof row.version_sha256 !== 'string' ||
+      typeof row.analysis_id !== 'string' || typeof row.project_id !== 'string' ||
+      typeof row.project_slug !== 'string' || typeof row.project_name !== 'string' ||
+      typeof row.title !== 'string' || typeof row.objective !== 'string' ||
+      typeof row.boundary !== 'string' || typeof row.input_contract !== 'string' ||
+      typeof row.output_contract !== 'string' || !Array.isArray(row.acceptance) ||
+      row.acceptance.some(item => typeof item !== 'string') ||
+      typeof row.execution_order !== 'number' || typeof row.risk !== 'string' ||
+      !['draft', 'confirmed', 'queued'].includes(row.status as string) ||
+      typeof row.revision !== 'number' || typeof row.created_at !== 'string' ||
+      typeof row.updated_at !== 'string') {
+    throw new Error('Invalid subtask');
+  }
+  return { ...row, acceptance: row.acceptance as string[], status: row.status as SubtaskStatusView } as SubtaskView;
+}
+function decodeSubtaskList(value: unknown): SubtaskView[] {
+  if (!Array.isArray(value)) throw new Error('Invalid subtask list');
+  return value.map(decodeSubtask);
+}
+function decodeSubtaskEvent(value: unknown): SubtaskEventView {
+  if (!value || typeof value !== 'object') throw new Error('Invalid subtask event');
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || typeof row.subtask_id !== 'string' || typeof row.actor !== 'string' ||
+      typeof row.action !== 'string' || !(row.detail && typeof row.detail === 'object') ||
+      typeof row.created_at !== 'string') {
+    throw new Error('Invalid subtask event');
+  }
+  return { ...row, detail: row.detail as Record<string, unknown> } as SubtaskEventView;
+}
+
+function subtaskPath(requirementId: string, rest = ''): string {
+  if (!PROJECT_ID.test(requirementId)) throw new ApiError('需求 ID 无效', 400);
+  return `/api/requirements/${requirementId}/subtasks${rest}`;
+}
+
+/** Drafts per-project tasks from approved impact candidates; a repeat adds nothing for projects already drafted. */
+export function draftSubtasks(
+  requirementId: string,
+  drafts: Array<{ projectId: string; title: string; objective: string; boundary?: string;
+    inputContract?: string; outputContract?: string; acceptance?: string[]; executionOrder?: number; risk?: string }>,
+  actor: string, signal?: AbortSignal,
+): Promise<{ subtasks: SubtaskView[]; created: number }> {
+  return postJson(subtaskPath(requirementId, '/draft'), 'POST', { drafts, actor }, (value) => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { subtasks?: unknown }).subtasks) ||
+        typeof (value as { created?: unknown }).created !== 'number') {
+      throw new Error('Invalid subtask draft');
+    }
+    return {
+      subtasks: ((value as { subtasks: unknown[] }).subtasks).map(decodeSubtask),
+      created: (value as { created: number }).created,
+    };
+  }, signal);
+}
+export function listSubtasks(requirementId: string, signal?: AbortSignal): Promise<SubtaskView[]> {
+  return requestJson(subtaskPath(requirementId), decodeSubtaskList, signal);
+}
+export function getSubtask(requirementId: string, subtaskId: string, signal?: AbortSignal): Promise<SubtaskDetail> {
+  return requestJson(`${subtaskPath(requirementId)}/${subtaskId}`, (value) => {
+    if (!value || typeof value !== 'object' || !(value as { subtask?: unknown }).subtask ||
+        !Array.isArray((value as { dependencies?: unknown }).dependencies) ||
+        !Array.isArray((value as { dependents?: unknown }).dependents) ||
+        !Array.isArray((value as { events?: unknown }).events)) {
+      throw new Error('Invalid subtask detail');
+    }
+    const row = value as { subtask: unknown; dependencies: unknown[]; dependents: unknown[]; events: unknown[] };
+    return {
+      subtask: decodeSubtask(row.subtask),
+      dependencies: row.dependencies.map(decodeSubtask),
+      dependents: row.dependents.map(decodeSubtask),
+      events: row.events.map(decodeSubtaskEvent),
+    };
+  }, signal);
+}
+/** The runner-visible answer: confirmed and queued tasks of one version, drafts absent by construction. */
+export function getDispatchableSubtasks(
+  requirementId: string, version: number, signal?: AbortSignal,
+): Promise<SubtaskView[]> {
+  return requestJson(`${subtaskPath(requirementId)}/dispatchable?version=${version}`, (value) => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { subtasks?: unknown }).subtasks)) {
+      throw new Error('Invalid dispatchable list');
+    }
+    return ((value as { subtasks: unknown[] }).subtasks).map(decodeSubtask);
+  }, signal);
+}
+export function patchSubtask(
+  requirementId: string, subtaskId: string,
+  input: { expectedRevision: number; actor: string; patch: Partial<{
+    title: string; objective: string; boundary: string; inputContract: string; outputContract: string;
+    acceptance: string[]; executionOrder: number; risk: string;
+  }> },
+  signal?: AbortSignal,
+): Promise<SubtaskView> {
+  return postJson(`${subtaskPath(requirementId)}/${subtaskId}`, 'PATCH', input, decodeSubtask, signal);
+}
+/** One idempotency key for the batch: the same key replays to the stored dispatch. */
+export function dispatchSubtasks(
+  requirementId: string,
+  input: { dispatchKey: string; tasks: Array<{ subtaskId: string; expectedRevision: number }>; actor: string },
+  signal?: AbortSignal,
+): Promise<DispatchView> {
+  return postJson(subtaskPath(requirementId, '/dispatch'), 'POST', input, (value) => {
+    if (!value || typeof value !== 'object' || !(value as { dispatch?: unknown }).dispatch ||
+        !Array.isArray((value as { subtasks?: unknown }).subtasks) ||
+        typeof (value as { replayed?: unknown }).replayed !== 'boolean') {
+      throw new Error('Invalid dispatch');
+    }
+    const row = value as { dispatch: Record<string, unknown>; subtasks: unknown[]; replayed: boolean };
+    if (typeof row.dispatch.id !== 'string' || typeof row.dispatch.dispatch_key !== 'string') {
+      throw new Error('Invalid dispatch');
+    }
+    return {
+      dispatch: row.dispatch as DispatchView['dispatch'],
+      subtasks: row.subtasks.map(decodeSubtask),
+      replayed: row.replayed,
+    };
+  }, signal);
+}
+export function queueSubtask(
+  requirementId: string, subtaskId: string, input: { expectedRevision: number; actor: string },
+  signal?: AbortSignal,
+): Promise<SubtaskView> {
+  return postJson(`${subtaskPath(requirementId)}/${subtaskId}/queue`, 'POST', input, decodeSubtask, signal);
+}
+export function addSubtaskDependency(
+  requirementId: string, subtaskId: string, input: { dependsOnId: string; actor: string },
+  signal?: AbortSignal,
+): Promise<{ dependencies: SubtaskView[] }> {
+  return postJson(`${subtaskPath(requirementId)}/${subtaskId}/dependencies`, 'POST', input, (value) => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { dependencies?: unknown }).dependencies)) {
+      throw new Error('Invalid dependency');
+    }
+    return { dependencies: ((value as { dependencies: unknown[] }).dependencies).map(decodeSubtask) };
+  }, signal);
+}
+export async function removeSubtaskDependency(
+  requirementId: string, subtaskId: string, dependsOnId: string, actor: string, signal?: AbortSignal,
+): Promise<void> {
+  const path = `${subtaskPath(requirementId)}/${subtaskId}/dependencies/${dependsOnId}?actor=${encodeURIComponent(actor)}`;
+  const response = await fetch(path, { method: 'DELETE', signal, cache: 'no-store' }).catch(() => null);
+  if (response === null || (response.status !== 204 && response.status !== 404)) {
+    throw new ApiError('移除依赖失败，请重试', response?.status ?? 0);
+  }
+}
+export async function removeSubtask(
+  requirementId: string, subtaskId: string, signal?: AbortSignal,
+): Promise<void> {
+  const path = `${subtaskPath(requirementId)}/${subtaskId}`;
+  const response = await fetch(path, { method: 'DELETE', signal, cache: 'no-store' }).catch(() => null);
+  if (response === null || (response.status !== 204 && response.status !== 404)) {
+    throw new ApiError('移除子任务失败，请重试', response?.status ?? 0);
+  }
+}
+
+/** The Hulane work item links of WB-009: a requirement version's project points at a repository's REQ/BUG ticket. */
+export type WorkItemStatusView = 'pending_local' | 'synced' | 'conflict';
+export interface WorkItemLinkView {
+  item: {
+    id: string;
+    requirement_id: string;
+    requirement_version_id: string;
+    version_sha256: string;
+    project_id: string;
+    project_slug: string;
+    project_name: string;
+    subtask_id: string | null;
+    status: WorkItemStatusView;
+    revision: number;
+    created_at: string;
+    updated_at: string;
+  };
+  ref: {
+    id: string;
+    work_item_id: string;
+    hulane_work_item_id: string;
+    github_issue_url: string | null;
+    github_issue_number: number | null;
+    issue_pending: boolean;
+    external_status: string;
+    external_revision: number;
+    last_synced_at: string | null;
+    last_verified_at: string | null;
+    updated_at: string;
+  } | null;
+}
+export interface WorkItemEventView {
+  id: string;
+  work_item_id: string;
+  actor: string;
+  action: string;
+  detail: Record<string, unknown>;
+  created_at: string;
+}
+export interface WorkItemDetail extends WorkItemLinkView {
+  events: WorkItemEventView[];
+}
+
+function decodeWorkItemLink(value: unknown): WorkItemLinkView {
+  if (!value || typeof value !== 'object') throw new Error('Invalid work item link');
+  const row = value as Record<string, unknown>;
+  if (!(row.item && typeof row.item === 'object')) throw new Error('Invalid work item link');
+  const item = row.item as Record<string, unknown>;
+  if (typeof item.id !== 'string' || typeof item.requirement_id !== 'string' ||
+      typeof item.requirement_version_id !== 'string' || typeof item.version_sha256 !== 'string' ||
+      typeof item.project_id !== 'string' || typeof item.project_slug !== 'string' ||
+      typeof item.project_name !== 'string' ||
+      !['pending_local', 'synced', 'conflict'].includes(item.status as string) ||
+      typeof item.revision !== 'number' || typeof item.created_at !== 'string' ||
+      typeof item.updated_at !== 'string') {
+    throw new Error('Invalid work item link');
+  }
+  let ref: WorkItemLinkView['ref'] = null;
+  if (row.ref !== null && row.ref !== undefined) {
+    const r = row.ref as Record<string, unknown>;
+    if (typeof r.id !== 'string' || typeof r.work_item_id !== 'string' ||
+        typeof r.hulane_work_item_id !== 'string' ||
+        !(r.github_issue_url === null || typeof r.github_issue_url === 'string') ||
+        !(r.github_issue_number === null || typeof r.github_issue_number === 'number') ||
+        typeof r.issue_pending !== 'boolean' || typeof r.external_status !== 'string' ||
+        typeof r.external_revision !== 'number' ||
+        !(r.last_synced_at === null || typeof r.last_synced_at === 'string') ||
+        !(r.last_verified_at === null || typeof r.last_verified_at === 'string') ||
+        typeof r.updated_at !== 'string') {
+      throw new Error('Invalid work item link');
+    }
+    ref = {
+      id: r.id, work_item_id: r.work_item_id, hulane_work_item_id: r.hulane_work_item_id,
+      github_issue_url: r.github_issue_url as string | null,
+      github_issue_number: r.github_issue_number as number | null,
+      issue_pending: r.issue_pending, external_status: r.external_status,
+      external_revision: r.external_revision,
+      last_synced_at: r.last_synced_at as string | null, last_verified_at: r.last_verified_at as string | null,
+      updated_at: r.updated_at,
+    };
+  }
+  return {
+    item: {
+      id: item.id, requirement_id: item.requirement_id, requirement_version_id: item.requirement_version_id,
+      version_sha256: item.version_sha256, project_id: item.project_id, project_slug: item.project_slug,
+      project_name: item.project_name, subtask_id: (item.subtask_id as string | null) ?? null,
+      status: item.status as WorkItemStatusView, revision: item.revision,
+      created_at: item.created_at, updated_at: item.updated_at,
+    },
+    ref,
+  };
+}
+
+function workItemPath(requirementId: string, rest = ''): string {
+  if (!PROJECT_ID.test(requirementId)) throw new ApiError('需求 ID 无效', 400);
+  return `/api/requirements/${requirementId}/work-items${rest}`;
+}
+
+export function listWorkItems(requirementId: string, signal?: AbortSignal): Promise<WorkItemLinkView[]> {
+  return requestJson(workItemPath(requirementId), (value) => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { links?: unknown }).links)) {
+      throw new Error('Invalid work item list');
+    }
+    return ((value as { links: unknown[] }).links).map(decodeWorkItemLink);
+  }, signal);
+}
+export function getWorkItem(
+  requirementId: string, workItemId: string, signal?: AbortSignal,
+): Promise<WorkItemDetail> {
+  return requestJson(`${workItemPath(requirementId)}/${workItemId}`, (value) => {
+    if (!value || typeof value !== 'object' || !(value as { events?: unknown }).events) {
+      throw new Error('Invalid work item detail');
+    }
+    const base = decodeWorkItemLink(value);
+    const events = (value as { events: unknown[] }).events as Array<Record<string, unknown>>;
+    if (!Array.isArray(events) || events.some(event =>
+      typeof event.id !== 'string' || typeof event.actor !== 'string' || typeof event.action !== 'string' ||
+      typeof event.created_at !== 'string')) {
+      throw new Error('Invalid work item detail');
+    }
+    return {
+      ...base,
+      events: events.map(event => ({
+        id: event.id as string, work_item_id: event.work_item_id as string, actor: event.actor as string,
+        action: event.action as string, detail: (event.detail ?? {}) as Record<string, unknown>,
+        created_at: event.created_at as string,
+      })),
+    };
+  }, signal);
+}
+/** Links an existing ticket, or — with `create` — opens one offline in the repository's own Hulane state. */
+export function linkWorkItem(
+  requirementId: string,
+  input: {
+    projectId: string; idempotencyKey: string; actor: string; version?: number; subtaskId?: string;
+    hulaneWorkItemId?: string;
+    create?: { title: string; type: string; riskLevel: string; plannerSummary: string; acceptanceCriteria: string[] };
+  },
+  signal?: AbortSignal,
+): Promise<WorkItemLinkView> {
+  return postJson(workItemPath(requirementId), 'POST', input, decodeWorkItemLink, signal);
+}
+export function flushWorkItem(
+  requirementId: string, workItemId: string, input: { expectedRevision: number; actor: string },
+  signal?: AbortSignal,
+): Promise<WorkItemLinkView> {
+  return postJson(`${workItemPath(requirementId)}/${workItemId}/flush`, 'POST', input, decodeWorkItemLink, signal);
+}
+export function verifyWorkItem(
+  requirementId: string, workItemId: string, input: { expectedRevision: number; actor: string },
+  signal?: AbortSignal,
+): Promise<WorkItemLinkView> {
+  return postJson(`${workItemPath(requirementId)}/${workItemId}/verify`, 'POST', input, decodeWorkItemLink, signal);
+}
+export function resolveWorkItem(
+  requirementId: string, workItemId: string, input: { expectedRevision: number; actor: string },
+  signal?: AbortSignal,
+): Promise<WorkItemLinkView> {
+  return postJson(`${workItemPath(requirementId)}/${workItemId}/resolve`, 'POST', input, decodeWorkItemLink, signal);
+}
+export async function removeWorkItemLink(
+  requirementId: string, workItemId: string, actor: string, signal?: AbortSignal,
+): Promise<void> {
+  const path = `${workItemPath(requirementId)}/${workItemId}?actor=${encodeURIComponent(actor)}`;
+  const response = await fetch(path, { method: 'DELETE', signal, cache: 'no-store' }).catch(() => null);
+  if (response === null || (response.status !== 204 && response.status !== 404)) {
+    throw new ApiError('移除工单链接失败，请重试', response?.status ?? 0);
+  }
 }

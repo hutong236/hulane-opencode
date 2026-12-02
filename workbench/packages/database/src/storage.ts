@@ -7,7 +7,15 @@ import { isAbsolute, join, resolve, dirname } from 'node:path';
 import Sqlite from 'better-sqlite3';
 import { applyMigrations } from './migrate.js';
 import { verifySchema } from './schema.js';
+import { OpenCodeServerRepository } from './opencode-servers.js';
+import { ProjectInterfaceRepository } from './project-interfaces.js';
+import { ImpactAnalysisRepository } from './impact-analyses.js';
+import { SubtaskRepository } from './subtasks.js';
+import { WorkItemRepository } from './work-items.js';
+import { JobRepository } from './jobs.js';
+import { OpenCodeSessionRepository } from './opencode-sessions.js';
 import { ProjectRepository } from './projects.js';
+import { RequirementDiffRepository } from './requirement-diffs.js';
 import { RequirementRepository } from './requirements.js';
 
 export interface DatabaseOptions {
@@ -50,6 +58,14 @@ export class WorkbenchDatabase {
   readonly connection: Sqlite.Database;
   readonly projects: ProjectRepository;
   readonly requirements: RequirementRepository;
+  readonly requirementDiffs: RequirementDiffRepository;
+  readonly opencodeServers: OpenCodeServerRepository;
+  readonly opencodeSessions: OpenCodeSessionRepository;
+  readonly projectInterfaces: ProjectInterfaceRepository;
+  readonly impactAnalyses: ImpactAnalysisRepository;
+  readonly subtasks: SubtaskRepository;
+  readonly workItems: WorkItemRepository;
+  readonly jobs: JobRepository;
 
   constructor(options: DatabaseOptions = {}) {
     const directory = ensureSafeDirectory(options.dataDirectory || defaultDataDirectory());
@@ -72,6 +88,14 @@ export class WorkbenchDatabase {
     }
     this.projects = new ProjectRepository(this.connection);
     this.requirements = new RequirementRepository(this.connection);
+    this.requirementDiffs = new RequirementDiffRepository(this.connection, this.requirements);
+    this.opencodeServers = new OpenCodeServerRepository(this.connection);
+    this.opencodeSessions = new OpenCodeSessionRepository(this.connection);
+    this.projectInterfaces = new ProjectInterfaceRepository(this.connection);
+    this.impactAnalyses = new ImpactAnalysisRepository(this.connection);
+    this.subtasks = new SubtaskRepository(this.connection);
+    this.workItems = new WorkItemRepository(this.connection);
+    this.jobs = new JobRepository(this.connection, this.projects);
   }
 
   transaction<T>(callback: () => T): T {

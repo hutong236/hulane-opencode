@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Card, Empty, Form, Input, Modal, Space, Table, Typography } from 'antd';
 import { ConfirmAction } from './UiPrimitives';
+import { OpenCodePanel } from './OpenCodePanel';
+import { ProjectSignalsPanel } from './ProjectSignalsPanel';
 import {
   ApiError, getProjectStatus, getProjects, registerProject, renameProject, unregisterProject,
   type ProjectGitStatus, type RegisteredProject,
@@ -57,6 +59,10 @@ export function ProjectList() {
   const [renamePending, setRenamePending] = useState(false);
   const [renameError, setRenameError] = useState('');
   const [renameForm] = Form.useForm<RenameFields>();
+  // The project whose OpenCode sessions are open. One panel at a time.
+  const [sessionProject, setSessionProject] = useState<RegisteredProject | null>(null);
+  // The project whose impact signals (tags and interface paths) are being edited.
+  const [signalsProject, setSignalsProject] = useState<RegisteredProject | null>(null);
   const mounted = useRef(true);
   const pending = useRef<AbortController | null>(null);
   const unregisterPending = useRef<AbortController | null>(null);
@@ -194,7 +200,7 @@ export function ProjectList() {
         ? <Empty description="尚未登记项目" />
         : <Table rowKey="id" dataSource={state.projects} pagination={{ pageSize: 10 }}
             // Fixed widths leave the rest of the row to the one column without a width: the repository.
-            tableLayout="fixed" scroll={{ x: 880 }}
+            tableLayout="fixed" scroll={{ x: 950 }}
             columns={[
               { title: '名称', dataIndex: 'name', key: 'name', width: 140, ellipsis: true },
               { title: '标识', dataIndex: 'slug', key: 'slug', width: 130, ellipsis: true },
@@ -212,8 +218,12 @@ export function ProjectList() {
                   </Typography.Text>
                 </div> },
               { title: '实时 Git 状态', key: 'git-health', width: 220, render: (_: unknown, item: RegisteredProject) => <ProjectHealth key={item.id} id={item.id} /> },
-              { title: '操作', key: 'actions', width: 180, render: (_: unknown, item: RegisteredProject) => <Space size="small">
+              { title: '操作', key: 'actions', width: 300, render: (_: unknown, item: RegisteredProject) => <Space size="small">
                   <Button size="small" disabled={busy} onClick={() => openRename(item)}>重命名</Button>
+                  <Button size="small" aria-label={`打开 ${item.name} 的 OpenCode 会话`} disabled={busy}
+                    onClick={() => setSessionProject(item)}>会话</Button>
+                  <Button size="small" aria-label={`配置 ${item.name} 的影响信号`} disabled={busy}
+                    onClick={() => setSignalsProject(item)}>影响信号</Button>
                   <ConfirmAction label="取消登记" size="small" danger loading={unregistering === item.id} disabled={busy}
                     title={`确认取消登记「${item.name}」？`} okText="确认取消登记" cancelText="保留登记"
                     description={`只会移除工作台中的登记记录，不会删除本地仓库文件、分支或未提交的修改。\n仓库目录：${item.repo_root}`}
@@ -238,5 +248,7 @@ export function ProjectList() {
         {renameError && <Alert type="error" showIcon message="重命名失败" description={renameError} />}
       </Form>
     </Modal>}
+    {sessionProject && <OpenCodePanel project={sessionProject} open onClose={() => setSessionProject(null)} />}
+    {signalsProject && <ProjectSignalsPanel project={signalsProject} open onClose={() => setSignalsProject(null)} />}
   </Space>;
 }
