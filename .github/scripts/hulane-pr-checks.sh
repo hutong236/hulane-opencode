@@ -36,7 +36,7 @@ if [[ -f Cargo.toml ]]; then
   checks_run=1
 fi
 
-if [[ -f pyproject.toml || -f pytest.ini || -d tests ]]; then
+if [[ -f pyproject.toml || -f pytest.ini || -f requirements.txt || -f requirements-dev.txt ]]; then
   if [[ -f requirements-dev.txt ]]; then
     python -m pip install -r requirements-dev.txt
   elif [[ -f requirements.txt ]]; then

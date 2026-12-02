@@ -26,6 +26,9 @@
   - workbench browser e2e `npx playwright test --retries=0`（chrome project）：80 passed / 0 failed（约 1.3 分钟），real 变体（real-subtasks、real-projects、real-requirements、real-opencode-sessions、real-impact）含在全量内。单文件 real 轨：`e2e/real-subtasks.spec.ts` 1 passed；`e2e/real-impact.spec.ts` 1 passed。work-item-sync 无独立 real 变体（其真实栈行为经 `@hulane/workbench-hulane-adapter` 的 fake server 6/6 与页面 mock 流程覆盖）。
   - 根目录 `npm test`：基线（stash 后在洁净 `73f2ba0` 上运行）208/208 通过；pin 更新后重跑同样 208/208（同一套用例数，新增的两个能力规格与 REQ-1 delta 已纳入校验范围）。`npm run check:syntax` 通过。
   - 未跑：CI（推送由编排者负责，本分支暂无 Actions URL；以上全部为本地证据）。
+- Gate fix（第 4 轮返工，2026-12-02）：合并门禁曾因必需检查工作流未入库而阻塞 → `e514824` 安装 initialize 生成的 pr-checks 工作流后，双重验证发现其第 39 行 `-d tests` 启发式在本仓库恒真（tests/ 仅含 sdk-smoke.mjs、全仓零 .py 文件），`python -m pytest` 无条件执行必败（exit 5/1），必需检查 `Hulane PR Checks / verify` 必红、合并门禁死锁。
+  - 本次有意最小偏离 initialize 原文，只改该条件行：去掉裸 `-d tests` 析取、补 `-f requirements.txt || -f requirements-dev.txt` 两个标志，使第 40-44 行安装分支与进入条件自洽；Python 分支仅在有真实 Python 项目标志文件时进入。
+  - 本地验证：`bash -n` 通过；条件真值表实测（本仓库根无标志为假、临时目录含空 pyproject.toml 为真、requirements.txt 变体为真）；npm 分支不受影响（package-lock.json 存在、分支条件未动）；`node --test test/specs.test.mjs` 8/8、`npm run check:syntax` 通过；`git diff --stat` 确认仅此两文件。
 - Boundary: queued 子任务在 main 无消费方（Worker 在未合并 Draft PR #83/#84），流程闭环属 M3（WB-012/013）；规格只把 queued 钉为冻结交接态，不约束其被消费后的行为。
 - scope_question #1 裁定（已记入 `openspec/changes/archive/REQ-1/decisions.md`）：issue #12 的「需求新版本必须生成关联修订」按现实现口径接受——子任务绑定不可变版本（id + content_sha256），新版本重新起草，旧任务原样保留，无显式 stale 标记——用户 2026-12-02 `/hulane_approve` 批准；不需要补代码切片，也不涉及迁移号协调。scope_question #2：`docs/frontend-ui-guidelines.md` 仍不存在，留待出现 UI 缺口切片时再裁定。
 - Risk / blocker: none functional. Bookkeeping: migration number 11 is occupied by the unmerged PR #84 — only relevant to future slices that add migrations (this slice adds none).
