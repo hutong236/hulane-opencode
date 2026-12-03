@@ -218,3 +218,25 @@ test('a handler can pause at a gate and a person sends it back', () => {
     assert.equal(attempts[0].finished_at, null);
   } finally { f.dispose(); }
 });
+
+test('markSession records the session a running attempt drives, only for the lease owner', () => {
+  const f = fixture('wb-jobs-session-');
+  try {
+    f.database.jobs.enqueue(enqueueInput(f.cmdb.id, 'session-key-01'));
+    const job = f.database.jobs.claim('worker-1', { leaseMs: 60_000 })[0];
+    const marked = f.database.jobs.markSession(job.id, 'ses_run0000001', 'worker-1');
+    assert.equal(marked.opencode_session_id, 'ses_run0000001');
+    assert.equal(f.database.jobs.find(job.id)!.opencode_session_id, 'ses_run0000001');
+    // The write is guarded twice: a worker that lost the lease records nothing…
+    assert.throws(() => f.database.jobs.markSession(job.id, 'ses_run0000002', 'worker-2'), JobConflictError);
+    assert.equal(f.database.jobs.find(job.id)!.opencode_session_id, 'ses_run0000001');
+    // …and neither does one whose job is no longer running.
+    f.database.jobs.complete(job.id, 'worker-1', {});
+    assert.throws(() => f.database.jobs.markSession(job.id, 'ses_run0000003', 'worker-1'), JobConflictError);
+    // What is not a session id is refused before anything is written.
+    f.database.jobs.enqueue(enqueueInput(f.watch.id, 'session-key-02'));
+    const second = f.database.jobs.claim('worker-3', { leaseMs: 60_000 })[0];
+    assert.throws(() => f.database.jobs.markSession(second.id, 'not-a-session', 'worker-3'), /ses_/);
+    assert.equal(f.database.jobs.find(second.id)!.opencode_session_id, null);
+  } finally { f.dispose(); }
+});

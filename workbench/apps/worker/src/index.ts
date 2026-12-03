@@ -1,9 +1,12 @@
 import { WorkbenchDatabase } from '@hulane/workbench-database';
 import { WorkerRuntime } from './runtime.js';
+import { createOpenCodeRunHandler } from './opencode-run.js';
 import { createWorkflowAdvanceHandler } from './workflow-advance.js';
 
 export { WorkerRuntime } from './runtime.js';
 export type { JobHandler, WorkerRuntimeOptions } from './runtime.js';
+export { createOpenCodeRunHandler } from './opencode-run.js';
+export type { OpenCodeRunOptions } from './opencode-run.js';
 export { createWorkflowAdvanceHandler, enqueueWorkflowAdvance } from './workflow-advance.js';
 export type { AdvanceDelegate, WorkflowAdvanceOptions } from './workflow-advance.js';
 
@@ -25,12 +28,14 @@ async function main(): Promise<void> {
     outcome: 'succeeded',
     result: { echoed: job.payload, kind: job.kind, at: new Date().toISOString() },
   }));
-  // The workflow engine's advance handler: the queue walks ready steps of frozen runs.
+  // The workflow engine's advance handler: the queue walks ready steps of frozen runs. The `opencode.run`
+  // handler of WB-012 CP3a drives a real OpenCode session per attempt, in the project's registered root.
   {
     const shared = process.env.WORKBENCH_DATA_DIR;
     if (shared !== undefined) {
       const database = new WorkbenchDatabase({ dataDirectory: shared });
       runtime.handle('workflow.advance', createWorkflowAdvanceHandler(database));
+      runtime.handle('opencode.run', createOpenCodeRunHandler(database));
     }
   }
 

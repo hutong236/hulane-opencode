@@ -238,6 +238,21 @@ export class JobRepository {
     return this.find(jobId)!;
   }
 
+  /**
+   * Records the OpenCode session a running job's attempt is driving, so a person can find the conversation the
+   * job had. Only the lease owner may write it — a worker that lost its lease mid-session records nothing, and
+   * the next attempt names its own session.
+   */
+  markSession(jobId: string, sessionId: string, workerId: string): JobRecord {
+    if (!/^ses_[A-Za-z0-9]+$/.test(sessionId)) throw new Error('An OpenCode session id looks like ses_…');
+    const changed = this.db.prepare(`
+      UPDATE jobs SET opencode_session_id = ?, updated_at = ?
+      WHERE id = ? AND lease_owner = ? AND state = 'running'
+    `).run(sessionId, new Date().toISOString(), jobId, workerId).changes === 1;
+    if (!changed) throw new JobConflictError('The lease was lost; the session is not recorded');
+    return this.find(jobId)!;
+  }
+
   /** Marks the attempt succeeded. Only the lease owner may finish a running job. */
   complete(jobId: string, workerId: string, result: Record<string, unknown>): JobRecord {
     return this.finish(jobId, workerId, 'succeeded', undefined, JSON.stringify(result ?? {}));

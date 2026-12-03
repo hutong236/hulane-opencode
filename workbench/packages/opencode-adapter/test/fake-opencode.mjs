@@ -5,6 +5,7 @@
  * a test can make it fail the way a real server can.
  *
  *   FAKE_OPENCODE_RECEIPT=<file>        writes { cwd, pid, argv, configContent } there before it starts
+ *   FAKE_OPENCODE_RECEIPT_PASSWORD=1    the receipt carries `password` too, so a test can assert a secret stays put
  *   FAKE_OPENCODE_EXIT=<code>           ends at once with this code, after printing an error
  *   FAKE_OPENCODE_READY_DELAY_MS=<n>    waits before it listens
  *   FAKE_OPENCODE_HANG=1               never says it listens
@@ -22,6 +23,7 @@
  *   FAKE_OPENCODE_AGENT=agents-key     it was configured under `agents`, so the agent's rules are not applied
  *   FAKE_OPENCODE_AGENT=slow           the first listing of a directory is empty
  *   FAKE_OPENCODE_AGENT=late          its read-only agent is there half a second after it listens
+ *   FAKE_OPENCODE_AGENT_SWITCH_IGNORED=1  the switch of an agent is answered and does nothing
  *   SIGUSR1                            it stops answering and stays alive
  */
 import { unlinkSync, writeFileSync } from 'node:fs';
@@ -47,6 +49,8 @@ if (env.FAKE_OPENCODE_PIDS) {
 if (env.FAKE_OPENCODE_RECEIPT) {
   writeFileSync(env.FAKE_OPENCODE_RECEIPT, JSON.stringify({
     cwd: process.cwd(), pid: process.pid, argv: args, configContent: env.OPENCODE_CONFIG_CONTENT ?? null,
+    // Only a test that asks for it gets the password, so that it can prove the secret stayed put.
+    ...(env.FAKE_OPENCODE_RECEIPT_PASSWORD ? { password: env.OPENCODE_PASSWORD } : {}),
   }));
 }
 if (env.FAKE_OPENCODE_EXIT !== undefined) {
@@ -79,6 +83,7 @@ if (env.FAKE_OPENCODE_AGENT === 'unsafe') {
   server.agents.set('workbench-readonly', { ...BUILTIN_AGENTS[0], id: 'workbench-readonly', name: 'workbench-readonly' });
 }
 if (env.FAKE_OPENCODE_AGENT === 'slow') server.agentFirstListEmpty = true;
+if (env.FAKE_OPENCODE_AGENT_SWITCH_IGNORED) server.agentSwitchIgnored = true;
 // On SIGUSR1 it stops answering but stays alive, as a process that gave up its port would.
 process.on('SIGUSR1', () => { void server.close(); });
 if (env.FAKE_OPENCODE_AGENT === 'late') {
