@@ -152,3 +152,31 @@ Workflow 推进 SHALL 经持久作业队列由独立 Worker 执行:每次推进�
 
 - WHEN 对已终结状态的运行触发推进
 - THEN 推进作业成功返回且不改变任何步骤或运行状态
+
+### Requirement: 执行工作项可发现且启动入口如实呈现
+
+系统 SHALL 提供执行工作项列表接口 GET /api/workflows/work-items（projectId 可选过滤），每项
+返回 id、项目标识与名称、状态与载荷标题，MUST NOT 回显本机文件系统路径；工作流启动面（/runs
+既有折叠面板与 /workflows 工作流中心页）SHALL 提供从该列表选择执行工作项并回填启动输入的
+方式；承载真实面板的页面 MUST NOT 再渲染「待开放」占位。运行启动对不存在的执行工作项 MUST
+以 404 拒绝且不创建运行与推进作业。
+
+#### Scenario: 列表返回可启动项且不泄路径
+
+- WHEN 以 GET /api/workflows/work-items 查询（可带 projectId）
+- THEN 返回 workItems 数组，每项含 id/项目名/状态/标题，响应不含 repo_root 或任何本地路径
+
+#### Scenario: 选择即填入并可启动
+
+- WHEN 在启动面从列表选中一个排队交接产生的执行工作项并提交启动
+- THEN 输入框得到该行 UUID，POST /api/workflows/runs 返回 201，运行与步骤落库并被队列推进
+
+#### Scenario: 工作流中心页承载真实面板
+
+- WHEN 访问 /workflows
+- THEN 渲染工作流运行面板（模板启动与运行列表），页面不出现「待开放」占位文案
+
+#### Scenario: 缺失工作项启动被拒
+
+- WHEN POST /api/workflows/runs 携带不存在的 workItemId
+- THEN 返回 404「Execution work item not found」，不产生运行行与推进作业

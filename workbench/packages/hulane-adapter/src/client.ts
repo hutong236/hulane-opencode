@@ -176,7 +176,11 @@ function textOf(answer: Record<string, unknown>): string {
     .map(part => part.text).join('\n');
 }
 
-/** The repository checkout's own hulane-control server, run with the repository as its working directory. */
-function defaultCommand(): readonly string[] {
-  return [process.execPath, fileURLToPath(new URL('../../../hulane/mcp/server.mjs', import.meta.url))];
+/**
+ * The repository checkout's own hulane-control server, run with the repository as its working directory.
+ * The package lives at `workbench/packages/hulane-adapter/{src,dist}/`, so four levels up reach the
+ * repository root where `hulane/mcp/server.mjs` actually sits — both module depths resolve the same file.
+ */
+export function defaultCommand(): readonly string[] {
+  return [process.execPath, fileURLToPath(new URL('../../../../hulane/mcp/server.mjs', import.meta.url))];
 }

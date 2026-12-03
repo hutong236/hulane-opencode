@@ -1802,6 +1802,49 @@ export function listWorkflowRuns(
     return (value as { runs: unknown[] }).runs as WorkflowRunRow[];
   }, signal);
 }
+/** One execution work item the start face can offer: the queued handovers plus anything else stored. */
+export interface ExecutionWorkItemRow {
+  id: string;
+  project_id: string;
+  project_name: string;
+  status: string;
+  title: string;
+  created_at: string;
+}
+
+/** The work-items list behind the start-face selector. Strict decode: never render unvalidated API data. */
+export function listExecutionWorkItems(
+  filter: { projectId?: string } = {}, signal?: AbortSignal,
+): Promise<ExecutionWorkItemRow[]> {
+  const params = new URLSearchParams();
+  if (filter.projectId !== undefined) params.set('projectId', filter.projectId);
+  const query = params.size > 0 ? `?${params.toString()}` : '';
+  return requestJson(`/api/workflows/work-items${query}`, (value) => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { workItems?: unknown }).workItems)) {
+      throw new Error('Invalid work item list');
+    }
+    const ids = new Set<string>();
+    return ((value as { workItems: unknown[] }).workItems).map((item: unknown) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('Invalid work item');
+      const row = item as Record<string, unknown>;
+      if (typeof row.id !== 'string' || !UUID.test(row.id) ||
+          typeof row.project_id !== 'string' || !UUID.test(row.project_id) ||
+          typeof row.project_name !== 'string' || !row.project_name.trim() ||
+          typeof row.status !== 'string' || !row.status ||
+          typeof row.title !== 'string' ||
+          typeof row.created_at !== 'string' || !row.created_at.trim() ||
+          ids.has(row.id)) {
+        throw new Error('Invalid work item');
+      }
+      ids.add(row.id);
+      return {
+        id: row.id, project_id: row.project_id, project_name: row.project_name,
+        status: row.status, title: row.title, created_at: row.created_at,
+      };
+    });
+  }, signal);
+}
+
 export function getHulaneTemplate(signal?: AbortSignal): Promise<WorkflowDefinitionView> {
   return postJson('/api/workflows/hulane-template', 'POST', {}, (value) => {
     if (!value || typeof value !== 'object' || typeof (value as { id?: unknown }).id !== 'string') {

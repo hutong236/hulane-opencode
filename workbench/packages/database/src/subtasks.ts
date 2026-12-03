@@ -363,7 +363,13 @@ export class SubtaskRepository {
     return { dispatch: this.findDispatch(dispatchId)!, subtasks: this.dispatchSubtasks(dispatchId), replayed: false };
   }
 
-  /** Hands a confirmed task to the later execution stage. A draft cannot be queued. */
+  /**
+   * Hands a confirmed task to the later execution stage. A draft cannot be queued. The handover is also
+   * the moment the execution domain gets its binding row: one `work_items` insert in the same immediate
+   * transaction as the CAS — `external_key` is the subtask id (never a REQ-x ticket number, which belongs
+   * to the WB-009 link tables), `payload_json` carries the source subtask and its title, and a failed CAS
+   * rolls the whole transaction back, so a repeated or stale queue never yields a second row.
+   */
   queue(subtaskId: string, expectedRevision: number, actor: string): SubtaskRecord {
     if (typeof actor !== 'string' || !actor.trim() || actor.length > 100) throw new Error('Invalid actor');
     if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) {
@@ -380,6 +386,19 @@ export class SubtaskRepository {
         INSERT INTO requirement_subtask_events(id, subtask_id, actor, action, detail_json, created_at)
         VALUES (?, ?, ?, 'queued', '{}', ?)
       `).run(randomUUID(), subtaskId, actor, now);
+      // The queued row itself is the handover record for the execution domain.
+      const source = this.db.prepare(
+        'SELECT project_id, requirement_version_id, title FROM requirement_subtasks WHERE id = ?',
+      ).get(subtaskId) as { project_id: string; requirement_version_id: string; title: string };
+      this.db.prepare(`
+        INSERT INTO work_items(
+          id, project_id, requirement_version_id, external_key, status, payload_json,
+          revision, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'queued', ?, 1, ?, ?)
+      `).run(
+        randomUUID(), source.project_id, source.requirement_version_id, subtaskId,
+        JSON.stringify({ subtask_id: subtaskId, title: source.title }), now, now,
+      );
       return true;
     }).immediate();
     if (!changed) throw new SubtaskConflictError();
