@@ -5,12 +5,15 @@ import { defineConfig, devices } from '@playwright/test';
 
 // The shell cases are not mocked, so the development API they reach opens its database in the directory it was
 // started with. Without an explicit directory that is the developer's real one; a server started here gets a
-// throwaway directory instead.
-const dataDirectory = process.env.WORKBENCH_DATA_DIR
-  ?? mkdtempSync(join(realpathSync(tmpdir()), 'workbench-e2e-'));
-if (!process.env.WORKBENCH_DATA_DIR) {
+// throwaway directory instead. The directory is exported to the test workers too (they run in forked
+// processes), so a spec can attach its own Worker to the same database the dev API serves — the WB-014 spec
+// does exactly that, driving its jobs through the dev stack and reading the page's live stream off it.
+const externalDataDirectory = process.env.WORKBENCH_DATA_DIR;
+const dataDirectory = externalDataDirectory ?? mkdtempSync(join(realpathSync(tmpdir()), 'workbench-e2e-'));
+if (!externalDataDirectory) {
   process.on('exit', () => rmSync(dataDirectory, { recursive: true, force: true }));
 }
+process.env.WORKBENCH_DATA_DIR = dataDirectory;
 
 export default defineConfig({
   testDir: './e2e',

@@ -1,7 +1,9 @@
-import { JobConflictError, WorkbenchDatabase, type JobRecord } from '@hulane/workbench-database';
+import {
+  ExecutionEventRepository, JobConflictError, WorkbenchDatabase, type JobRecord,
+} from '@hulane/workbench-database';
 import {
   READONLY_AGENT_ID, OpenCodeError, readOnlyProblems, startManagedOpenCode,
-  type OpenCodeMessage, type RunningOpenCodeServer,
+  type OpenCodeMessage, type OpenCodeMessagePart, type RunningOpenCodeServer,
 } from '@hulane/workbench-opencode-adapter';
 import type { JobHandler } from './runtime.js';
 
@@ -20,6 +22,11 @@ export interface OpenCodeRunOptions {
   startTimeoutMs?: number;
   /** How often the answer of a sent prompt is polled for. 500 ms. */
   pollIntervalMs?: number;
+  /**
+   * The execution event store the attempt narrates into (WB-014). Left out, the database's own store is used —
+   * the same table the page's event streams read.
+   */
+  events?: ExecutionEventRepository;
 }
 
 interface RunPayload {
@@ -79,11 +86,27 @@ export function createOpenCodeRunHandler(
 ): JobHandler {
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
   const startTimeoutMs = options.startTimeoutMs ?? startTimeoutFromEnvironment();
+  const events = options.events ?? database.executionEvents;
   return async (job, signal): Promise<
     { outcome: 'succeeded'; result: Record<string, unknown> } |
     { outcome: 'failed'; error: string; retry?: boolean }
   > => {
     const started = Date.now();
+    // The password of the server this attempt starts lands here the moment the server is up, and every event
+    // append below hands it to the redaction layer: a secret that rode into a payload — a tool input, an
+    // output, any free text — is stored as `[password]`, not as the credential itself.
+    const knownSecrets: string[] = [];
+    // The attempt narrates itself into its job's execution stream (WB-014). A failure to record an event is
+    // never a failure of the attempt: it goes to standard error and the work goes on.
+    const emit = (type: string, payload: Record<string, unknown>): void => {
+      try {
+        events.appendJobEvent({
+          jobId: job.id, projectId: job.project_id, source: 'opencode', type, payload, knownSecrets,
+        });
+      } catch (error) {
+        process.stderr.write(`opencode.run: 事件 ${type} 未记录（作业照常继续）：${messageOf(error)}\n`);
+      }
+    };
     const payload = readPayload(job);
     if (typeof payload === 'string') return { outcome: 'failed', error: payload, retry: false };
 
@@ -104,6 +127,7 @@ export function createOpenCodeRunHandler(
     }
 
     let server: RunningOpenCodeServer;
+    const startBegan = Date.now();
     try {
       server = await startManagedOpenCode({
         directory: project.repo_root,
@@ -114,6 +138,12 @@ export function createOpenCodeRunHandler(
       // The adapter ends whatever half-started; what the server printed is its own log, and stays out of here.
       return { outcome: 'failed', error: `opencode.run: OpenCode 服务无法启动：${messageOf(error)}`, retry: true };
     }
+    // From here on, every narrated event knows the server's password, so the redaction can catch it verbatim.
+    knownSecrets.push(server.secret);
+    emit('server_started', {
+      project_id: project.id, project_slug: project.slug, attempt: job.attempt_count,
+      duration_ms: Date.now() - startBegan, reason: 'OpenCode 服务已就绪（本次尝试自持，用毕即停）',
+    });
 
     let sessionId: string | undefined;
     try {
@@ -135,6 +165,10 @@ export function createOpenCodeRunHandler(
           retry: false,
         };
       }
+      emit('agent_verified', {
+        project_id: project.id, agent: READONLY_AGENT_ID, attempt: job.attempt_count,
+        reason: '只读 Agent 已核验，可接受任务',
+      });
 
       const session = await server.adapter.createSession({ title: payload.title ?? `opencode.run ${job.id.slice(0, 8)}` });
       sessionId = session.id;
@@ -155,8 +189,32 @@ export function createOpenCodeRunHandler(
         }
         throw error;
       }
+      emit('session_started', {
+        project_id: project.id, session_id: session.id, agent: switched.agent ?? READONLY_AGENT_ID,
+        reason: '会话已建立并切换到已核验的只读 Agent',
+      });
 
       const sent = await server.adapter.sendPrompt(session.id, { text: payload.instruction });
+      emit('prompt_sent', {
+        project_id: project.id, session_id: session.id, instruction_chars: payload.instruction.length,
+        reason: '提示词已发送（只存长度，不存原文）',
+      });
+      // The tool calls the model makes are streamed out as they appear: each poll reports the parts of the
+      // answer rows this attempt has not reported yet, keyed by the part id the server gave them.
+      const reportedTools = new Set<string>();
+      const emitToolCalls = (messages: readonly OpenCodeMessage[]): void => {
+        for (const row of messages) {
+          if (row.type !== 'assistant' || row.created < sent.created) continue;
+          for (const part of row.parts) {
+            if (part.type !== 'tool' || reportedTools.has(part.id)) continue;
+            reportedTools.add(part.id);
+            emit('tool_call', {
+              project_id: project.id, session_id: session.id, name: part.name, status: part.status,
+              input: inputOf(part), output: part.output, ...(part.error === null ? {} : { error: part.error }),
+            });
+          }
+        }
+      };
       // The answer is only complete once the run has ended: the server lists the assistant row while the model
       // is still answering, so its text is read only when an idle entry follows our prompt.
       const deadline = Date.now() + payload.timeoutMs;
@@ -167,6 +225,7 @@ export function createOpenCodeRunHandler(
         }
         await sleep(pollIntervalMs);
         const messages = await server.adapter.getMessages(session.id);
+        emitToolCalls(messages);
         if (!messages.some(row => row.type === 'idle' && row.created >= sent.created)) continue;
         answer = messages.filter(row => row.type === 'assistant' && row.created >= sent.created).at(-1);
         break;
@@ -179,6 +238,10 @@ export function createOpenCodeRunHandler(
         const reason = answer.error !== null ? `模型回答失败：${answer.error}` : '模型没有返回文本回答';
         return { outcome: 'failed', error: `opencode.run: ${reason}`, retry: true };
       }
+      emit('answer_received', {
+        project_id: project.id, session_id: session.id, answer_chars: text.length,
+        duration_ms: Date.now() - started, reason: '模型回答已接收（只存长度，不存原文）',
+      });
       return {
         outcome: 'succeeded',
         result: { sessionId: session.id, answer: text, durationMs: Date.now() - started },
@@ -194,6 +257,16 @@ export function createOpenCodeRunHandler(
       try { await server.stop(); } catch { server.killNow(); }
     }
   };
+}
+
+/** A tool part's input as the server stored it, parsed back into a shape the redactor can walk. */
+function inputOf(part: OpenCodeMessagePart & { type: 'tool' }): unknown {
+  try {
+    const parsed: unknown = JSON.parse(part.input);
+    return parsed === null ? {} : parsed;
+  } catch {
+    return part.input;
+  }
 }
 
 /** 30 s, or `WORKBENCH_OPENCODE_START_TIMEOUT_MS` on a slow or loaded machine — as the API's own starts read it. */

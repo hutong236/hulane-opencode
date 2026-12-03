@@ -155,16 +155,28 @@ export function registerJobRoutes(app: FastifyInstance, database: () => Workbenc
     return detail;
   });
 
-  // The page's list: every run of every definition, newest first.
-  app.get<{ Querystring: { workItemId?: string } }>('/api/workflows/runs-list', async (request, reply) => {
-    const query = request.query as { workItemId?: string };
+  // The page's list: every run of every definition, newest first. Optional filters: by execution work item, or
+  // by the project the run's work item belongs to (what the /runs page's project filter needs).
+  app.get<{ Querystring: { workItemId?: string; projectId?: string } }>('/api/workflows/runs-list', async (request, reply) => {
+    const query = request.query as { workItemId?: string; projectId?: string };
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (query.workItemId !== undefined && UUID.test(query.workItemId)) {
+      clauses.push('r.work_item_id = ?');
+      params.push(query.workItemId);
+    }
+    if (query.projectId !== undefined && UUID.test(query.projectId)) {
+      clauses.push('w.project_id = ?');
+      params.push(query.projectId);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const rows = database().connection.prepare(`
       SELECT r.*, d.name AS definition_name, d.version AS definition_version
       FROM workflow_runs r JOIN workflow_definitions d ON d.id = r.definition_id
-      ${query.workItemId !== undefined && UUID.test(query.workItemId) ? 'WHERE r.work_item_id = ?' : ''}
+      JOIN work_items w ON w.id = r.work_item_id
+      ${where}
       ORDER BY r.created_at DESC, r.rowid DESC
-    `).all(...(query.workItemId !== undefined && UUID.test(query.workItemId) ? [query.workItemId] : [])) as
-      Array<Record<string, unknown>>;
+    `).all(...params) as Array<Record<string, unknown>>;
     return { runs: rows };
   });
 

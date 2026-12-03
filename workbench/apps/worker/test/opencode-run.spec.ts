@@ -72,7 +72,7 @@ function fixture(prefix: string): Fixture {
       else database.jobs.fail(job.id, owner, answer.outcome === 'failed' ? answer.error : '测试用例结束');
       return answer;
     },
-    dump: () => ['jobs', 'job_attempts', 'opencode_servers', 'opencode_sessions']
+    dump: () => ['jobs', 'job_attempts', 'opencode_servers', 'opencode_sessions', 'execution_events']
       .map(table => JSON.stringify(database.connection.prepare(`SELECT * FROM ${table}`).all()))
       .join('\n'),
     runningFakes: () => readdirSync(marks),
@@ -336,7 +336,7 @@ test('a lost lease stops the attempt; the next one re-verifies and opens its own
     } finally { f.dispose(); }
   });
 
-test('an enqueued opencode.run job runs the whole chain and leaves the schema at migration 11',
+test('an enqueued opencode.run job runs the whole chain and leaves the schema at migration 12',
   { timeout: 90_000 }, async (t) => {
     const f = fixture('wb-oc-run-queue-');
     try {
@@ -366,7 +366,7 @@ test('an enqueued opencode.run job runs the whole chain and leaves the schema at
         const migrations = (f.database.connection.prepare(
           'SELECT COUNT(*) AS count FROM schema_migrations',
         ).get() as { count: number }).count;
-        assert.equal(migrations, 11);
+        assert.equal(migrations, 12);
         assert.deepEqual(f.runningFakes(), []);
       } finally { await runtime.stop(); }
     } finally { f.dispose(); }
