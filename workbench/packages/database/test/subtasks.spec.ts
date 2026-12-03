@@ -203,6 +203,48 @@ test('queuing hands a confirmed task over; drafts never appear in the dispatchab
   } finally { f.dispose(); }
 });
 
+test('queue creates exactly one execution work item; repeats and stale queues never add a second row', () => {
+  const f = fixture('wb-subtasks-handoff-');
+  try {
+    const workItemCount = (): number => (f.database.connection.prepare(
+      'SELECT COUNT(*) AS n FROM work_items').get() as { n: number }).n;
+    const tasks = f.database.subtasks.draft(f.requirementId, f.versionId, [
+      draftOf(f.ids.cmdb, 1), draftOf(f.ids.automation, 2),
+    ], 'alice').subtasks;
+    // Drafting alone creates no execution work item.
+    assert.equal(workItemCount(), 0);
+    const confirmed = f.database.subtasks.dispatch(f.requirementId, f.versionId, 'handoff-key-001',
+      tasks.map(row => ({ subtaskId: row.id, expectedRevision: row.revision })), 'alice').subtasks;
+    // Confirmation alone creates none either — only the queue hands over.
+    assert.equal(workItemCount(), 0);
+
+    const queued = f.database.subtasks.queue(confirmed[0]!.id, confirmed[0]!.revision, 'alice');
+    const rows = f.database.connection.prepare(
+      'SELECT * FROM work_items').all() as Array<Record<string, any>>;
+    assert.equal(rows.length, 1, 'queue creates exactly one execution work item');
+    const row = rows[0]!;
+    assert.equal(row.project_id, f.ids.cmdb, 'project_id comes from the subtask');
+    assert.equal(row.requirement_version_id, f.versionId, 'requirement_version_id comes from the subtask');
+    assert.equal(row.external_key, confirmed[0]!.id, 'external_key is the subtask id, never a REQ-x number');
+    assert.equal(row.status, 'queued');
+    assert.equal(row.revision, 1);
+    const payload = JSON.parse(row.payload_json) as { subtask_id: string; title: string };
+    assert.equal(payload.subtask_id, confirmed[0]!.id);
+    assert.equal(payload.title, confirmed[0]!.title, 'payload carries the subtask title');
+    assert.ok(row.created_at && row.updated_at);
+
+    // Re-queuing the already-queued task and a stale-revision queue both conflict; the row count stands.
+    assert.throws(() => f.database.subtasks.queue(queued.id, queued.revision, 'alice'), SubtaskConflictError);
+    assert.throws(
+      () => f.database.subtasks.queue(confirmed[1]!.id, confirmed[1]!.revision - 1, 'alice'), SubtaskConflictError);
+    assert.equal(workItemCount(), 1, 'a repeated or stale queue never yields a second row');
+
+    // The second confirmed task queues to its own row when its revision matches.
+    f.database.subtasks.queue(confirmed[1]!.id, confirmed[1]!.revision, 'alice');
+    assert.equal(workItemCount(), 2);
+  } finally { f.dispose(); }
+});
+
 test('dependencies: ordering links, cycle refusal, and a depended-on task cannot be deleted', () => {
   const f = fixture('wb-subtasks-depend-');
   try {

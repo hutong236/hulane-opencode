@@ -28,6 +28,19 @@ function failure(reply: FastifyReply, error: unknown) {
   return reply.code(400).send({ error: 'Invalid job request' });
 }
 
+/** The payload's title, read defensively: a corrupt or titleless payload answers as an untitled row. */
+function titleOfWorkItem(payloadJson: unknown): string {
+  if (typeof payloadJson !== 'string') return '';
+  try {
+    const parsed: unknown = JSON.parse(payloadJson);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const title = (parsed as Record<string, unknown>).title;
+      if (typeof title === 'string') return title;
+    }
+  } catch { /* a payload that is not JSON reads as untitled; the row itself is still served */ }
+  return '';
+}
+
 /**
  * The job API of WB-012: enqueue (idempotent by key), read the queue and one job with its attempts, cancel,
  * and the workflow endpoints of WB-013. Nothing here runs anything — the standalone Worker claims from the
@@ -179,6 +192,40 @@ export function registerJobRoutes(
       ORDER BY r.created_at DESC, r.rowid DESC
     `).all(...params) as Array<Record<string, unknown>>;
     return { runs: rows };
+  });
+
+  // The execution work items a page can start a run on: the queued handovers of WB-008 plus anything else
+  // the scaffold stored. Optional projectId filter, capped at 200 rows — and never a repo_root or any other
+  // local path: this answer is for the browser, which has no business knowing where a repository lives.
+  app.get<{ Querystring: { projectId?: string } }>('/api/workflows/work-items', async (request, reply) => {
+    const query = request.query as { projectId?: string };
+    try {
+      const clauses: string[] = [];
+      const params: unknown[] = [];
+      if (query.projectId !== undefined) {
+        if (!UUID.test(query.projectId)) throw new Error('Invalid job request');
+        clauses.push('w.project_id = ?');
+        params.push(query.projectId);
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      const rows = database().connection.prepare(`
+        SELECT w.id, w.project_id, p.name AS project_name, w.status, w.payload_json, w.created_at
+        FROM work_items w JOIN projects p ON p.id = w.project_id
+        ${where}
+        ORDER BY w.created_at DESC, w.rowid DESC
+        LIMIT 200
+      `).all(...params) as Array<Record<string, unknown>>;
+      return {
+        workItems: rows.map(row => ({
+          id: row.id,
+          project_id: row.project_id,
+          project_name: row.project_name,
+          status: row.status,
+          title: titleOfWorkItem(row.payload_json),
+          created_at: row.created_at,
+        })),
+      };
+    } catch (error) { return failure(reply, error); }
   });
 
   // The built-in Hulane development template: get-or-create by its canonical bytes.

@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, Button, Card, Input, Space, Table, Tag, Typography } from 'antd';
+import { Alert, Button, Card, Input, Select, Space, Table, Tag, Typography } from 'antd';
 import {
-  ApiError, getHulaneTemplate, getWorkflowRun, listApprovals, listWorkflowRuns, startWorkflowRun,
-  submitApprovalDecision, type ApprovalRowView, type WorkflowRunRow, type WorkflowStepRow,
+  ApiError, getHulaneTemplate, getWorkflowRun, listApprovals, listExecutionWorkItems, listWorkflowRuns,
+  startWorkflowRun, submitApprovalDecision, type ApprovalRowView, type ExecutionWorkItemRow,
+  type WorkflowRunRow, type WorkflowStepRow,
 } from '../api/client';
 import { ConfirmAction } from './UiPrimitives';
 
@@ -42,6 +43,7 @@ interface RunSelection {
 export function WorkflowRunsPanel() {
   const [load, setLoad] = useState<LoadState>({ status: 'loading' });
   const [runs, setRuns] = useState<WorkflowRunRow[]>([]);
+  const [workItems, setWorkItems] = useState<ExecutionWorkItemRow[]>([]);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState('');
   const [selection, setSelection] = useState<RunSelection | null>(null);
@@ -71,6 +73,10 @@ export function WorkflowRunsPanel() {
     // The template definition is get-or-created once; the launcher uses its real id.
     getHulaneTemplate(controller.signal).then(template => {
       if (mounted.current && !controller.signal.aborted) setDefinitionId(template.id);
+    }).catch(() => undefined);
+    // The start-face selector's options: the queued handovers (and anything else stored), read once.
+    listExecutionWorkItems({}, controller.signal).then(items => {
+      if (mounted.current && !controller.signal.aborted) setWorkItems(items);
     }).catch(() => undefined);
     return () => controller.abort();
   }, [refresh]);
@@ -157,6 +163,22 @@ export function WorkflowRunsPanel() {
       {message && <Alert type="warning" showIcon message={message} />}
       <Space size="small" wrap aria-label="启动工作流">
         <InputWorkItem value={workItemId} onChange={setWorkItemId} />
+        {/* The selector offers the stored execution work items and fills the input above; the input and its
+            own aria-label are the acceptance surface real-workflow.spec.ts fills and stay untouched. */}
+        <Select
+          aria-label="选择执行工作项"
+          style={{ width: 300 }}
+          placeholder="选择执行工作项"
+          allowClear
+          showSearch
+          optionFilterProp="label"
+          value={workItems.some(item => item.id === workItemId) ? workItemId : undefined}
+          onChange={value => setWorkItemId(value ?? '')}
+          options={workItems.map(item => ({
+            value: item.id,
+            label: `${item.title || item.id}（${item.project_name}）`,
+          }))}
+        />
         <Button type="primary" aria-label="启动工作流运行" loading={busy === 'start'}
           disabled={workItemId.trim() === ''} onClick={() => void start()}>启动 Hulane 模板</Button>
       </Space>

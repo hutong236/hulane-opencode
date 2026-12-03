@@ -171,6 +171,63 @@ test('the echo helper enqueues the built-in kind a page can poll', async (t) => 
   } finally { await f.dispose(); }
 });
 
+test('the work-items list serves the start face: shape, filter, refusal, and no local path', async (t) => {
+  const f = fixture();
+  try {
+    // An empty table answers an empty list, not an error.
+    const empty = await f.call('GET', '/api/workflows/work-items');
+    assert.equal(empty.status, 200);
+    assert.deepEqual(empty.json(), { workItems: [] });
+
+    // A seeded row reads back with its project name and payload title.
+    const itemId = 'b1b1b1b1-0000-4000-8000-000000000001';
+    const otherId = 'b2b2b2b2-0000-4000-8000-000000000002';
+    const now = new Date().toISOString();
+    f.database.connection.prepare(`
+      INSERT INTO work_items(id, project_id, requirement_version_id, external_key, status, payload_json,
+        revision, created_at, updated_at)
+      VALUES (?, ?, ?, ?, 'queued', ?, 1, ?, ?)
+    `).run(itemId, f.cmdb.id, f.versionId, 'subtask-1',
+      JSON.stringify({ subtask_id: 'subtask-1', title: 'CMDB 资产模型扩容' }), now, now);
+    // A second project's row proves the filter; a titleless payload must not break the decode.
+    const second = f.database.projects.create({ slug: 'other', name: 'Other', repoRoot: '/tmp/other-root' });
+    f.database.connection.prepare(`
+      INSERT INTO work_items(id, project_id, requirement_version_id, external_key, status, payload_json,
+        revision, created_at, updated_at)
+      VALUES (?, ?, ?, ?, 'draft', '{}', 1, ?, ?)
+    `).run(otherId, second.id, f.versionId, 'subtask-2', now, now);
+
+    const listed = await f.call('GET', '/api/workflows/work-items');
+    assert.equal(listed.status, 200);
+    const items = listed.json().workItems as Array<Record<string, unknown>>;
+    assert.equal(items.length, 2);
+    const row = items.find(item => item.id === itemId)!;
+    assert.deepEqual(
+      [row.project_id, row.project_name, row.status, row.title],
+      [f.cmdb.id, 'CMDB', 'queued', 'CMDB 资产模型扩容'],
+    );
+    assert.equal(typeof row.created_at, 'string');
+    // The untitled row decodes to an empty title instead of failing the whole list.
+    assert.equal(items.find(item => item.id === otherId)!.title, '');
+
+    // projectId filters; a foreign project answers zero rows.
+    const filtered = await f.call('GET', `/api/workflows/work-items?projectId=${f.cmdb.id}`);
+    assert.deepEqual((filtered.json().workItems as Array<{ id: string }>).map(item => item.id), [itemId]);
+    const elsewhere = await f.call('GET', `/api/workflows/work-items?projectId=${second.id}`);
+    assert.deepEqual((elsewhere.json().workItems as Array<{ id: string }>).map(item => item.id), [otherId]);
+
+    // A malformed projectId is a 400 before any query runs.
+    const bad = await f.call('GET', '/api/workflows/work-items?projectId=not-a-uuid');
+    assert.equal(bad.status, 400);
+
+    // The answer never carries repo_root or any other local path.
+    const raw = JSON.stringify(listed.json());
+    assert.equal(raw.includes('repo_root'), false);
+    assert.equal(raw.includes('/tmp/'), false);
+    assert.equal(raw.includes('other-root'), false);
+  } finally { await f.dispose(); }
+});
+
 test('the workflow API: define, start a run, the advance rides the queue, the gate decides', async (t) => {
   const f = fixture();
   try {
