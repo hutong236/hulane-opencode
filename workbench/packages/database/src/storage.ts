@@ -13,6 +13,7 @@ import { ImpactAnalysisRepository } from './impact-analyses.js';
 import { SubtaskRepository } from './subtasks.js';
 import { WorkItemRepository } from './work-items.js';
 import { JobRepository } from './jobs.js';
+import { ExecutionEventRepository } from './execution-events.js';
 import { WorkflowRepository } from './workflows.js';
 import { OpenCodeSessionRepository } from './opencode-sessions.js';
 import { ProjectRepository } from './projects.js';
@@ -67,6 +68,7 @@ export class WorkbenchDatabase {
   readonly subtasks: SubtaskRepository;
   readonly workItems: WorkItemRepository;
   readonly jobs: JobRepository;
+  readonly executionEvents: ExecutionEventRepository;
   readonly workflows: WorkflowRepository;
 
   constructor(options: DatabaseOptions = {}) {
@@ -98,6 +100,7 @@ export class WorkbenchDatabase {
     this.subtasks = new SubtaskRepository(this.connection);
     this.workItems = new WorkItemRepository(this.connection);
     this.jobs = new JobRepository(this.connection, this.projects);
+    this.executionEvents = new ExecutionEventRepository(this.connection);
     this.workflows = new WorkflowRepository(this.connection);
   }
 

@@ -38,6 +38,12 @@ export {
 export { WorkItemRepository, WorkItemConflictError } from './work-items.js';
 export { JobRepository, JobConflictError } from './jobs.js';
 export type { JobRecord, JobState, JobAttemptRecord } from './jobs.js';
+export { ExecutionEventRepository } from './execution-events.js';
+export type {
+  ExecutionEventEnvelope, AppendRunEventInput, AppendJobEventInput,
+} from './execution-events.js';
+export { redactPayload, TRUNCATION_MARKER } from './redaction.js';
+export type { RedactOptions } from './redaction.js';
 export { WorkflowRepository, WorkflowDefinitionInvalidError, WorkflowStepConflictError } from './workflows.js';
 export type {
   WorkflowDefinitionRecord, WorkflowRunRecord, WorkflowStepRecord, WorkflowRunDetail,

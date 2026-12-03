@@ -503,6 +503,45 @@ ALTER TABLE workflow_steps ADD COLUMN error TEXT CHECK(error IS NULL OR length(e
 ALTER TABLE workflow_steps ADD COLUMN skip_reason TEXT CHECK(skip_reason IS NULL OR length(skip_reason) <= 500);
 `,
   },
+  {
+    version: 12,
+    name: 'execution_event_streams',
+    // WB-014: the execution event table becomes the one stream store. A stream is one run's walk or one job's
+    // attempt history; `seq` is allocated per stream under BEGIN IMMEDIATE, so it is strictly increasing and
+    // without gaps — the cursor an SSE reader resumes from. `job_id` opens the table to the standalone Worker's
+    // jobs (which have no run), `project_id` (backfilled from the run's work item on this very migration) is the
+    // catalog key the /runs page filters by. Every existing row moves over unchanged; nothing is rewritten.
+    sql: `
+CREATE TABLE execution_events_streams (
+  id TEXT PRIMARY KEY NOT NULL,
+  run_id TEXT REFERENCES workflow_runs(id) ON DELETE CASCADE,
+  step_id TEXT REFERENCES workflow_steps(id) ON DELETE SET NULL,
+  job_id TEXT REFERENCES jobs(id) ON DELETE CASCADE,
+  project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL CHECK(seq >= 1),
+  source TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+  occurred_at TEXT NOT NULL,
+  UNIQUE(run_id, seq),
+  CHECK(length(id) = 36),
+  CHECK(run_id IS NOT NULL OR job_id IS NOT NULL)
+);
+
+INSERT INTO execution_events_streams(id, run_id, step_id, job_id, project_id, seq, source, event_type, payload_json, occurred_at)
+  SELECT e.id, e.run_id, e.step_id, NULL, w.project_id, e.seq, e.source, e.event_type, e.payload_json, e.occurred_at
+  FROM execution_events e
+  LEFT JOIN workflow_runs r ON r.id = e.run_id
+  LEFT JOIN work_items w ON w.id = r.work_item_id;
+
+DROP TABLE execution_events;
+ALTER TABLE execution_events_streams RENAME TO execution_events;
+
+CREATE INDEX ix_events_run_seq ON execution_events(run_id, seq);
+CREATE UNIQUE INDEX ux_events_job_seq ON execution_events(job_id, seq) WHERE job_id IS NOT NULL AND run_id IS NULL;
+CREATE INDEX ix_events_project_time ON execution_events(project_id, occurred_at);
+`,
+  },
 ] as const;
 
 export const EXPECTED_TABLES = [
