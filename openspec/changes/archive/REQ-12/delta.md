@@ -1,0 +1,58 @@
+# REQ-12 Delta:workbench-opencode-executor 能力(ADDED 快照)
+
+<!-- 本文件是 WB-012 CP3a 规划期起草、Gate A 批准(Issue #90 评论 7364072594)并经 Coder 按实读代码
+     校准的 delta 快照(决策史归档)。主规格已随实现智能合并至
+     openspec/specs/workbench-opencode-executor/spec.md。
+     归档目录落位 REQ-12:方案原文给定的 REQ-5 已被既有归档
+     (hulane-release-workflow V3.7.0 决策史)占用,目录名全局唯一,不覆盖既有决策史;详见 decisions.md D1。 -->
+
+## ADDED Requirements
+
+### Requirement: 真实执行作业由独立 Worker 驱动真实 OpenCode 会话
+
+系统 SHALL 让 `opencode.run` 作业由独立 Worker 进程经既有租约队列领取执行:每次尝试在项目注册的
+repo_root 启动受管 OpenCode 服务(二进制来自 Worker 自身环境,绝不来自作业),核验已验证只读 Agent
+后创建会话并切换到该 Agent(读回核验,未证明只读的会话一个提示词都不发送),将 payload 的
+instruction(1–20000 字符;title 至多 500;timeoutMs 缺省 120000、界 1000–1800000)作为提示词发送,并
+轮询至 idle 之后的 assistant 回答;作业 result 记录 sessionId、回答文本与时长,会话由带租约守卫的
+markSession 写入 `jobs.opencode_session_id` 并记入 `opencode_sessions`;尝试结束(无论成败)须中止会话
+并停止该次启动的服务。
+
+#### Scenario: 作业执行成功落会话与结果
+
+- WHEN Worker 领取合法 opencode.run 作业并驱动会话完成
+- THEN 作业 succeeded,result 含 sessionId 与回答文本,opencode_sessions 有该会话行,jobs.opencode_session_id 已填,该次启动的服务已停止
+
+#### Scenario: 只读不证明则不给提示词
+
+- WHEN 受管服务或其会话未能证明运行已验证的只读 Agent
+- THEN 作业以人可读原因失败,不创建会话或不发送任何提示词,该次服务不留后台进程
+
+### Requirement: 执行服务由 Worker 自持且密码不留痕
+
+系统 SHALL 由 Worker 为每次尝试自持受管服务(每作业启动、结束即停),服务密码只存在于 Worker 进程
+内存:不得写入作业 result/error/payload、数据库任何表或任何对外响应;失败 error 只是人可读原因,
+不携带服务输出原文或密码。
+
+#### Scenario: 服务密码零落库零出站
+
+- WHEN 服务进程把自建密码打印到其标准输出(真实 CLI 自建密码时的行为)且作业正常完成
+- THEN 数据库(jobs、job_attempts、opencode_servers、opencode_sessions)与全部 API 响应中检索不到该密码串
+
+#### Scenario: 失败原因人可读且不含服务输出原文
+
+- WHEN 一次尝试在启动或会话阶段失败
+- THEN error 为带 opencode.run 前缀的人可读原因,不含服务密码与服务输出原文
+
+### Requirement: 重试重新核验外部事实
+
+系统 SHALL 在每次尝试开始时重新核验全部外部事实(payload、项目存在、他方持有的运行中服务),不
+假设上次尝试的结论:同一项目已有另一存活进程持有的运行中服务时,尝试以人可读原因失败且不改动
+对方记录(按既有尝试预算退避重试,每次尝试重新核验,预算耗尽终结 failed);作业租约失守后,新尝试
+重新走完整核验并开启自己的新服务与新会话,
+markSession 仅租约所有者可写。
+
+#### Scenario: 失租回收后新尝试自开新会话
+
+- WHEN 一次尝试的租约失守并被回收,作业被再次领取
+- THEN 新尝试重新核验项目与服务冲突,启动自己的服务并开启自己的会话,markSession 以新租约所有者改写 jobs.opencode_session_id,审计含 lease_expired 与新尝试的结果行

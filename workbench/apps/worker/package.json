@@ -9,7 +9,8 @@
     "test": "tsx --test test/*.spec.ts"
   },
   "dependencies": {
-    "@hulane/workbench-database": "0.1.0-dev"
+    "@hulane/workbench-database": "0.1.0-dev",
+    "@hulane/workbench-opencode-adapter": "0.1.0-dev"
   },
   "exports": {
     ".": {
