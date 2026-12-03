@@ -542,6 +542,47 @@ CREATE UNIQUE INDEX ux_events_job_seq ON execution_events(job_id, seq) WHERE job
 CREATE INDEX ix_events_project_time ON execution_events(project_id, occurred_at);
 `,
   },
+  {
+    version: 13,
+    name: 'approval_center',
+    // WB-015: the human approval center. Every approvals row learns where it came from (`source`: the workflow
+    // engine writes `web`, rows older than this migration read the `legacy` default and never expire, hulane
+    // tickets stay read-only in their own store and never become rows here), what kind of gate it guards, and
+    // the scope it was frozen to: the repository/branch/PR head the decision would act on and the run's frozen
+    // checksum — a decision is only valid while the run still matches what was frozen when the gate asked. A
+    // verified decision (hulane-control's GitHub-comment check, never a bare actor string) lands `verified_by`
+    // plus the receipt bytes in `verification_json`, with the audit event's `seq` beside it. `expires_at` opens
+    // the requested rows to the reaper; the partial index is the scan the reaper runs.
+    sql: `
+ALTER TABLE approvals ADD COLUMN source TEXT NOT NULL DEFAULT 'legacy'
+  CHECK(source IN ('web','legacy','ticket','mcp'));
+ALTER TABLE approvals ADD COLUMN gate_kind TEXT
+  CHECK(gate_kind IS NULL OR length(gate_kind) BETWEEN 1 AND 100);
+ALTER TABLE approvals ADD COLUMN target_repository TEXT
+  CHECK(target_repository IS NULL OR length(target_repository) BETWEEN 3 AND 300);
+ALTER TABLE approvals ADD COLUMN target_branch TEXT
+  CHECK(target_branch IS NULL OR length(target_branch) BETWEEN 1 AND 300);
+ALTER TABLE approvals ADD COLUMN target_pr_sha TEXT
+  CHECK(target_pr_sha IS NULL OR length(target_pr_sha) = 40);
+ALTER TABLE approvals ADD COLUMN bound_frozen_sha256 TEXT
+  CHECK(bound_frozen_sha256 IS NULL OR length(bound_frozen_sha256) = 64);
+ALTER TABLE approvals ADD COLUMN external_work_item_id TEXT
+  CHECK(external_work_item_id IS NULL OR (length(external_work_item_id) BETWEEN 2 AND 100
+    AND (external_work_item_id GLOB 'REQ-*' OR external_work_item_id GLOB 'BUG-*')));
+ALTER TABLE approvals ADD COLUMN external_issue_number INTEGER
+  CHECK(external_issue_number IS NULL OR external_issue_number >= 1);
+ALTER TABLE approvals ADD COLUMN evidence_event_seq INTEGER
+  CHECK(evidence_event_seq IS NULL OR evidence_event_seq >= 1);
+ALTER TABLE approvals ADD COLUMN verified_by TEXT
+  CHECK(verified_by IS NULL OR length(verified_by) BETWEEN 1 AND 100);
+ALTER TABLE approvals ADD COLUMN verification_json TEXT
+  CHECK(verification_json IS NULL OR json_valid(verification_json));
+ALTER TABLE approvals ADD COLUMN expires_at TEXT
+  CHECK(expires_at IS NULL OR expires_at GLOB '????-??-??T??:??:??.???*');
+
+CREATE INDEX ix_approvals_open ON approvals(decision, expires_at) WHERE decision = 'requested';
+`,
+  },
 ] as const;
 
 export const EXPECTED_TABLES = [

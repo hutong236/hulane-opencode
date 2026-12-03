@@ -73,6 +73,76 @@ export class WorkflowDefinitionInvalidError extends Error {
   }
 }
 
+/**
+ * The run's frozen checksum no longer matches what the approval bound when the gate asked: the approval is
+ * revoked with the reason recorded and the decision never lands — reload the world, never force.
+ */
+export class ApprovalScopeDriftError extends Error {
+  constructor(message = '审批范围已漂移：运行冻结摘要与审批绑定不一致，审批已作废') {
+    super(message);
+    this.name = 'ApprovalScopeDriftError';
+  }
+}
+
+export type ApprovalDecision = 'requested' | 'approved' | 'rejected' | 'revoked';
+export type ApprovalSource = 'web' | 'legacy' | 'ticket' | 'mcp';
+
+/**
+ * The verified receipt a gate decision carries, as the hulane-control exchange produced it: `verified` is the
+ * receipt's own claim of a completed verification, `proof` is the exact approval text the GitHub comment had to
+ * match. The workbench never accepts a bare actor string in its place — the repository refuses any decision
+ * whose receipt is missing `verified`, whose `proof` does not match the approval-text shape, or whose origin is
+ * not the hulane MCP channel.
+ */
+export interface GateVerificationReceipt {
+  verified: true;
+  /** The hulane event the channel exchanged: `approve_requirement` for an approval, `reject` for a refusal. */
+  event: string;
+  /** The GitHub login the hulane side checked (its `human:<login>` actor, stripped of the prefix). */
+  actor: string;
+  issue_number: number | null;
+  proof: string | null;
+  source: 'hulane_mcp';
+  /** A human-readable line about what the channel actually did, stored with the receipt and audited. */
+  summary: string;
+}
+
+export interface ApprovalRecord {
+  id: string;
+  run_id: string;
+  step_id: string | null;
+  decision: ApprovalDecision;
+  actor: string;
+  reason: string | null;
+  evidence_sha: string | null;
+  created_at: string;
+  source: ApprovalSource;
+  gate_kind: string | null;
+  target_repository: string | null;
+  target_branch: string | null;
+  target_pr_sha: string | null;
+  /** The run's frozen checksum at the moment the gate asked: the scope the decision is bound to. */
+  bound_frozen_sha256: string | null;
+  /** The hulane work item the decision verifies against, once the submit channel learned it. */
+  external_work_item_id: string | null;
+  external_issue_number: number | null;
+  /** The audit event's seq the decision produced — the anchor a reader replays from. */
+  evidence_event_seq: number | null;
+  verified_by: string | null;
+  verification: Record<string, unknown> | null;
+  expires_at: string | null;
+}
+
+/** How long a fresh requested approval stays decidable. The reaper scans the ones past this. */
+export const DEFAULT_APPROVAL_EXPIRES_MS = 24 * 60 * 60 * 1000;
+
+/** The proof text shape hulane's human approval requires — the receipt must carry exactly this. */
+export const APPROVAL_PROOF_PATTERN = /^HULANE_APPROVAL [a-z_]+ \S+ revision=[0-9]+$/;
+
+interface ApprovalRow extends Omit<ApprovalRecord, 'verification'> {
+  verification_json: string | null;
+}
+
 interface DefinitionRow extends WorkflowDefinitionRecord {}
 interface RunRow extends WorkflowRunRecord {}
 interface StepRow extends Omit<WorkflowStepRecord, 'depends_on' | 'payload' | 'output'> {
@@ -334,12 +404,23 @@ export class WorkflowRepository {
   /**
    * A gate step asks for a person: the step pauses at `waiting_approval` and the decision is recorded in
    * `approvals`. The person approves or rejects; approve resumes the step to running (the engine re-enters it),
-   * a rejection fails it — the run stops, successors stay pending.
+   * a rejection fails it — the run stops, successors stay pending. The request freezes the decision's scope:
+   * the run's frozen checksum, the target repository/branch the run belongs to, and the window the reaper
+   * harvests at (`expiresAt`, default one day; `null` means never expiring).
    */
-  requestGateApproval(runId: string, stepKey: string): { step: WorkflowStepRecord; approvalId: string } {
+  requestGateApproval(runId: string, stepKey: string, options: { expiresAt?: string | null } = {}):
+    { step: WorkflowStepRecord; approvalId: string } {
     const step = this.step(runId, stepKey);
     if (step.status !== 'running') throw new WorkflowStepConflictError('Only a running gate can ask for approval');
+    const run = this.findRun(runId)!;
+    if (options.expiresAt !== undefined && options.expiresAt !== null &&
+        !approvalsTimestamp(options.expiresAt)) {
+      throw new Error('expiresAt must be an ISO timestamp or null');
+    }
     const now = new Date().toISOString();
+    const expiresAt = options.expiresAt !== undefined
+      ? options.expiresAt
+      : new Date(Date.now() + DEFAULT_APPROVAL_EXPIRES_MS).toISOString();
     const approvalId = randomUUID();
     const changed = this.db.transaction((): boolean => {
       const paused = this.db.prepare(`
@@ -350,8 +431,15 @@ export class WorkflowRepository {
         UPDATE workflow_runs SET status = 'waiting_approval' WHERE id = ?
       `).run(runId);
       this.db.prepare(`
-        INSERT INTO approvals(id, run_id, step_id, decision, actor, created_at) VALUES (?, ?, ?, 'requested', ?, ?)
-      `).run(approvalId, runId, step.id, 'engine', now);
+        INSERT INTO approvals(
+          id, run_id, step_id, decision, actor, created_at,
+          source, gate_kind, target_repository, target_branch, bound_frozen_sha256, expires_at
+        ) VALUES (?, ?, ?, 'requested', ?, ?, 'web', ?, ?, ?, ?, ?)
+      `).run(
+        approvalId, runId, step.id, 'engine', now,
+        gateKindOf(step), targetRepositoryOf(this.db, run.work_item_id), targetBranchOf(this.db, run.work_item_id),
+        run.frozen_sha256, expiresAt,
+      );
       this.appendEvent(runId, step.id, 'engine', 'gate_requested', { key: stepKey }, now);
       return true;
     }).immediate();
@@ -359,28 +447,209 @@ export class WorkflowRepository {
     return { step: this.step(runId, stepKey), approvalId };
   }
 
-  /** The person's decision on a gate: approve resumes the step; reject fails it and stops the run. */
-  decideGateApproval(runId: string, stepKey: string, decision: 'approved' | 'rejected', actor: string): WorkflowStepRecord {
-    if (typeof actor !== 'string' || !actor.trim() || actor.length > 100) throw new Error('Invalid actor');
+  /** One approval row, by its id. */
+  findApproval(approvalId: string): ApprovalRecord | null {
+    const row = this.db.prepare('SELECT * FROM approvals WHERE id = ?').get(approvalId) as
+      ApprovalRow | undefined;
+    return row === undefined ? null : approvalOf(row);
+  }
+
+  /**
+   * Binds the hulane work item a decision verifies against, once the submit channel has read it live: the
+   * binding and the item's Issue number land on the row, the audit says who learned it and when. A row that
+   * already carries a binding never re-binds — the first verified read wins, a different id is a conflict.
+   */
+  bindExternalItem(approvalId: string, itemId: string, issueNumber: number | null): ApprovalRecord {
+    if (!/^((REQ|BUG)-[A-Za-z0-9._-]{1,100})$/.test(itemId)) {
+      throw new Error('A hulane work item id looks like REQ-… or BUG-…');
+    }
+    const row = this.db.prepare('SELECT * FROM approvals WHERE id = ?').get(approvalId) as
+      ApprovalRow | undefined;
+    if (row === undefined) throw new Error('Approval not found');
+    if (row.external_work_item_id !== null && row.external_work_item_id !== itemId) {
+      throw new WorkflowStepConflictError(
+        `This approval is already bound to ${row.external_work_item_id}; a different item cannot replace it`);
+    }
+    const changed = this.db.prepare(`
+      UPDATE approvals SET external_work_item_id = ?, external_issue_number = COALESCE(?, external_issue_number)
+      WHERE id = ? AND external_work_item_id IS NULL
+    `).run(itemId, issueNumber, approvalId).changes === 1;
+    if (!changed) return this.findApproval(approvalId)!; // already bound to the same id: replay is a no-op
+    this.appendEvent(row.run_id, row.step_id, 'engine', 'approval_item_bound',
+      { approval: approvalId, item: itemId, issue_number: issueNumber }, new Date().toISOString());
+    return this.findApproval(approvalId)!;
+  }
+
+  /**
+   * The approval queue: one page of rows, newest first, filtered by decision/source/run or by the project the
+   * run's work item belongs to (the /approvals page's project filter).
+   */
+  listApprovals(filter: {
+    decision?: ApprovalDecision; source?: ApprovalSource; runId?: string; projectId?: string;
+    page?: number; pageSize?: number;
+  } = {}): { approvals: ApprovalRecord[]; total: number; page: number; pageSize: number } {
+    const page = filter.page ?? 1;
+    const pageSize = filter.pageSize ?? 50;
+    if (!Number.isSafeInteger(page) || page < 1) throw new Error('page is a whole number >= 1');
+    if (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 200) {
+      throw new Error('pageSize is a whole number between 1 and 200');
+    }
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (filter.decision !== undefined) { clauses.push('a.decision = ?'); params.push(filter.decision); }
+    if (filter.source !== undefined) { clauses.push('a.source = ?'); params.push(filter.source); }
+    if (filter.runId !== undefined) { clauses.push('a.run_id = ?'); params.push(filter.runId); }
+    if (filter.projectId !== undefined) { clauses.push('w.project_id = ?'); params.push(filter.projectId); }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const total = (this.db.prepare(`
+      SELECT COUNT(*) AS n FROM approvals a
+      LEFT JOIN workflow_runs r ON r.id = a.run_id
+      LEFT JOIN work_items w ON w.id = r.work_item_id
+      ${where}
+    `).get(...params) as { n: number }).n;
+    const rows = this.db.prepare(`
+      SELECT a.* FROM approvals a
+      LEFT JOIN workflow_runs r ON r.id = a.run_id
+      LEFT JOIN work_items w ON w.id = r.work_item_id
+      ${where}
+      ORDER BY a.created_at DESC, a.rowid DESC
+      LIMIT ? OFFSET ?
+    `).all(...params, pageSize, (page - 1) * pageSize) as ApprovalRow[];
+    return { approvals: rows.map(approvalOf), total, page, pageSize };
+  }
+
+  /**
+   * The requested approvals whose window has closed: decision `requested`, past `expires_at`, and not legacy —
+   * legacy rows (everything recorded before the approval center) never expire.
+   */
+  expiredRequestedApprovals(now = new Date()): ApprovalRecord[] {
+    const at = now.toISOString();
+    return (this.db.prepare(`
+      SELECT * FROM approvals
+      WHERE decision = 'requested' AND source != 'legacy'
+        AND expires_at IS NOT NULL AND expires_at < ?
+      ORDER BY expires_at ASC, rowid ASC
+    `).all(at) as ApprovalRow[]).map(approvalOf);
+  }
+
+  /**
+   * Revokes one requested approval with the reason recorded (the reaper's timeout, a person's scope-drift
+   * verdict): the row leaves the queue and the audit says why. Anything but a requested row is a conflict.
+   */
+  revokeApproval(approvalId: string, reason: string): ApprovalRecord {
+    if (typeof reason !== 'string' || !reason.trim() || reason.length > 500) {
+      throw new Error('A revocation reason is 1–500 characters');
+    }
+    const row = this.db.prepare('SELECT * FROM approvals WHERE id = ?').get(approvalId) as
+      ApprovalRow | undefined;
+    if (row === undefined) throw new Error('Approval not found');
+    const now = new Date().toISOString();
+    const changed = this.db.transaction((): boolean => {
+      const revoked = this.db.prepare(`
+        UPDATE approvals SET decision = 'revoked', reason = ? WHERE id = ? AND decision = 'requested'
+      `).run(reason, approvalId).changes === 1;
+      if (!revoked) return false;
+      this.appendEvent(row.run_id, row.step_id, 'engine', 'approval_revoked',
+        { approval: approvalId, reason }, now);
+      return true;
+    }).immediate();
+    if (!changed) throw new WorkflowStepConflictError('Only a requested approval can be revoked');
+    return this.findApproval(approvalId)!;
+  }
+
+  /**
+   * The reaper's harvest: every expired requested approval revokes with the reason 审批超时, its gate step
+   * fails with the same error, its run settles failed — the successors never walk past an expired gate — and
+   * the audit records each of the three transitions. One transaction per approval: a failure on one never
+   * stops the others.
+   */
+  reapExpiredApprovals(now = new Date()): ApprovalRecord[] {
+    const harvested: ApprovalRecord[] = [];
+    for (const approval of this.expiredRequestedApprovals(now)) {
+      const at = now.toISOString();
+      const changed = this.db.transaction((): boolean => {
+        const revoked = this.db.prepare(`
+          UPDATE approvals SET decision = 'revoked', reason = '审批超时'
+          WHERE id = ? AND decision = 'requested'
+        `).run(approval.id).changes === 1;
+        if (!revoked) return false;
+        if (approval.step_id !== null) {
+          this.db.prepare(`
+            UPDATE workflow_steps SET status = 'failed', error = '审批超时', finished_at = ?
+            WHERE id = ? AND status = 'waiting_approval'
+          `).run(at, approval.step_id);
+        }
+        this.db.prepare(`
+          UPDATE workflow_runs SET status = 'failed', finished_at = ?
+          WHERE id = ? AND status = 'waiting_approval'
+        `).run(at, approval.run_id);
+        this.appendEvent(approval.run_id, approval.step_id, 'engine', 'approval_expired',
+          { approval: approval.id, reason: '审批超时', expires_at: approval.expires_at }, at);
+        return true;
+      }).immediate();
+      if (changed) harvested.push(this.findApproval(approval.id)!);
+    }
+    return harvested;
+  }
+
+  /**
+   * The person's decision on a gate — only through a verified receipt: approve resumes the step; reject fails
+   * it and stops the run. The receipt is the hulane-control exchange's outcome, never a bare actor string:
+   * the repository refuses any decision whose receipt is missing `verified`, is not from the hulane MCP
+   * channel, or whose `proof` does not match the approval-text shape an approval requires. Before the decision
+   * lands, the run's current frozen checksum is re-read against what the approval bound — a mismatch revokes
+   * the approval with the reason recorded and refuses the decision.
+   */
+  decideGateApproval(
+    runId: string, stepKey: string, decision: 'approved' | 'rejected', receipt: GateVerificationReceipt,
+  ): WorkflowStepRecord {
+    assertValidReceipt(decision, receipt);
     const step = this.step(runId, stepKey);
     if (step.status !== 'waiting_approval') {
       throw new WorkflowStepConflictError('Only a step waiting for approval can be decided');
     }
     const now = new Date().toISOString();
-    const changed = this.db.transaction((): boolean => {
+    const outcome: 'ok' | 'drift' | 'no_open' = this.db.transaction((): 'ok' | 'drift' | 'no_open' => {
       const open = this.db.prepare(`
-        SELECT id FROM approvals WHERE run_id = ? AND step_id = ? AND decision = 'requested'
-      `).get(runId, step.id) as { id: string } | undefined;
-      if (open === undefined) return false;
-      this.db.prepare('UPDATE approvals SET decision = ?, actor = ? WHERE id = ?')
-        .run(decision, actor, open.id);
+        SELECT * FROM approvals WHERE run_id = ? AND step_id = ? AND decision = 'requested'
+      `).get(runId, step.id) as ApprovalRow | undefined;
+      if (open === undefined) return 'no_open';
+      // Scope binding: the run must still be the run the gate froze. A drifted approval revokes in place.
+      if (open.bound_frozen_sha256 !== null) {
+        const current = (this.db.prepare('SELECT frozen_sha256 FROM workflow_runs WHERE id = ?')
+          .get(runId) as { frozen_sha256: string | null }).frozen_sha256;
+        if (current !== open.bound_frozen_sha256) {
+          this.db.prepare(`
+            UPDATE approvals SET decision = 'revoked', reason = '范围漂移：运行冻结摘要与审批绑定不一致'
+            WHERE id = ?
+          `).run(open.id);
+          this.appendEvent(runId, step.id, 'engine', 'approval_revoked', {
+            approval: open.id, reason: '范围漂移：运行冻结摘要与审批绑定不一致',
+            bound: open.bound_frozen_sha256, current,
+          }, now);
+          return 'drift';
+        }
+      }
+      const eventSeq = this.appendEvent(runId, step.id, 'human',
+        decision === 'approved' ? 'gate_approved' : 'gate_rejected',
+        {
+          key: stepKey, actor: receipt.actor,
+          receipt: { event: receipt.event, actor: receipt.actor, proof: receipt.proof, summary: receipt.summary },
+        }, now);
+      this.db.prepare(`
+        UPDATE approvals SET decision = ?, actor = ?, verified_by = ?, verification_json = ?,
+          evidence_event_seq = ?, external_issue_number = COALESCE(?, external_issue_number)
+        WHERE id = ?
+      `).run(
+        decision, receipt.actor, receipt.actor, JSON.stringify(receipt), eventSeq,
+        receipt.issue_number, open.id,
+      );
       if (decision === 'approved') {
         // The person's approval IS the gate's work: the step completes, the run resumes.
         this.db.prepare(`
           UPDATE workflow_steps SET status = 'succeeded', finished_at = ? WHERE id = ?
         `).run(now, step.id);
         this.db.prepare("UPDATE workflow_runs SET status = 'running' WHERE id = ?").run(runId);
-        this.appendEvent(runId, step.id, 'human', 'gate_approved', { key: stepKey, actor }, now);
       } else {
         this.db.prepare(`
           UPDATE workflow_steps SET status = 'failed', error = '审批拒绝', finished_at = ? WHERE id = ?
@@ -388,11 +657,11 @@ export class WorkflowRepository {
         this.db.prepare(`
           UPDATE workflow_runs SET status = 'failed', finished_at = ? WHERE id = ?
         `).run(now, runId);
-        this.appendEvent(runId, step.id, 'human', 'gate_rejected', { key: stepKey, actor }, now);
       }
-      return true;
+      return 'ok';
     }).immediate();
-    if (!changed) throw new WorkflowStepConflictError();
+    if (outcome === 'drift') throw new ApprovalScopeDriftError();
+    if (outcome === 'no_open') throw new WorkflowStepConflictError();
     return this.step(runId, stepKey);
   }
 
@@ -440,4 +709,85 @@ export class WorkflowRepository {
     return seq;
   }
 
+}
+
+function approvalOf(row: ApprovalRow): ApprovalRecord {
+  let verification: Record<string, unknown> | null = null;
+  if (row.verification_json !== null) {
+    try {
+      const parsed: unknown = JSON.parse(row.verification_json);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        verification = parsed as Record<string, unknown>;
+      }
+    } catch { /* as everywhere: a corrupted payload reads as null, the row itself is still served */ }
+  }
+  const { verification_json, ...rest } = row;
+  return { ...rest, verification };
+}
+
+/**
+ * The receipt check every gate decision passes before the repository writes anything: a receipt is an object
+ * from the hulane MCP channel, `verified` true, a named event, an actor a GitHub login names, and — for an
+ * approval — the proof text in exactly the shape hulane's comment check requires. A fabricated or malformed
+ * receipt is refused here, at the only door the approvals table has.
+ */
+function assertValidReceipt(decision: 'approved' | 'rejected', receipt: GateVerificationReceipt): void {
+  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) {
+    throw new Error('无效核验回执：缺少回执对象');
+  }
+  const row = receipt as unknown as Record<string, unknown>;
+  if (row.source !== 'hulane_mcp') throw new Error('无效核验回执：回执必须来自 hulane-control 核验通道');
+  if (row.verified !== true) throw new Error('无效核验回执：回执未标记 verified');
+  if (typeof row.event !== 'string' || !row.event.trim() || row.event.length > 100) {
+    throw new Error('无效核验回执：缺少核验事件');
+  }
+  if (decision === 'approved' && row.event !== 'approve_requirement') {
+    throw new Error('无效核验回执：批准决策的核验事件必须是 approve_requirement');
+  }
+  if (typeof row.actor !== 'string' || !row.actor.trim() || row.actor.length > 100) {
+    throw new Error('无效核验回执：缺少核验登录名');
+  }
+  const issue = row.issue_number;
+  const issueOk = issue === null ||
+    (typeof issue === 'number' && Number.isSafeInteger(issue) && issue >= 1);
+  if (!issueOk) throw new Error('无效核验回执：Issue 号不合法');
+  const proofOk = row.proof === null ||
+    (typeof row.proof === 'string' && APPROVAL_PROOF_PATTERN.test(row.proof));
+  if (!proofOk) throw new Error('无效核验回执：proof 与审批证明文本形状不匹配');
+  if (decision === 'approved' && typeof row.proof !== 'string') {
+    throw new Error('无效核验回执：批准决策必须携带已核验的 proof');
+  }
+  if (typeof row.summary !== 'string' || row.summary.length > 2000) {
+    throw new Error('无效核验回执：缺少回执摘要');
+  }
+}
+
+/** The gate kind the step's payload names, or the plain `approval` the template writes. */
+function gateKindOf(step: WorkflowStepRecord): string | null {
+  const kind = (step.payload as { gate_kind?: unknown }).gate_kind;
+  return typeof kind === 'string' && kind.trim() && kind.length <= 100 ? kind : null;
+}
+
+/** The registered target repository of the run's project: its origin URL, or its local root as a fallback. */
+function targetRepositoryOf(db: Sqlite.Database, workItemId: string): string | null {
+  const row = db.prepare(`
+    SELECT p.remote_url AS remote, p.repo_root AS root FROM work_items w
+    JOIN projects p ON p.id = w.project_id WHERE w.id = ?
+  `).get(workItemId) as { remote: string | null; root: string } | undefined;
+  if (row === undefined) return null;
+  return row.remote ?? row.root;
+}
+
+/** The registered default branch of the run's project. */
+function targetBranchOf(db: Sqlite.Database, workItemId: string): string | null {
+  const row = db.prepare(`
+    SELECT p.default_branch AS branch FROM work_items w
+    JOIN projects p ON p.id = w.project_id WHERE w.id = ?
+  `).get(workItemId) as { branch: string | null } | undefined;
+  return row?.branch ?? null;
+}
+
+/** The timestamp shape the `expires_at` CHECK allows, applied before a write too. */
+function approvalsTimestamp(value: string): boolean {
+  return /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})/.test(value);
 }

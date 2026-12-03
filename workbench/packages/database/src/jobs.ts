@@ -86,6 +86,10 @@ function backoffDelayMs(attempt: number): number {
   return Math.min(BASE_BACKOFF_MS * 2 ** (attempt - 1), MAX_BACKOFF_MS);
 }
 
+function dueTimestamp(value: string): boolean {
+  return /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})/.test(value);
+}
+
 /**
  * The durable job queue of WB-012: jobs survive the API process, the page and the worker, and are claimed
  * transactionally under a lease. The per-project mutex is enforced at claim time — a project never has two jobs
@@ -106,6 +110,8 @@ export class JobRepository {
     kind: string; projectId: string; idempotencyKey: string;
     payload?: Record<string, unknown>; maxAttempts?: number;
     opencodeSessionId?: string | null; workflowRunId?: string | null;
+    /** When the job first becomes due (a scheduled job's future round); absent or past means due now. */
+    nextRunAt?: string | null;
   }): { job: JobRecord; created: boolean } {
     if (typeof input.kind !== 'string' || !input.kind.trim() || input.kind.length > 100) {
       throw new Error('A job kind is 1–100 characters');
@@ -126,16 +132,19 @@ export class JobRepository {
         !/^ses_[A-Za-z0-9]+$/.test(input.opencodeSessionId)) {
       throw new Error('An OpenCode session id looks like ses_…');
     }
+    if (input.nextRunAt !== undefined && input.nextRunAt !== null && !dueTimestamp(input.nextRunAt)) {
+      throw new Error('nextRunAt must be an ISO timestamp or null');
+    }
     const now = new Date().toISOString();
     const id = randomUUID();
     this.db.prepare(`
       INSERT INTO jobs(
         id, kind, project_id, opencode_session_id, workflow_run_id, idempotency_key,
-        payload_json, max_attempts, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        payload_json, max_attempts, next_run_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id, input.kind, input.projectId, input.opencodeSessionId ?? null, input.workflowRunId ?? null,
-      input.idempotencyKey, JSON.stringify(input.payload ?? {}), maxAttempts, now, now,
+      input.idempotencyKey, JSON.stringify(input.payload ?? {}), maxAttempts, input.nextRunAt ?? null, now, now,
     );
     return { job: this.find(id)!, created: true };
   }
