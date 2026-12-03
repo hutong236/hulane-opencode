@@ -124,9 +124,19 @@ export class WorkerRuntime {
 
   private async workOne(job: JobRecord): Promise<void> {
     const handler = this.handlers.get(job.kind);
+    const started = Date.now();
+    this.emitJobEvent(job, 'job_claimed', {
+      project_id: job.project_id, project_slug: job.project_slug, kind: job.kind,
+      attempt: job.attempt_count, worker: this.workerId, reason: '作业已被 Worker 认领',
+    });
     if (handler === undefined) {
       // Nobody registered for this kind: the job fails with a reason a person can act on.
-      this.database().jobs.fail(job.id, this.workerId, `No handler registered for ${job.kind}`);
+      const reason = `No handler registered for ${job.kind}`;
+      this.database().jobs.fail(job.id, this.workerId, reason);
+      this.emitJobEvent(job, 'job_failed', {
+        project_id: job.project_id, attempt: job.attempt_count, duration_ms: Date.now() - started,
+        error: reason, reason: '作业失败：没有已注册的处理器',
+      });
       return;
     }
     // The heartbeat renews the lease while the handler works; a lost lease aborts the handler.
@@ -147,18 +157,51 @@ export class WorkerRuntime {
       if (leaseLost) return; // the job is no longer ours; whatever we did, the new owner re-verifies
       if (answer.outcome === 'succeeded') {
         this.database().jobs.complete(job.id, this.workerId, answer.result);
+        this.emitJobEvent(job, 'job_succeeded', {
+          project_id: job.project_id, attempt: job.attempt_count,
+          duration_ms: Date.now() - started, reason: '作业执行成功',
+        });
       } else if (answer.outcome === 'failed') {
-        this.database().jobs.fail(job.id, this.workerId, answer.error);
+        const settled = this.database().jobs.fail(job.id, this.workerId, answer.error);
+        this.emitJobEvent(job, 'job_failed', {
+          project_id: job.project_id, attempt: job.attempt_count,
+          duration_ms: Date.now() - started, error: answer.error,
+          reason: settled.state === 'pending' ? '作业失败，将按预算退避重试' : '作业失败，尝试预算已用尽',
+        });
       } else {
         this.database().jobs.markAwaitingApproval(job.id, this.workerId);
+        this.emitJobEvent(job, 'job_waiting_approval', {
+          project_id: job.project_id, attempt: job.attempt_count,
+          duration_ms: Date.now() - started, reason: answer.reason,
+        });
       }
     } catch (error) {
       if (leaseLost) return;
       const message = error instanceof Error ? error.message : String(error);
       // The runtime's own failure is a job failure like any other: audited, retried behind the backoff.
-      this.database().jobs.fail(job.id, this.workerId, message.slice(0, 2000));
+      const settled = this.database().jobs.fail(job.id, this.workerId, message.slice(0, 2000));
+      this.emitJobEvent(job, 'job_failed', {
+        project_id: job.project_id, attempt: job.attempt_count, duration_ms: Date.now() - started,
+        error: message.slice(0, 2000),
+        reason: settled.state === 'pending' ? '作业失败，将按预算退避重试' : '作业失败，尝试预算已用尽',
+      });
     } finally {
       clearInterval(beat);
+    }
+  }
+
+  /**
+   * Writes one event to the job's execution stream (WB-014). A failure to record an event is never a failure
+   * of the job: it is reported on standard error and the work goes on.
+   */
+  private emitJobEvent(job: JobRecord, type: string, payload: Record<string, unknown>): void {
+    try {
+      this.database().executionEvents.appendJobEvent({
+        jobId: job.id, projectId: job.project_id, source: 'worker', type, payload,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`worker: 事件 ${type} 未记录（作业照常继续）：${message}\n`);
     }
   }
 }

@@ -125,6 +125,8 @@ export async function startMockOpenCode(options = {}) {
     autoAnswer: options.autoAnswer ?? null,
     /** When set above zero, the auto answer lands this many milliseconds after the prompt, like a real model's. */
     autoAnswerDelayMs: options.autoAnswerDelayMs ?? 0,
+    /** The tool calls the auto answer carries, in the shape `state.answer` reads (`name`, `status`, `input`, `output`). */
+    autoAnswerTools: options.autoAnswerTools ?? [],
     /** When set, the session list answers one entry that is not a session, bound to this directory. */
     brokenListedSession: null,
     emit: () => undefined,
@@ -324,14 +326,14 @@ export async function startMockOpenCode(options = {}) {
           if (state.autoAnswerDelayMs > 0) {
             // Like the real server, the assistant row is listed before its text arrives; the answer and the
             // run's idle land only after the delay, in the very row that was listed first.
-            const row = state.answer(sessionID, { text: '', reasoning: 'thinking', agent });
+            const row = state.answer(sessionID, { text: '', reasoning: 'thinking', agent, tools: state.autoAnswerTools });
             setTimeout(() => {
               row.content.push({ type: 'text', text: state.autoAnswer });
               state.idle(sessionID, 'succeeded');
               state.running.delete(sessionID);
             }, state.autoAnswerDelayMs);
           } else {
-            state.answer(sessionID, { text: state.autoAnswer, agent });
+            state.answer(sessionID, { text: state.autoAnswer, agent, tools: state.autoAnswerTools });
             state.idle(sessionID, 'succeeded');
             state.running.delete(sessionID);
           }

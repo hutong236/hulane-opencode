@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type Sqlite from 'better-sqlite3';
 import { canonicalJson } from './requirement-diff.js';
+import { redactPayload } from './redaction.js';
 import {
   validateWorkflowDefinition, readyStepKeys,
   type WorkflowDefinitionDocument, type WorkflowStepDefinition,
@@ -425,14 +426,17 @@ export class WorkflowRepository {
   }
 
   appendEvent(runId: string, stepId: string | null, source: string, eventType: string,
-    payload: Record<string, unknown>, occurredAt: string): number {
+    payload: Record<string, unknown>, occurredAt: string, projectId: string | null = null): number {
     const row = this.db.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM execution_events WHERE run_id = ?')
       .get(runId) as { seq: number };
     const seq = row.seq + 1;
+    // The engine's and the person's words pass the same redaction layer every other writer uses: a credential
+    // under a denied key never reaches the audit, whatever wrote the event.
+    const redacted = redactPayload(payload);
     this.db.prepare(`
-      INSERT INTO execution_events(id, run_id, step_id, seq, source, event_type, payload_json, occurred_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(randomUUID(), runId, stepId, seq, source, eventType, JSON.stringify(payload), occurredAt);
+      INSERT INTO execution_events(id, run_id, step_id, project_id, seq, source, event_type, payload_json, occurred_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(randomUUID(), runId, stepId, projectId, seq, source, eventType, JSON.stringify(redacted), occurredAt);
     return seq;
   }
 

@@ -7,7 +7,7 @@ import {
 
 const { Text, Paragraph } = Typography;
 
-const STATE_TAG: Record<string, { text: string; color: string }> = {
+export const STATE_TAG: Record<string, { text: string; color: string }> = {
   pending: { text: '待执行', color: 'orange' },
   running: { text: '执行中', color: 'processing' },
   waiting_approval: { text: '待审批', color: 'gold' },

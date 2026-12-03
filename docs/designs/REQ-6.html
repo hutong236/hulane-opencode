@@ -1,0 +1,495 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>执行监控 · REQ-6 原型</title>
+<style>
+/* ---------- 令牌：取自 workbench/apps/web/src/style.css 与 antd 预设色板，明暗两套经变量翻转 ---------- */
+:root{
+  --primary:#1677ff; --primary-hover:#4096ff;
+  --bg-layout:#f5f7fa; --bg-container:#ffffff; --bg-sider:#001529;
+  --text:#172033; --text-secondary:rgba(23,32,51,.52); --text-tertiary:rgba(23,32,51,.36);
+  --border:#d9d9d9; --border-soft:#e8edf2; --split:#f0f0f0;
+  --row-hover:#f5f7fa; --row-selected:#e6f4ff; --table-head:#fafafa;
+  --shadow-card:0 1px 2px rgba(23,32,51,.04);
+  /* Tag 预设色（明） */
+  --tag-processing-bg:#e6f4ff; --tag-processing-bd:#91caff; --tag-processing-tx:#0958d9;
+  --tag-success-bg:#f6ffed;    --tag-success-bd:#b7eb8f;    --tag-success-tx:#389e0d;
+  --tag-error-bg:#fff1f0;      --tag-error-bd:#ffccc7;      --tag-error-tx:#cf1322;
+  --tag-warning-bg:#fffbe6;    --tag-warning-bd:#ffe58f;    --tag-warning-tx:#d48806;
+  --tag-orange-bg:#fff7e6;     --tag-orange-bd:#ffd591;     --tag-orange-tx:#d46b08;
+  --tag-volcano-bg:#fff2e8;    --tag-volcano-bd:#ffbb96;    --tag-volcano-tx:#d4380d;
+  --tag-default-bg:#fafafa;    --tag-default-bd:#d9d9d9;    --tag-default-tx:rgba(23,32,51,.7);
+  --alert-warning-bg:#fffbe6;  --alert-warning-bd:#ffe58f;
+  --wait:#d48806; --danger:#cf1322; --ok:#389e0d;
+  --rail:#e8edf2;
+}
+[data-theme="dark"]{
+  --primary:#1677ff; --primary-hover:#3c89e8;
+  --bg-layout:#111318; --bg-container:#181b20; --bg-sider:#001529;
+  --text:rgba(255,255,255,.85); --text-secondary:rgba(255,255,255,.45); --text-tertiary:rgba(255,255,255,.3);
+  --border:#30343a; --border-soft:#30343a; --split:#26282d;
+  --row-hover:#1f232b; --row-selected:#111a2c; --table-head:#1f232b;
+  --shadow-card:0 1px 2px rgba(0,0,0,.3);
+  /* Tag 预设色（暗，antd darkAlgorithm 对应翻转） */
+  --tag-processing-bg:#111a2c; --tag-processing-bd:#15395b; --tag-processing-tx:#3c89e8;
+  --tag-success-bg:#162312;    --tag-success-bd:#274916;    --tag-success-tx:#49aa19;
+  --tag-error-bg:#2a1616;      --tag-error-bd:#5c1f1f;      --tag-error-tx:#e84749;
+  --tag-warning-bg:#2b2611;    --tag-warning-bd:#594214;    --tag-warning-tx:#d3ab06;
+  --tag-orange-bg:#2b1d11;     --tag-orange-bd:#593815;     --tag-orange-tx:#d87a16;
+  --tag-volcano-bg:#2b1611;    --tag-volcano-bd:#592e16;    --tag-volcano-tx:#d84315;
+  --tag-default-bg:#26282d;    --tag-default-bd:#30343a;    --tag-default-tx:rgba(255,255,255,.65);
+  --alert-warning-bg:#2b2611;  --alert-warning-bd:#594214;
+  --wait:#d3ab06; --danger:#e84749; --ok:#49aa19;
+  --rail:#30343a;
+}
+*{box-sizing:border-box}
+html{font-family:Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}
+body{margin:0;background:var(--bg-layout);color:var(--text);font-size:14px;line-height:1.5715;
+  transition:background .25s ease,color .25s ease}
+.mono{font-family:ui-monospace,'SF Mono',Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
+
+/* ---------- 壳层：复刻 App.tsx（Sider 深色 + Header + Content 1120） ---------- */
+.layout{display:flex;min-height:100vh}
+.sider{width:232px;flex:0 0 232px;background:var(--bg-sider);min-height:100vh}
+.brand{padding:22px 20px;color:#fff;font-size:16px;font-weight:650;white-space:nowrap}
+.menu{padding:4px 0}
+.menu-item{display:flex;align-items:center;height:40px;padding:0 20px;color:rgba(255,255,255,.65);
+  font-size:14px;cursor:pointer;transition:background .2s,color .2s}
+.menu-item:hover{color:#fff}
+.menu-item.active{background:var(--primary);color:#fff}
+.main{flex:1;min-width:0;display:flex;flex-direction:column}
+.header{height:64px;display:flex;align-items:center;justify-content:space-between;padding:0 24px;
+  background:var(--bg-container);border-bottom:1px solid var(--border-soft)}
+.header-title{font-weight:600;font-size:14px}
+.header-right{display:flex;align-items:center;gap:10px}
+.content{padding:28px;width:100%;max-width:1120px;margin:0 auto}
+.crumb{font-size:14px;color:var(--text-tertiary);margin-bottom:16px}
+.crumb b{color:var(--text-secondary);font-weight:400}
+.page-title{font-size:20px;font-weight:600;margin:0 0 8px}
+.page-desc{color:var(--text-secondary);margin:0 0 20px}
+
+/* ---------- antd 等效组件 ---------- */
+.card{background:var(--bg-container);border:1px solid var(--split);border-radius:8px;
+  box-shadow:var(--shadow-card);transition:background .25s ease,border-color .25s ease}
+.card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:14px 20px;border-bottom:1px solid var(--split)}
+.card-title{font-size:16px;font-weight:600;display:flex;align-items:center;gap:8px}
+.card-extra{display:flex;align-items:center;gap:8px}
+.card-body{padding:16px 20px}
+.tag{display:inline-flex;align-items:center;gap:5px;font-size:12px;line-height:20px;padding:0 7px;
+  border:1px solid;border-radius:4px;white-space:nowrap}
+.tag-processing{background:var(--tag-processing-bg);border-color:var(--tag-processing-bd);color:var(--tag-processing-tx)}
+.tag-success{background:var(--tag-success-bg);border-color:var(--tag-success-bd);color:var(--tag-success-tx)}
+.tag-error{background:var(--tag-error-bg);border-color:var(--tag-error-bd);color:var(--tag-error-tx)}
+.tag-warning{background:var(--tag-warning-bg);border-color:var(--tag-warning-bd);color:var(--tag-warning-tx)}
+.tag-orange{background:var(--tag-orange-bg);border-color:var(--tag-orange-bd);color:var(--tag-orange-tx)}
+.tag-volcano{background:var(--tag-volcano-bg);border-color:var(--tag-volcano-bd);color:var(--tag-volcano-tx)}
+.tag-default{background:var(--tag-default-bg);border-color:var(--tag-default-bd);color:var(--tag-default-tx)}
+.tag .dot{width:6px;height:6px;border-radius:50%;background:currentColor;flex:0 0 6px}
+.tag-processing .dot-pulse{animation:pulse 1.4s ease-out infinite}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(22,119,255,.45)}80%{box-shadow:0 0 0 6px rgba(22,119,255,0)}100%{box-shadow:0 0 0 0 rgba(22,119,255,0)}}
+.btn{height:32px;padding:0 15px;font-size:14px;border-radius:6px;border:1px solid var(--border);
+  background:var(--bg-container);color:var(--text);cursor:pointer;transition:all .2s;display:inline-flex;align-items:center;gap:6px}
+.btn:hover{border-color:var(--primary);color:var(--primary)}
+.btn:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+.btn-primary{background:var(--primary);border-color:var(--primary);color:#fff}
+.btn-primary:hover{background:var(--primary-hover);border-color:var(--primary-hover);color:#fff}
+.btn-danger{color:var(--danger);border-color:var(--danger)}
+.btn-danger:hover{color:#fff;background:var(--danger);border-color:var(--danger)}
+.btn-small{height:24px;padding:0 7px;font-size:12px;border-radius:4px}
+.select{display:inline-flex;align-items:center;justify-content:space-between;gap:8px;height:32px;
+  padding:0 11px;border:1px solid var(--border);border-radius:6px;background:var(--bg-container);
+  color:var(--text);font-size:14px;cursor:pointer;min-width:150px;transition:border-color .2s}
+.select:hover{border-color:var(--primary)}
+.select .chev{color:var(--text-tertiary);font-size:10px}
+.alert{display:flex;align-items:flex-start;gap:10px;padding:9px 14px;border-radius:8px;font-size:14px;
+  background:var(--alert-warning-bg);border:1px solid var(--alert-warning-bd)}
+.alert-icon{color:var(--tag-warning-tx);font-size:14px;line-height:22px}
+.alert-body{flex:1;min-width:0}
+.alert-actions{flex:0 0 auto}
+
+/* ---------- 指挥条 ---------- */
+.command-bar{display:flex;align-items:center;justify-content:space-between;gap:16px;
+  padding:12px 20px;margin-bottom:16px;flex-wrap:wrap}
+.cb-left{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.cb-stats{font-size:12px;color:var(--text-secondary)}
+.cb-stats b{color:var(--text);font-weight:600}
+.cb-right{display:flex;align-items:center;gap:10px}
+.cb-clock{font-size:12px;color:var(--text-secondary)}
+
+/* ---------- 监控台双栏 ---------- */
+.monitor-grid{display:grid;grid-template-columns:384px minmax(0,1fr);gap:16px;align-items:start}
+@media (max-width:1100px){.monitor-grid{grid-template-columns:1fr}}
+
+/* 任务树 */
+.tree-heads{display:grid;grid-template-columns:minmax(0,1fr)86px 52px minmax(0,112px);gap:8px;
+  padding:10px 16px 8px;font-size:12px;color:var(--text-tertiary)}
+.tree{padding:0 16px 14px}
+.tree-children{border-left:1px solid var(--rail);margin-left:11px;padding-left:15px}
+.trow{display:grid;grid-template-columns:minmax(0,1fr)86px 52px minmax(0,112px);gap:8px;align-items:center;
+  min-height:36px;padding:4px 8px;border-radius:6px;cursor:pointer;transition:background .15s}
+.trow:hover{background:var(--row-hover)}
+.trow.selected{background:var(--row-selected)}
+.trow.selected:hover{background:var(--row-selected)}
+.tname{display:flex;align-items:center;gap:7px;min-width:0;font-size:13px}
+.tname .caret{color:var(--text-tertiary);font-size:10px;flex:0 0 auto}
+.tname .label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tname .label-strong{font-weight:600}
+.tstate{justify-self:start}
+.tdur{font-size:12px;color:var(--text-secondary);text-align:right}
+.twait{font-size:12px;color:var(--wait);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}
+.twait.none{color:var(--text-tertiary);text-align:right}
+.tact{display:flex;gap:6px;align-items:center}
+.proj-chip{font-size:11px;line-height:16px;padding:0 5px;border-radius:3px;background:var(--tag-default-bg);
+  border:1px solid var(--tag-default-bd);color:var(--tag-default-tx);flex:0 0 auto}
+/* 失败定位盒 */
+.failbox{margin:2px 8px 8px 34px;padding:10px 12px;border:1px solid var(--tag-error-bd);
+  border-left:3px solid var(--tag-error-tx);border-radius:6px;background:var(--tag-error-bg)}
+.failbox .fb-title{font-size:12px;font-weight:600;color:var(--tag-error-tx);margin-bottom:6px}
+.failbox .fb-ids{font-size:12px;color:var(--text-secondary);margin-bottom:4px;word-break:break-all}
+.failbox .fb-reason{font-size:12px;color:var(--text);margin-bottom:8px}
+.failbox .fb-actions{display:flex;gap:8px}
+
+/* 实时事件流 */
+.stream-meta{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--text-secondary)}
+.stream-alert{margin:12px 20px 0}
+.stream-table{margin:12px 20px 0;border:1px solid var(--split);border-radius:6px;overflow:hidden}
+.stream-head{display:grid;grid-template-columns:76px 46px 96px 88px minmax(0,1fr);gap:10px;
+  padding:8px 14px;background:var(--table-head);border-bottom:1px solid var(--split);
+  font-size:12px;color:var(--text-tertiary);position:sticky;top:0;z-index:2}
+.stream-body{max-height:462px;overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--border) transparent}
+.stream-body::-webkit-scrollbar{width:6px}
+.stream-body::-webkit-scrollbar-thumb{background:var(--border);border-radius:3px}
+.srow{display:grid;grid-template-columns:76px 46px 96px 88px minmax(0,1fr);gap:10px;align-items:center;
+  padding:9px 14px;border-bottom:1px solid var(--split);transition:background .15s}
+.srow:last-child{border-bottom:0}
+.srow:hover{background:var(--row-hover)}
+.srow.newest{background:var(--row-selected)}
+.stime{font-size:12px;color:var(--text-secondary)}
+.sseq{font-size:12px;color:var(--text-tertiary)}
+.ssource{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary)}
+.ssource .dot{width:7px;height:7px;border-radius:50%;flex:0 0 7px}
+.dot-worker{background:var(--primary)}
+.dot-opencode{background:var(--ok)}
+.dot-engine{background:var(--text-tertiary)}
+.dot-human{background:var(--wait)}
+.sevent{font-size:13px;font-weight:500}
+.sevent.ok{color:var(--ok)}
+.sevent.bad{color:var(--danger)}
+.spayload{font-size:12px;color:var(--text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.stream-foot{display:flex;justify-content:space-between;align-items:center;padding:8px 14px;
+  border-top:1px solid var(--split);font-size:12px;color:var(--text-tertiary);background:var(--table-head)}
+
+/* ---------- 既有面板折叠区 ---------- */
+.legacy{margin-top:16px;border:1px solid var(--split);border-radius:8px;background:var(--bg-container);overflow:hidden}
+details.lg-item{border-top:1px solid var(--split)}
+details.lg-item:first-child{border-top:0}
+.lg-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:13px 20px;
+  cursor:pointer;list-style:none;transition:background .15s}
+.lg-head::-webkit-details-marker{display:none}
+.lg-head:hover{background:var(--row-hover)}
+.lg-title{display:flex;align-items:center;gap:8px;font-size:14px;font-weight:600}
+.lg-arrow{font-size:10px;color:var(--text-tertiary);transition:transform .2s}
+details[open] .lg-arrow{transform:rotate(90deg)}
+.lg-body{padding:0 20px 16px}
+.mock-table{width:100%;border-collapse:collapse;font-size:12px}
+.mock-table th{text-align:left;padding:8px 12px;background:var(--table-head);color:var(--text-secondary);
+  font-weight:600;border-bottom:1px solid var(--split)}
+.mock-table td{padding:8px 12px;border-bottom:1px solid var(--split);color:var(--text)}
+.mock-table tr:hover td{background:var(--row-hover)}
+.legacy-note{font-size:12px;color:var(--text-tertiary);margin:0 0 10px}
+
+/* 顶部主题切换按钮 */
+.theme-btn{height:32px;padding:0 12px;border-radius:6px;border:1px solid var(--border);
+  background:var(--bg-container);color:var(--text);cursor:pointer;font-size:13px;transition:all .2s}
+.theme-btn:hover{border-color:var(--primary);color:var(--primary)}
+.theme-btn:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+@media (max-width:991px){.sider{display:none}.content{padding:18px 16px}}
+</style>
+</head>
+<body>
+<div class="layout">
+  <!-- 壳层侧边栏：复刻 App.tsx 深色 Sider -->
+  <aside class="sider" aria-label="工作台导航">
+    <div class="brand">OpenCode 工作台</div>
+    <nav class="menu">
+      <div class="menu-item">项目管理</div>
+      <div class="menu-item">需求中心</div>
+      <div class="menu-item">工作流中心</div>
+      <div class="menu-item active" aria-current="page">执行监控</div>
+      <div class="menu-item">集成测试</div>
+      <div class="menu-item">系统配置</div>
+    </nav>
+  </aside>
+
+  <div class="main">
+    <header class="header">
+      <span class="header-title">本地研发工作台</span>
+      <div class="header-right">
+        <span class="tag tag-default">原型演示</span>
+        <span class="tag tag-success"><span class="dot"></span>API 已连接</span>
+        <button class="theme-btn" id="theme-toggle" aria-label="切换明暗主题">切换暗色</button>
+      </div>
+    </header>
+
+    <main class="content">
+      <div class="crumb">工作台 <span aria-hidden="true">/</span> <b>执行监控</b></div>
+      <h3 class="page-title">执行监控</h3>
+      <p class="page-desc">真实 Agent 运行、日志与审批</p>
+
+      <!-- 指挥条：筛选 + 统计 + 连接状态 -->
+      <div class="card command-bar" aria-label="筛选与连接状态">
+        <div class="cb-left">
+          <div class="select" role="button" aria-label="按项目筛选"><span>全部项目（3）</span><span class="chev">▾</span></div>
+          <div class="select" role="button" aria-label="按状态筛选"><span>全部状态</span><span class="chev">▾</span></div>
+          <span class="cb-stats"><b>3</b> 项目 · <b>1</b> 推进中 · <b>1</b> 等待审批 · <b>1</b> 已失败</span>
+        </div>
+        <div class="cb-right">
+          <span class="tag tag-warning"><span class="dot dot-pulse"></span>事件流 · 重连中（第 2 次）</span>
+          <span class="cb-clock mono" aria-label="当前时间">14:02:41</span>
+          <button class="btn btn-small" aria-label="刷新监控数据" style="height:28px">刷新</button>
+        </div>
+      </div>
+
+      <div class="monitor-grid">
+        <!-- 左：任务树（运行 → 步骤 → 作业） -->
+        <section class="card" aria-label="任务树">
+          <div class="card-head">
+            <div class="card-title">任务树</div>
+            <div class="card-extra"><span class="tag tag-default">运行 → 步骤 → 作业</span></div>
+          </div>
+          <div class="tree-heads" aria-hidden="true">
+            <span>名称</span><span>状态</span><span style="text-align:right">耗时</span><span>等待原因</span>
+          </div>
+          <div class="tree">
+            <!-- 运行节点 -->
+            <div class="trow" aria-label="运行 9f3e2a01">
+              <span class="tname"><span class="caret">▾</span><span class="label label-strong">运行 9f3e2a01 · hulane-dev v3</span></span>
+              <span class="tstate"><span class="tag tag-processing"><span class="dot dot-pulse"></span>推进中</span></span>
+              <span class="tdur mono">06:12</span>
+              <span class="twait none">—</span>
+            </div>
+            <div class="tree-children">
+              <!-- 步骤 intake：成功 -->
+              <div class="trow" aria-label="步骤 intake 完成">
+                <span class="tname"><span class="caret">▾</span><span class="label">intake · 需求接收</span></span>
+                <span class="tstate"><span class="tag tag-success">完成</span></span>
+                <span class="tdur mono">00:38</span>
+                <span class="twait none">—</span>
+              </div>
+              <div class="tree-children">
+                <!-- 作业 J-1042：成功 -->
+                <div class="trow" aria-label="作业 J-1042 已成功">
+                  <span class="tname"><span class="label">J-1042 配置库巡检</span><span class="proj-chip">CMDB</span></span>
+                  <span class="tstate"><span class="tag tag-success">已成功</span></span>
+                  <span class="tdur mono">01:57</span>
+                  <span class="twait none">—</span>
+                </div>
+              </div>
+              <!-- 步骤 design：执行中 -->
+              <div class="trow" aria-label="步骤 design 执行中">
+                <span class="tname"><span class="caret">▾</span><span class="label">design · 原型设计</span></span>
+                <span class="tstate"><span class="tag tag-processing"><span class="dot dot-pulse"></span>执行中</span></span>
+                <span class="tdur mono">04:12</span>
+                <span class="twait">等待 opencode 回包</span>
+              </div>
+              <div class="tree-children">
+                <!-- 作业 J-1055：执行中，选中并联动右侧事件流 -->
+                <div class="trow selected" aria-label="作业 J-1055 执行中，已选中">
+                  <span class="tname"><span class="label">J-1055 会话指令执行</span><span class="proj-chip">Automation</span></span>
+                  <span class="tstate"><span class="tag tag-processing"><span class="dot dot-pulse"></span>执行中</span></span>
+                  <span class="tdur mono">04:12</span>
+                  <span class="twait">等待回包 seq 128</span>
+                </div>
+                <!-- 作业 J-1061：失败，展开失败定位 -->
+                <div class="trow" aria-label="作业 J-1061 已失败">
+                  <span class="tname"><span class="caret">▾</span><span class="label">J-1061 监控代理重启</span><span class="proj-chip">Monitoring</span></span>
+                  <span class="tstate"><span class="tag tag-error">已失败</span></span>
+                  <span class="tdur mono">00:23</span>
+                  <span class="twait" style="color:var(--danger)">审批网关超时</span>
+                </div>
+                <div class="failbox" aria-label="失败定位">
+                  <div class="fb-title">失败定位</div>
+                  <div class="fb-ids mono">Monitoring（proj-monitoring）· 作业 J-1061 · 步骤 design</div>
+                  <div class="fb-reason">审批网关在 30 秒内未返回凭据确认（凭据已脱敏），重试 2/2 后终止。</div>
+                  <div class="fb-actions">
+                    <button class="btn btn-small" aria-label="重试任务 J-1061">重试任务</button>
+                    <button class="btn btn-small btn-danger" aria-label="取消任务 J-1061，需二次确认">取消</button>
+                  </div>
+                </div>
+              </div>
+              <!-- 步骤 gate-review：等待审批 -->
+              <div class="trow" aria-label="步骤 gate-review 等待审批">
+                <span class="tname"><span class="caret" style="visibility:hidden">▾</span><span class="label">gate-review · 人工审批门禁</span></span>
+                <span class="tstate"><span class="tag tag-warning">等待审批</span></span>
+                <span class="tdur mono">—</span>
+                <span class="tact">
+                  <button class="btn btn-small btn-primary" aria-label="批准门禁 gate-review">批准</button>
+                  <button class="btn btn-small btn-danger" aria-label="拒绝门禁 gate-review，需二次确认">拒绝</button>
+                </span>
+              </div>
+              <div class="trow" aria-label="门禁等待原因" style="cursor:default">
+                <span class="tname"><span class="caret" style="visibility:hidden">▾</span><span class="label" style="color:var(--text-secondary)">等待 林舟 审批 · 已等 12:34</span></span>
+                <span class="tstate"></span><span class="tdur mono"></span><span class="twait none">—</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 右：实时事件流（倒序，最新在上） -->
+        <section class="card" aria-label="实时事件流">
+          <div class="card-head">
+            <div class="card-title">实时事件流
+              <span class="tag tag-default">J-1055</span>
+            </div>
+            <div class="card-extra stream-meta">
+              <span class="tag tag-warning"><span class="dot dot-pulse"></span>重连中</span>
+              <span class="mono">seq 128</span>
+            </div>
+          </div>
+          <div class="stream-alert">
+            <div class="alert" role="alert" aria-label="事件流断流提示">
+              <span class="alert-icon">⚠</span>
+              <div class="alert-body">实时事件流已断开，正在自动重连（第 2 次）· 最后接收 seq 128 · 14:02:31</div>
+              <div class="alert-actions"><button class="btn btn-small btn-primary" aria-label="立即重试事件流连接">立即重试</button></div>
+            </div>
+          </div>
+          <div class="stream-table" role="table" aria-label="事件流列表，最新事件在上">
+            <div class="stream-head" role="row">
+              <span>时间</span><span>seq</span><span>来源</span><span>事件</span><span>载荷摘要（已脱敏）</span>
+            </div>
+            <div class="stream-body">
+              <div class="srow newest" role="row">
+                <span class="stime mono">14:02:31</span><span class="sseq mono">128</span>
+                <span class="ssource"><span class="dot dot-opencode"></span>opencode</span>
+                <span class="sevent">工具调用</span>
+                <span class="spayload mono" title="Read(src/components/JobsPanel.tsx) · 行 1–170 · 已脱敏">Read(src/components/JobsPanel.tsx) · 行 1–170 · 已脱敏</span>
+              </div>
+              <div class="srow" role="row">
+                <span class="stime mono">14:02:26</span><span class="sseq mono">127</span>
+                <span class="ssource"><span class="dot dot-opencode"></span>opencode</span>
+                <span class="sevent">工具调用</span>
+                <span class="spayload mono" title="Grep(STATE_TAG, src/**) · 命中 3 处">Grep(STATE_TAG, src/**) · 命中 3 处</span>
+              </div>
+              <div class="srow" role="row">
+                <span class="stime mono">14:02:20</span><span class="sseq mono">126</span>
+                <span class="ssource"><span class="dot dot-engine"></span>engine</span>
+                <span class="sevent">提示词写入</span>
+                <span class="spayload mono" title="会话 ses_9f2e · 1,842 字符 · 凭据字段已脱敏">会话 ses_9f2e · 1,842 字符 · 凭据字段已脱敏</span>
+              </div>
+              <div class="srow" role="row">
+                <span class="stime mono">14:02:14</span><span class="sseq mono">125</span>
+                <span class="ssource"><span class="dot dot-opencode"></span>opencode</span>
+                <span class="sevent">会话建立</span>
+                <span class="spayload mono" title="ses_9f2e · 项目 Automation（automation）">ses_9f2e · 项目 Automation（automation）</span>
+              </div>
+              <div class="srow" role="row">
+                <span class="stime mono">14:02:08</span><span class="sseq mono">124</span>
+                <span class="ssource"><span class="dot dot-worker"></span>worker</span>
+                <span class="sevent">Agent 校验</span>
+                <span class="spayload mono" title="worker-02 身份校验通过 · 租约 60s">worker-02 身份校验通过 · 租约 60s</span>
+              </div>
+              <div class="srow" role="row">
+                <span class="stime mono">14:02:03</span><span class="sseq mono">123</span>
+                <span class="ssource"><span class="dot dot-engine"></span>engine</span>
+                <span class="sevent">服务就绪</span>
+                <span class="spayload mono" title="本地服务 listening · 端口 4123">本地服务 listening · 端口 4123</span>
+              </div>
+              <div class="srow" role="row">
+                <span class="stime mono">14:01:58</span><span class="sseq mono">122</span>
+                <span class="ssource"><span class="dot dot-worker"></span>worker</span>
+                <span class="sevent">任务认领</span>
+                <span class="spayload mono" title="J-1055 · 尝试 1/2 · 幂等键 echo-…-9f2e">J-1055 · 尝试 1/2 · 幂等键 echo-…-9f2e</span>
+              </div>
+              <div class="srow" role="row">
+                <span class="stime mono">14:01:52</span><span class="sseq mono">121</span>
+                <span class="ssource"><span class="dot dot-human"></span>human</span>
+                <span class="sevent">指令下发</span>
+                <span class="spayload mono" title="陈伟：「联调执行监控页」 · 来源 工作台 /runs">陈伟：「联调执行监控页」 · 来源 工作台 /runs</span>
+              </div>
+              <div class="srow" role="row">
+                <span class="stime mono">14:01:47</span><span class="sseq mono">120</span>
+                <span class="ssource"><span class="dot dot-engine"></span>engine</span>
+                <span class="sevent ok">任务成功</span>
+                <span class="spayload mono" title="J-1042 已成功 · 耗时 01:57">J-1042 已成功 · 耗时 01:57</span>
+              </div>
+              <div class="srow" role="row">
+                <span class="stime mono">14:01:41</span><span class="sseq mono">119</span>
+                <span class="ssource"><span class="dot dot-opencode"></span>opencode</span>
+                <span class="sevent">回答接收</span>
+                <span class="spayload mono" title="612 字符 · 摘要已生成 · 已脱敏">612 字符 · 摘要已生成 · 已脱敏</span>
+              </div>
+              <div class="srow" role="row">
+                <span class="stime mono">14:01:36</span><span class="sseq mono">118</span>
+                <span class="ssource"><span class="dot dot-opencode"></span>opencode</span>
+                <span class="sevent">工具调用</span>
+                <span class="spayload mono" title="Bash(npm run build -- --mode=prod --cache-dir=/tmp/.hulane/build-cache/v17 …) · 退出码 0">Bash(npm run build -- --mode=prod --cache-dir=/tmp/.hulane/build-cache/v17 …) · 退出码 0</span>
+              </div>
+              <div class="srow" role="row">
+                <span class="stime mono">14:01:31</span><span class="sseq mono">117</span>
+                <span class="ssource"><span class="dot dot-engine"></span>engine</span>
+                <span class="sevent bad">任务失败</span>
+                <span class="spayload mono" title="J-1061 审批网关超时 · 重试 2/2 后终止">J-1061 审批网关超时 · 重试 2/2 后终止</span>
+              </div>
+            </div>
+            <div class="stream-foot">
+              <span>已加载最近 12 条 · 共 128 条</span>
+              <span>向下滚动加载更早事件</span>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- 既有面板：折叠保留，未改动 -->
+      <section class="legacy" aria-label="既有面板">
+        <details class="lg-item" open>
+          <summary class="lg-head">
+            <span class="lg-title"><span class="lg-arrow">▸</span>工作流运行</span>
+            <span class="tag tag-default">既有组件 · 未改动</span>
+          </summary>
+          <div class="lg-body">
+            <p class="legacy-note">WorkflowRunsPanel 原样保留，仅折叠收纳。</p>
+            <table class="mock-table" aria-label="工作流运行列表">
+              <thead><tr><th>工作流</th><th>状态</th><th>冻结校验</th><th>创建时间</th></tr></thead>
+              <tbody>
+                <tr><td>hulane-dev v3</td><td><span class="tag tag-processing">推进中</span></td><td class="mono">a9f3c2e1</td><td class="mono">2026/12/3 13:55:12</td></tr>
+                <tr><td>hulane-dev v2</td><td><span class="tag tag-success">已完成</span></td><td class="mono">7c1b8e44</td><td class="mono">2026/12/2 18:20:03</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </details>
+        <details class="lg-item">
+          <summary class="lg-head">
+            <span class="lg-title"><span class="lg-arrow">▸</span>执行任务</span>
+            <span class="tag tag-default">既有组件 · 未改动</span>
+          </summary>
+          <div class="lg-body">
+            <p class="legacy-note">JobsPanel 原样保留，仅折叠收纳。</p>
+            <table class="mock-table" aria-label="任务列表">
+              <thead><tr><th>任务</th><th>项目</th><th>状态</th><th>尝试</th></tr></thead>
+              <tbody>
+                <tr><td>配置库巡检</td><td>CMDB</td><td><span class="tag tag-success">已成功</span></td><td class="mono">1/2</td></tr>
+                <tr><td>会话指令执行</td><td>Automation</td><td><span class="tag tag-processing">执行中</span></td><td class="mono">1/2</td></tr>
+                <tr><td>监控代理重启</td><td>Monitoring</td><td><span class="tag tag-error">已失败</span></td><td class="mono">2/2</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </details>
+      </section>
+    </main>
+  </div>
+</div>
+<script>
+(function(){
+  var btn=document.getElementById('theme-toggle');
+  function sync(){btn.textContent=document.documentElement.dataset.theme==='dark'?'切换明色':'切换暗色';}
+  btn.addEventListener('click',function(){
+    var dark=document.documentElement.dataset.theme==='dark';
+    document.documentElement.dataset.theme=dark?'light':'dark';sync();
+  });sync();
+})();
+</script>
+</body>
+</html>

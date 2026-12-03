@@ -35,7 +35,8 @@ async function main(): Promise<void> {
     if (shared !== undefined) {
       const database = new WorkbenchDatabase({ dataDirectory: shared });
       runtime.handle('workflow.advance', createWorkflowAdvanceHandler(database));
-      runtime.handle('opencode.run', createOpenCodeRunHandler(database));
+      // The event store the attempt narrates into is the same table the page's streams read (WB-014).
+      runtime.handle('opencode.run', createOpenCodeRunHandler(database, { events: database.executionEvents }));
     }
   }
 

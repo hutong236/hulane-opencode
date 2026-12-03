@@ -331,6 +331,15 @@ export class RunningOpenCodeServer {
     return this.watch.running;
   }
 
+  /**
+   * The password this server was started with, read-only: the one value a caller may need to hand to the
+   * redaction layer, so that the secret a payload swallowed cannot reach the database. It stays in this
+   * process's memory — nothing writes it anywhere.
+   */
+  get secret(): string {
+    return this.password;
+  }
+
   /** The end of what the server printed, without the password. */
   diagnostics(): string {
     return this.watch.text();

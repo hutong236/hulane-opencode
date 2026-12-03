@@ -9,7 +9,7 @@ const { Text } = Typography;
 
 type LoadState = { status: 'loading' } | { status: 'error'; message: string } | { status: 'ready'; runs: WorkflowRunRow[] };
 
-const RUN_TAG: Record<string, { text: string; color: string }> = {
+export const RUN_TAG: Record<string, { text: string; color: string }> = {
   pending: { text: '待执行', color: 'orange' },
   running: { text: '推进中', color: 'processing' },
   waiting_approval: { text: '等待审批', color: 'gold' },
@@ -18,7 +18,7 @@ const RUN_TAG: Record<string, { text: string; color: string }> = {
   cancelled: { text: '已取消', color: 'default' },
   needs_attention: { text: '需人工处理', color: 'volcano' },
 };
-const STEP_TAG: Record<string, { text: string; color: string }> = {
+export const STEP_TAG: Record<string, { text: string; color: string }> = {
   pending: { text: '待执行', color: 'default' },
   running: { text: '执行中', color: 'processing' },
   waiting_approval: { text: '等待审批', color: 'gold' },
@@ -50,7 +50,7 @@ export function WorkflowRunsPanel() {
 
   const refresh = useCallback(async (signal?: AbortSignal): Promise<void> => {
     try {
-      const list = await listWorkflowRuns(signal);
+      const list = await listWorkflowRuns({}, signal);
       if (mounted.current && !signal?.aborted) { setRuns(list); setLoad({ status: 'ready', runs: list }); setMessage(''); }
     } catch (error) {
       if (signal?.aborted) return;

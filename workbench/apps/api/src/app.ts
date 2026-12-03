@@ -8,6 +8,7 @@ import { registerImpactRoutes } from './impact.js';
 import { HulaneSyncService, registerWorkItemRoutes, type HulaneOptions } from './hulane.js';
 import { registerHulaneRoutes, type HulaneOptions as HulaneDiagnosticOptions } from './hulane-diagnostics.js';
 import { registerJobRoutes } from './jobs.js';
+import { registerExecutionEventRoutes } from './execution-events.js';
 import { registerSubtaskRoutes } from './subtasks.js';
 import { registerProjectSignalRoutes } from './project-signals.js';
 import { registerRequirementRoutes } from './requirements.js';
@@ -150,5 +151,7 @@ export function buildApp(options: {
   registerHulaneRoutes(app, database, options.hulane);
   registerJobRoutes(app, database);
   registerOpenCodeRoutes(app, () => opencode);
+  // The execution event streams of WB-014, after every group that appends to or owns the underlying entities.
+  registerExecutionEventRoutes(app, database);
   return app;
 }
