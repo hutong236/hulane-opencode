@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
-import { HulaneMcpClient, HulaneToolError } from '../src/client.ts';
+import { defaultCommand, HulaneMcpClient, HulaneToolError } from '../src/client.ts';
 
 const FAKE = [process.execPath, new URL('./fake-hulane.mjs', import.meta.url).pathname];
 
@@ -31,10 +32,34 @@ const openArgs = {
   type: 'feature',
   risk_level: 'medium',
   delivery_required: false,
+  delivery_reason: '无独立发布诉求，按批次随合并后的批量发布出镜像',
   skip_allowed: true,
   planner_summary: '把影响候选拆进 CMDB 仓库',
   acceptance_criteria: ['构建通过', '验收可见'],
 };
+
+test('the default command resolves the repository checkout server from src and dist alike', () => {
+  const saved = process.env.WORKBENCH_HULANE_COMMAND;
+  delete process.env.WORKBENCH_HULANE_COMMAND;
+  try {
+    const command = defaultCommand();
+    assert.equal(command[0], process.execPath);
+    const script = command[1]!;
+    assert.ok(existsSync(script), `default hulane server missing: ${script}`);
+    assert.ok(script.endsWith(join('hulane', 'mcp', 'server.mjs')));
+    // This test file sits at the same package depth as src/ and dist/: four levels up is the repository root.
+    const fromTest = fileURLToPath(new URL('../../../../hulane/mcp/server.mjs', import.meta.url));
+    assert.equal(script, fromTest, 'the default is the repository root hulane/mcp/server.mjs');
+    // Recompute from both module bases — src/client.ts and dist/client.js resolve the same file.
+    const packageRoot = fileURLToPath(new URL('../', import.meta.url));
+    const bases = ['src/client.ts', 'dist/client.js'].map(entry =>
+      fileURLToPath(new URL('../../../../hulane/mcp/server.mjs', pathToFileURL(join(packageRoot, entry)))));
+    assert.deepEqual(bases, [script, script]);
+  } finally {
+    if (saved === undefined) delete process.env.WORKBENCH_HULANE_COMMAND;
+    else process.env.WORKBENCH_HULANE_COMMAND = saved;
+  }
+});
 
 test('the handshake completes and open_work_item returns the created item', async () => {
   await withClient({ FAKE_HULANE_NEXT_ID: 'REQ-77' }, async (client) => {
