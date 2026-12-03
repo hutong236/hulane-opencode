@@ -3,6 +3,7 @@ export const sections = [
   { path: '/requirements', label: '需求中心', issue: 'WB-005', description: '全局需求、版本和差分' },
   { path: '/workflows', label: '工作流中心', issue: 'WB-013', description: '编排受控执行流程' },
   { path: '/runs', label: '执行监控', issue: 'WB-014', description: '真实 Agent 运行、日志与审批' },
+  { path: '/approvals', label: '人工审批', issue: 'WB-015', description: '汇聚工作流门禁与 hulane 工单的停等事项，决策以 GitHub 评论核验为准' },
   { path: '/integration', label: '集成测试', issue: 'WB-023', description: '跨项目环境与服务验证' },
   { path: '/settings', label: '系统配置', issue: 'WB-025', description: '模型、Agent、Skill 与 MCP' },
 ] as const;

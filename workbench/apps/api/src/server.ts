@@ -6,7 +6,12 @@ const port = Number(rawPort);
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
   throw new Error('WORKBENCH_API_PORT must be an integer between 1 and 65535');
 }
-const app = buildApp();
+// Opt-in test seam (the fake-opencode precedent): point the hulane-control clients at a stand-in server.
+// Unset in production, the clients spawn the repository's own hulane server as always.
+const hulaneCommand = process.env.WORKBENCH_HULANE_COMMAND?.trim();
+const app = buildApp(hulaneCommand === undefined || hulaneCommand === ''
+  ? {}
+  : { hulane: { command: hulaneCommand.split(/\s+/) } });
 try {
   await app.listen({ host, port });
 } catch (error) {

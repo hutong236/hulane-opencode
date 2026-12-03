@@ -98,17 +98,27 @@ test('a job enqueued in a page the page then closes still finishes, and the audi
   await page.getByText('CMDB（cmdb）', { exact: true }).click();
   await page.getByRole('button', { name: '入队 echo 任务' }).click();
   await expect(page.getByText('workbench.echo', { exact: true })).toBeVisible({ timeout: 30_000 });
-  await expect(page.getByText('待执行').or(page.getByText('执行中'))).toBeVisible();
+  // The approval-center reaper (approval.expire) can share this table: state tags then appear in several
+  // rows, so the lifecycle assertion stays scoped to the echo row itself. A 200 ms-poll worker can also
+  // finish the echo before this line runs, so an already-terminal row is accepted — finishing fast is not
+  // a defect. The enqueued→succeeded process fact stays asserted below (API terminal state + reopened page).
+  const echoRow = page.locator('.ant-table-row').filter({ has: page.getByText('workbench.echo', { exact: true }) });
+  await expect(
+    echoRow.getByText('待执行').or(echoRow.getByText('执行中')).or(echoRow.getByText('已成功')),
+  ).toBeVisible();
   // The page closes here. The Worker — a separate process the page never knew about — keeps going.
   await context.close();
 
-  // The proof: over the real API, with every page closed, the job reaches a terminal state.
+  // The proof: over the real API, with every page closed, the job reaches a terminal state. The poll targets
+  // the echo job by kind: the approval-center reaper (`approval.expire`) is a legitimate sibling the worker
+  // self-queues at startup — its created_at precedes the echo's, so an unfiltered "first non-pending job"
+  // read would hijack this loop with a row that has no `echoed` result.
   let job: { state: string; result: Record<string, unknown> | null } | undefined;
   const deadline = Date.now() + 30_000;
   while (Date.now() < deadline) {
     const list = await (await fetch(`${api!.origin}/api/jobs`)).json() as
-      { jobs: Array<{ id: string; state: string }> };
-    const found = list.jobs.find(row => row.state !== 'pending');
+      { jobs: Array<{ id: string; kind: string; state: string }> };
+    const found = list.jobs.find(row => row.kind === 'workbench.echo' && row.state !== 'pending');
     if (found !== undefined && found.state !== 'running') { job = found; break; }
     await new Promise(resolve => setTimeout(resolve, 200));
   }
@@ -129,7 +139,9 @@ test('a job enqueued in a page the page then closes still finishes, and the audi
   });
   await page2.goto('/runs');
   await expect(page2.getByText('API 已连接')).toBeVisible();
-  await expect(page2.getByText('已成功')).toBeVisible({ timeout: 30_000 });
+  // Same row scoping: the reaper's first round also reaches `succeeded` while this test runs.
+  const echoRow2 = page2.locator('.ant-table-row').filter({ has: page2.getByText('workbench.echo', { exact: true }) });
+  await expect(echoRow2.getByText('已成功')).toBeVisible({ timeout: 30_000 });
   await page2.getByText('workbench.echo', { exact: true }).click();
   await expect(page2.getByText('e2e-worker')).toBeVisible();
   await expect(page2.getByText(/· 成功/)).toBeVisible();

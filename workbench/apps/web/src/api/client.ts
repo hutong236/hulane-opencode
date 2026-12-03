@@ -1733,10 +1733,6 @@ export function enqueueEchoJob(
 export function cancelJob(jobId: string, signal?: AbortSignal): Promise<JobView> {
   return postJson(`/api/jobs/${jobId}/cancel`, 'POST', {}, decodeJob, signal);
 }
-export function approveJob(jobId: string, signal?: AbortSignal): Promise<JobView> {
-  return postJson(`/api/jobs/${jobId}/approve`, 'POST', {}, decodeJob, signal);
-}
-
 /** The workflow runs of WB-013: a frozen definition walked by the queue, steps audited per transition. */
 export interface WorkflowRunRow {
   id: string;
@@ -1837,12 +1833,6 @@ export function getWorkflowRun(runId: string, signal?: AbortSignal): Promise<Wor
     }
     return value as unknown as WorkflowRunDetail;
   }, signal);
-}
-export function decideWorkflowGate(
-  runId: string, stepKey: string, input: { decision: 'approved' | 'rejected'; actor: string },
-  signal?: AbortSignal,
-): Promise<unknown> {
-  return postJson(`/api/workflows/runs/${runId}/gate/${stepKey}`, 'POST', input, (value) => value, signal);
 }
 
 /* --------------------- WB-014 execution event streams ---------------------- */
@@ -2023,4 +2013,180 @@ export function streamRunEvents(target: EventStreamTarget, options: StreamRunEve
     }
     onStatus?.('closed', { attempt, lastSeq });
   })();
+}
+
+/* ---------------------- WB-015 the human approval center --------------------- */
+
+/** One approval row, as the /approvals queue serves it: the decision, its scope, and any verified receipt. */
+export interface ApprovalRowView {
+  id: string;
+  run_id: string;
+  step_id: string | null;
+  decision: 'requested' | 'approved' | 'rejected' | 'revoked';
+  actor: string;
+  reason: string | null;
+  evidence_sha: string | null;
+  created_at: string;
+  source: 'web' | 'legacy' | 'ticket' | 'mcp';
+  gate_kind: string | null;
+  target_repository: string | null;
+  target_branch: string | null;
+  target_pr_sha: string | null;
+  bound_frozen_sha256: string | null;
+  external_work_item_id: string | null;
+  external_issue_number: number | null;
+  evidence_event_seq: number | null;
+  verified_by: string | null;
+  verification: Record<string, unknown> | null;
+  expires_at: string | null;
+}
+
+/** One read-only hulane ticket the queue mirrors: the store's own waiting_* state, never a local row. */
+export interface HulaneTicketView {
+  key: string;
+  project_id: string;
+  project_slug: string;
+  item_id: string;
+  title: string;
+  status: string;
+  risk_level: string | null;
+  revision: number;
+  issue_number: number | null;
+  github_issue_url: string | null;
+  updated_at: string | null;
+  proof: string;
+}
+
+/** One project's ticket-source reachability: false means that source is named unavailable, not an empty queue. */
+export interface TicketSourceView {
+  project_id: string;
+  project_slug: string;
+  reachable: boolean;
+  error: string | null;
+}
+
+export interface ApprovalQueueView {
+  approvals: ApprovalRowView[];
+  total: number;
+  page: number;
+  pageSize: number;
+  tickets: HulaneTicketView[];
+  sources: TicketSourceView[];
+}
+
+function decodeApprovalRow(value: unknown): ApprovalRowView {
+  if (!value || typeof value !== 'object') throw new Error('Invalid approval row');
+  const row = value as Record<string, unknown>;
+  const str = (key: string): boolean => row[key] === null || typeof row[key] === 'string';
+  if (typeof row.id !== 'string' || !UUID.test(row.id) ||
+      typeof row.run_id !== 'string' || !UUID.test(row.run_id) ||
+      !str('step_id') ||
+      !['requested', 'approved', 'rejected', 'revoked'].includes(row.decision as string) ||
+      typeof row.actor !== 'string' ||
+      !str('reason') || !str('evidence_sha') || typeof row.created_at !== 'string' ||
+      !['web', 'legacy', 'ticket', 'mcp'].includes(row.source as string) ||
+      !str('gate_kind') || !str('target_repository') || !str('target_branch') || !str('target_pr_sha') ||
+      !str('bound_frozen_sha256') || !str('external_work_item_id') ||
+      !(row.external_issue_number === null || (typeof row.external_issue_number === 'number' && row.external_issue_number >= 1)) ||
+      !(row.evidence_event_seq === null || (typeof row.evidence_event_seq === 'number' && row.evidence_event_seq >= 1)) ||
+      !str('verified_by') ||
+      !(row.verification === null || (row.verification !== null && typeof row.verification === 'object')) ||
+      !str('expires_at')) {
+    throw new Error('Invalid approval row');
+  }
+  return row as unknown as ApprovalRowView;
+}
+
+function decodeTicket(value: unknown): HulaneTicketView {
+  if (!value || typeof value !== 'object') throw new Error('Invalid hulane ticket');
+  const row = value as Record<string, unknown>;
+  if (typeof row.key !== 'string' || typeof row.project_id !== 'string' || !UUID.test(row.project_id) ||
+      typeof row.project_slug !== 'string' || typeof row.item_id !== 'string' ||
+      typeof row.title !== 'string' || typeof row.status !== 'string' ||
+      !(row.risk_level === null || typeof row.risk_level === 'string') ||
+      typeof row.revision !== 'number' ||
+      !(row.issue_number === null || (typeof row.issue_number === 'number' && row.issue_number >= 1)) ||
+      !(row.github_issue_url === null || typeof row.github_issue_url === 'string') ||
+      !(row.updated_at === null || typeof row.updated_at === 'string') ||
+      typeof row.proof !== 'string') {
+    throw new Error('Invalid hulane ticket');
+  }
+  return row as unknown as HulaneTicketView;
+}
+
+function decodeSource(value: unknown): TicketSourceView {
+  if (!value || typeof value !== 'object') throw new Error('Invalid ticket source');
+  const row = value as Record<string, unknown>;
+  if (typeof row.project_id !== 'string' || !UUID.test(row.project_id) ||
+      typeof row.project_slug !== 'string' || typeof row.reachable !== 'boolean' ||
+      !(row.error === null || typeof row.error === 'string')) {
+    throw new Error('Invalid ticket source');
+  }
+  return row as unknown as TicketSourceView;
+}
+
+/** The /approvals queue: the local rows (filtered, one page) plus the read-only hulane waiting_* tickets. */
+export function listApprovals(
+  filter: { projectId?: string; decision?: string; runId?: string; page?: number; pageSize?: number } = {},
+  signal?: AbortSignal,
+): Promise<ApprovalQueueView> {
+  const params = new URLSearchParams();
+  if (filter.projectId !== undefined) params.set('projectId', filter.projectId);
+  if (filter.decision !== undefined) params.set('decision', filter.decision);
+  if (filter.runId !== undefined) params.set('runId', filter.runId);
+  if (filter.page !== undefined) params.set('page', String(filter.page));
+  if (filter.pageSize !== undefined) params.set('pageSize', String(filter.pageSize));
+  const query = params.size > 0 ? `?${params.toString()}` : '';
+  return requestJson(`/api/approvals${query}`, (value) => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { approvals?: unknown }).approvals) ||
+        !Array.isArray((value as { tickets?: unknown }).tickets) ||
+        !Array.isArray((value as { sources?: unknown }).sources) ||
+        typeof (value as { total?: unknown }).total !== 'number' ||
+        typeof (value as { page?: unknown }).page !== 'number' ||
+        typeof (value as { pageSize?: unknown }).pageSize !== 'number') {
+      throw new Error('Invalid approval queue');
+    }
+    const row = value as Record<string, unknown>;
+    return {
+      approvals: (row.approvals as unknown[]).map(decodeApprovalRow),
+      total: row.total as number,
+      page: row.page as number,
+      pageSize: row.pageSize as number,
+      tickets: (row.tickets as unknown[]).map(decodeTicket),
+      sources: (row.sources as unknown[]).map(decodeSource),
+    };
+  }, signal);
+}
+
+export interface ApprovalDecisionResult {
+  step: { id: string; run_id: string; step_key: string; status: string };
+  approval: ApprovalRowView;
+  receipt: { verified: boolean; event: string; actor: string; issue_number: number | null; proof: string | null; summary: string };
+}
+
+/** The controlled decision submit: the claimed login is an input; the hulane verification is the authority. */
+export function submitApprovalDecision(
+  approvalId: string,
+  input: { decision: 'approved' | 'rejected'; claimedLogin: string; hulaneWorkItemId?: string },
+  signal?: AbortSignal,
+): Promise<ApprovalDecisionResult> {
+  return postJson(`/api/approvals/${approvalId}/decisions`, 'POST', input, (value) => {
+    if (!value || typeof value !== 'object' || !(value as { step?: unknown }).step ||
+        !(value as { approval?: unknown }).approval || !(value as { receipt?: unknown }).receipt) {
+      throw new Error('Invalid approval decision result');
+    }
+    const row = value as Record<string, unknown>;
+    const step = row.step as Record<string, unknown>;
+    const receipt = row.receipt as Record<string, unknown>;
+    if (typeof step.step_key !== 'string' || typeof step.status !== 'string' ||
+        typeof receipt.verified !== 'boolean' || typeof receipt.event !== 'string' ||
+        typeof receipt.actor !== 'string' || typeof receipt.summary !== 'string') {
+      throw new Error('Invalid approval decision result');
+    }
+    return {
+      step: step as unknown as ApprovalDecisionResult['step'],
+      approval: decodeApprovalRow(row.approval),
+      receipt: receipt as unknown as ApprovalDecisionResult['receipt'],
+    };
+  }, signal);
 }

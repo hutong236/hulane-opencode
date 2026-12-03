@@ -2,6 +2,7 @@ import { WorkbenchDatabase } from '@hulane/workbench-database';
 import { WorkerRuntime } from './runtime.js';
 import { createOpenCodeRunHandler } from './opencode-run.js';
 import { createWorkflowAdvanceHandler } from './workflow-advance.js';
+import { createApprovalExpireHandler, enqueueApprovalExpire, DEFAULT_REAP_INTERVAL_MS } from './approval-expire.js';
 
 export { WorkerRuntime } from './runtime.js';
 export type { JobHandler, WorkerRuntimeOptions } from './runtime.js';
@@ -9,6 +10,8 @@ export { createOpenCodeRunHandler } from './opencode-run.js';
 export type { OpenCodeRunOptions } from './opencode-run.js';
 export { createWorkflowAdvanceHandler, enqueueWorkflowAdvance } from './workflow-advance.js';
 export type { AdvanceDelegate, WorkflowAdvanceOptions } from './workflow-advance.js';
+export { createApprovalExpireHandler, enqueueApprovalExpire, DEFAULT_REAP_INTERVAL_MS } from './approval-expire.js';
+export type { ApprovalExpireOptions } from './approval-expire.js';
 
 /**
  * The standalone Worker process of WB-012. It shares the Workbench's SQLite database (WORKBENCH_DATA_DIR) with
@@ -37,6 +40,10 @@ async function main(): Promise<void> {
       runtime.handle('workflow.advance', createWorkflowAdvanceHandler(database));
       // The event store the attempt narrates into is the same table the page's streams read (WB-014).
       runtime.handle('opencode.run', createOpenCodeRunHandler(database, { events: database.executionEvents }));
+      // The approval center's reaper (WB-015): rounds of expired-window harvests, rescheduled by each round.
+      const reapIntervalMs = numberFromEnv('WORKBENCH_APPROVAL_REAP_MS', DEFAULT_REAP_INTERVAL_MS);
+      runtime.handle('approval.expire', createApprovalExpireHandler(database, { intervalMs: reapIntervalMs }));
+      enqueueApprovalExpire(database, { intervalMs: reapIntervalMs });
     }
   }
 

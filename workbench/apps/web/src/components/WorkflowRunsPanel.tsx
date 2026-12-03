@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, Button, Card, Select, Space, Table, Tag, Typography } from 'antd';
+import { Alert, Button, Card, Input, Space, Table, Tag, Typography } from 'antd';
 import {
-  ApiError, decideWorkflowGate, getHulaneTemplate, getWorkflowRun, listWorkflowRuns, startWorkflowRun,
-  type WorkflowRunRow, type WorkflowStepRow,
+  ApiError, getHulaneTemplate, getWorkflowRun, listApprovals, listWorkflowRuns, startWorkflowRun,
+  submitApprovalDecision, type ApprovalRowView, type WorkflowRunRow, type WorkflowStepRow,
 } from '../api/client';
+import { ConfirmAction } from './UiPrimitives';
 
 const { Text } = Typography;
 
@@ -46,6 +47,10 @@ export function WorkflowRunsPanel() {
   const [selection, setSelection] = useState<RunSelection | null>(null);
   const [definitionId, setDefinitionId] = useState<string | undefined>();
   const [workItemId, setWorkItemId] = useState('');
+  // REQ-7 受控通道:the gate decision's claimed login and hulane item are form inputs beside the gate
+  // buttons (the approval center's own pattern), keyed by run+step so a stale form never crosses runs.
+  const [gateForm, setGateForm] = useState<{ key: string; login: string; item: string }>(
+    { key: '', login: '', item: '' });
   const mounted = useRef(true);
 
   const refresh = useCallback(async (signal?: AbortSignal): Promise<void> => {
@@ -101,18 +106,42 @@ export function WorkflowRunsPanel() {
     }
   };
 
-  const decide = async (run: WorkflowRunRow, stepKey: string, decision: 'approved' | 'rejected'): Promise<void> => {
-    setBusy(`${run.id}:${stepKey}`);
+  // REQ-7 受控通道:the gate decision the panel submits goes through the approval center's controlled
+  // endpoint with the claimed login an explicit input — the hardcoded 「本机操作者」 bare actor is gone, and
+  // the write happens only after the hulane-control verification. The gate's requested approval row is
+  // resolved first; without one there is nothing to decide on. (The old static Modal.confirm + window.prompt
+  // flow never rendered under React 19 — antd 5's static methods need a React ≤18 renderer — so the inputs
+  // live in the row and the confirmation is the repository's shared ConfirmAction popconfirm.)
+  const decide = async (run: WorkflowRunRow, step: WorkflowStepRow, decision: 'approved' | 'rejected'): Promise<void> => {
+    const key = `${run.id}:${step.step_key}`;
+    const form = gateForm.key === key ? gateForm : { key, login: '', item: '' };
+    const login = form.login.trim();
+    const item = form.item.trim();
+    if (login === '') {
+      setMessage('请先填写声称的 GitHub 登录名（仅为比对输入，授权以 GitHub 评论核验为准）');
+      return;
+    }
+    setBusy(key);
     setMessage('');
     try {
-      await decideWorkflowGate(run.id, stepKey, { decision, actor: '本机操作者' });
+      const page = await listApprovals({ runId: run.id, decision: 'requested' });
+      const approval: ApprovalRowView | undefined = page.approvals.find(row => row.step_id === step.id);
+      if (approval === undefined) throw new ApiError('该门禁没有待批审批行，请刷新后重试', 409);
+      if (approval.external_work_item_id === null && item === '') {
+        throw new ApiError('该审批未绑定 hulane 工单：请填写工单 ID（REQ-…/BUG-…）以便核验通道读取', 400);
+      }
+      const result = await submitApprovalDecision(approval.id, {
+        decision, claimedLogin: login,
+        ...(item !== '' ? { hulaneWorkItemId: item } : {}),
+      });
       if (!mounted.current) return;
+      setMessage(`决策已提交：${decision === 'approved' ? '已批准' : '已拒绝'} · ${result.receipt.summary}`);
       const detail = await getWorkflowRun(run.id);
       if (!mounted.current) return;
       setSelection({ run, steps: detail.steps });
       await refresh();
     } catch (error) {
-      if (mounted.current) setMessage(error instanceof ApiError ? error.message : '决策失败，请重试');
+      if (mounted.current) setMessage(error instanceof ApiError ? error.message : '决策失败，审批保持待批');
     } finally {
       if (mounted.current) setBusy('');
     }
@@ -153,12 +182,31 @@ export function WorkflowRunsPanel() {
                   <Tag>{step.kind}</Tag>
                   {step.error !== null && <Text type="danger" style={{ fontSize: 12 }}>{step.error.slice(0, 60)}</Text>}
                   {step.skip_reason !== null && <Text type="secondary" style={{ fontSize: 12 }}>{step.skip_reason.slice(0, 60)}</Text>}
-                  {step.status === 'waiting_approval' && <>
-                    <Button size="small" type="primary" aria-label={`批准门禁 ${step.step_key}`} loading={busy === `${row.id}:${step.step_key}`}
-                      onClick={() => void decide(row, step.step_key, 'approved')}>批准</Button>
-                    <Button size="small" danger aria-label={`拒绝门禁 ${step.step_key}`} loading={busy === `${row.id}:${step.step_key}`}
-                      onClick={() => void decide(row, step.step_key, 'rejected')}>拒绝</Button>
-                  </>}
+                  {step.status === 'waiting_approval' && (() => {
+                    const formKey = `${row.id}:${step.step_key}`;
+                    const form = gateForm.key === formKey ? gateForm : { key: formKey, login: '', item: '' };
+                    const verifying = busy === formKey;
+                    return <Space size={8} wrap aria-label={`门禁决策 ${step.step_key}`}>
+                      <Input style={{ width: 200 }} placeholder="你的 GitHub 登录名"
+                        aria-label={`声称的 GitHub 登录名 ${step.step_key}`} value={form.login} maxLength={39}
+                        disabled={verifying}
+                        onChange={event => setGateForm({ key: formKey, login: event.target.value, item: form.item })} />
+                      <Input style={{ width: 220 }} placeholder="hulane 工单 ID（未绑定时必填）"
+                        aria-label={`门禁 hulane 工单 ID ${step.step_key}`} value={form.item} disabled={verifying}
+                        onChange={event => setGateForm({ key: formKey, login: form.login, item: event.target.value })} />
+                      <ConfirmAction size="small" label="批准" okText="确认批准"
+                        title={`确认批准门禁 ${step.step_key}？`}
+                        description="决策经受控核验通道提交：系统将核验 hulane 工单 Issue 的证明评论，核验一致后回执落库并放行。"
+                        disabled={verifying} loading={verifying}
+                        onConfirm={() => void decide(row, step, 'approved')} />
+                      <ConfirmAction size="small" danger label="拒绝" okText="确认拒绝"
+                        title={`确认拒绝门禁 ${step.step_key}？`}
+                        description="拒绝后本次门禁终止，运行结束为失败；核验通道仍须可达，回执落库留痕。"
+                        disabled={verifying} loading={verifying}
+                        onConfirm={() => void decide(row, step, 'rejected')} />
+                      <Text type="secondary" style={{ fontSize: 12 }}>此登录名仅为比对输入，授权以 GitHub 评论核验为准。</Text>
+                    </Space>;
+                  })()}
                 </Space>)}
               </Space>
             : <Text type="secondary" style={{ fontSize: 12 }}>点击行以查看步骤状态</Text>,

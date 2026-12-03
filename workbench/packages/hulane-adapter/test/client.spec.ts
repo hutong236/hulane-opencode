@@ -113,3 +113,78 @@ test('an unknown tool is a protocol error, not a crash', async () => {
     assert.equal(still.structured.item.id, opened.structured.item.id);
   });
 });
+
+test('hulane_transition verifies the human approval and applies approve_requirement (REQ-7 surface)', async () => {
+  await withClient({}, async (client) => {
+    const opened = await client.call<Record<string, any>>('hulane_open_work_item', openArgs);
+    const id = opened.structured.item.id;
+    await client.call('hulane_flush', { id, actor: 'orchestrator', evidence: '联调在线窗口' });
+    const transitioned = await client.call<Record<string, any>>('hulane_transition', {
+      id, event: 'approve_requirement', actor: 'human:hutong236', evidence: 'workbench 审批中心决策',
+    });
+    assert.equal(transitioned.structured.verified, true);
+    assert.equal(transitioned.structured.actor, 'hutong236');
+    assert.equal(transitioned.structured.event, 'approve_requirement');
+    assert.match(transitioned.structured.proof, /^HULANE_APPROVAL approve_requirement REQ-\d+ revision=2$/);
+    assert.equal(transitioned.structured.item.status, 'ready');
+    assert.equal(transitioned.structured.item.revision, 3);
+  });
+});
+
+test('hulane_transition refuses the approval comment failure modes with the real hulane wording', async () => {
+  await withClient({}, async (client) => {
+    const opened = await client.call<Record<string, any>>('hulane_open_work_item', openArgs);
+    const id = opened.structured.item.id;
+    await client.call('hulane_flush', { id, actor: 'orchestrator', evidence: '联调在线窗口' });
+    // The comment author's login does not match: hulane answers no-current-comment with the expected proof.
+    await withClient({ FAKE_HULANE_APPROVAL_LOGIN: 'someone-else' }, async (mismatched) => {
+      // A fresh client over the same fake env: its store is empty, so the item is re-created and flushed.
+      const reOpened = await mismatched.call<Record<string, any>>('hulane_open_work_item', openArgs);
+      const reId = reOpened.structured.item.id;
+      await mismatched.call('hulane_flush', { id: reId, actor: 'orchestrator', evidence: '联调在线窗口' });
+      await assert.rejects(
+        () => mismatched.call('hulane_transition', {
+          id: reId, event: 'approve_requirement', actor: 'human:hutong236', evidence: 'e',
+        }),
+        (error: unknown) => error instanceof HulaneToolError &&
+          /No current-revision GitHub human approval comment found: HULANE_APPROVAL approve_requirement/.test(error.message),
+      );
+    });
+  });
+});
+
+test('hulane_transition refuses a permission-less author and a revision-drifted proof', async () => {
+  await withClient({ FAKE_HULANE_VERIFY_MODE: 'no_permission' }, async (client) => {
+    const opened = await client.call<Record<string, any>>('hulane_open_work_item', openArgs);
+    const id = opened.structured.item.id;
+    await client.call('hulane_flush', { id, actor: 'orchestrator', evidence: '联调在线窗口' });
+    await assert.rejects(
+      () => client.call('hulane_transition', { id, event: 'approve_requirement', actor: 'human:hutong236', evidence: 'e' }),
+      (error: unknown) => error instanceof HulaneToolError &&
+        /lacks write\/maintain\/admin repository permission/.test(error.message),
+    );
+  });
+  await withClient({ FAKE_HULANE_VERIFY_MODE: 'revision_drift' }, async (client) => {
+    const opened = await client.call<Record<string, any>>('hulane_open_work_item', openArgs);
+    const id = opened.structured.item.id;
+    await client.call('hulane_flush', { id, actor: 'orchestrator', evidence: '联调在线窗口' });
+    // The proof the drift reports names revision+1: the workbench's proof (built from the status read) mismatches.
+    await assert.rejects(
+      () => client.call('hulane_transition', { id, event: 'approve_requirement', actor: 'human:hutong236', evidence: 'e' }),
+      (error: unknown) => error instanceof HulaneToolError && /revision=3/.test(error.message),
+    );
+  });
+});
+
+test('hulane_transition without a flushed Issue is refused, and the whole store answers a bare status', async () => {
+  await withClient({}, async (client) => {
+    const opened = await client.call<Record<string, any>>('hulane_open_work_item', openArgs);
+    const id = opened.structured.item.id;
+    await assert.rejects(
+      () => client.call('hulane_transition', { id, event: 'approve_requirement', actor: 'human:hutong236', evidence: 'e' }),
+      (error: unknown) => error instanceof HulaneToolError && /flushed GitHub Issue/.test(error.message),
+    );
+    const store = await client.call<Record<string, any>>('hulane_status', {});
+    assert.ok(store.structured.items[id] !== undefined, 'the bare status lists every item');
+  });
+});

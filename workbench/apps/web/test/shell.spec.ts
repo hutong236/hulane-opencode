@@ -3,9 +3,9 @@ import test from 'node:test';
 import { sections, defaultSection, getSection, isSection } from '../src/routes.ts';
 import { getHealth, requestJson, ApiError } from '../src/api/client.ts';
 
-test('six route paths are unique, support reload and trailing slash', () => {
-  assert.equal(sections.length, 6);
-  assert.equal(new Set(sections.map(x => x.path)).size, 6);
+test('seven route paths are unique, support reload and trailing slash', () => {
+  assert.equal(sections.length, 7);
+  assert.equal(new Set(sections.map(x => x.path)).size, 7);
   for (const item of sections) {
     assert.equal(getSection(item.path), item);
     assert.equal(getSection(`${item.path}/`), item);

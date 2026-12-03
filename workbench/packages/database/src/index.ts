@@ -44,9 +44,13 @@ export type {
 } from './execution-events.js';
 export { redactPayload, TRUNCATION_MARKER } from './redaction.js';
 export type { RedactOptions } from './redaction.js';
-export { WorkflowRepository, WorkflowDefinitionInvalidError, WorkflowStepConflictError } from './workflows.js';
+export {
+  WorkflowRepository, WorkflowDefinitionInvalidError, WorkflowStepConflictError, ApprovalScopeDriftError,
+  DEFAULT_APPROVAL_EXPIRES_MS, APPROVAL_PROOF_PATTERN,
+} from './workflows.js';
 export type {
   WorkflowDefinitionRecord, WorkflowRunRecord, WorkflowStepRecord, WorkflowRunDetail,
+  ApprovalRecord, ApprovalDecision, ApprovalSource, GateVerificationReceipt,
 } from './workflows.js';
 export {
   validateWorkflowDefinition, readyStepKeys, STEP_KINDS,

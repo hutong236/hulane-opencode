@@ -258,7 +258,8 @@ test('a version-11 database gains the event streams on the next start: its event
   // The next start of the Workbench: migration 12 rebuilds the table under the same name, rows intact.
   const database = new WorkbenchDatabase({ dataDirectory: dir });
   try {
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 12);
+    // Migration 13 (the approval center) rides along on the same start; the stream rebuild is unchanged.
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 13);
     const columns = (database.connection.prepare('PRAGMA table_info(execution_events)').all() as Array<{ name: string }>)
       .map(column => column.name);
     for (const column of ['job_id', 'project_id']) assert.ok(columns.includes(column), column);

@@ -8,6 +8,14 @@
  *   FAKE_HULANE_HANG_TOOL=<name> that tool never answers (a timeout probe)
  *   FAKE_HULANE_NEXT_ID=REQ-77   the id the next open_work_item allocates
  *   FAKE_HULANE_REPOSITORY=r/o   the repository the store claims (a mismatched --repository is refused)
+ *
+ * REQ-7 added the human-approval surface the workbench approval center drives:
+ *   FAKE_HULANE_APPROVAL_LOGIN=u  the login whose GitHub comment matches the current revision's proof text;
+ *                                 any other login fails with hulane's own no-comment wording
+ *   FAKE_HULANE_VERIFY_MODE=no_comment      hulane_transition answers hulane's no-current-comment error
+ *   FAKE_HULANE_VERIFY_MODE=no_permission   hulane_transition answers the missing-permission error
+ *   FAKE_HULANE_VERIFY_MODE=revision_drift  hulane_transition verifies against revision+1 (proof drift)
+ *   FAKE_HULANE_FAIL_TRANSITION=<msg>       hulane_transition answers isError with the given message text
  */
 import process from 'node:process';
 import readline from 'node:readline';
@@ -17,6 +25,7 @@ const env = process.env;
 const items = new Map();
 let seq = 0;
 const now = () => new Date().toISOString();
+const AUTH_EVENTS = new Set(['approve_requirement', 'approve_merge', 'approve_tag', 'approve_skip']);
 if (env.FAKE_HULANE_SEED) {
   const [id, status, revision] = env.FAKE_HULANE_SEED.split(':');
   const number = 55;
@@ -102,6 +111,10 @@ function persistStore() {
 }
 
 function status(args) {
+  if (args.id === undefined || args.id === null || args.id === '') {
+    // The whole store, the way the real server's readStore answers: the approval center's queue source.
+    return { items: Object.fromEntries(items), projection_file: '/fake/projection.md' };
+  }
   const item = items.get(args.id);
   if (item === undefined) throw new Error(`${args.id}: no such work item`);
   if (args.refresh_from_github === true) {
@@ -113,6 +126,65 @@ function status(args) {
   return { item, facts: null };
 }
 
+/** The proof text hulane's human-approval check requires for one item's current revision. */
+function expectedProof(item, event) {
+  return `HULANE_APPROVAL ${event} ${item.id} revision=${item.revision}`;
+}
+
+/**
+ * The human-approval verification the real server runs before an approve_* event lands: the actor must name a
+ * real login, the item must be flushed to an Issue, and a comment by that login must carry the exact proof of
+ * the item's current revision. The fake simulates the outcome space — the comment exists (APPROVAL_LOGIN or
+ * unset), no comment, no permission, or the revision having moved under the proof.
+ */
+function verifyHumanApproval(item, args) {
+  const match = String(args.actor ?? '').match(/^human:([A-Za-z0-9-]+)$/);
+  if (!match) throw new Error('Human approval actor must be a real GitHub login');
+  if (item.issue_pending === true || !Number.isInteger(item.issue_number) || item.issue_number < 1) {
+    throw new Error('Human approval requires a flushed GitHub Issue; run hulane_flush first');
+  }
+  if (env.FAKE_HULANE_VERIFY_MODE === 'no_permission') {
+    throw new Error('GitHub approval author lacks write/maintain/admin repository permission');
+  }
+  const revision = env.FAKE_HULANE_VERIFY_MODE === 'revision_drift' ? item.revision + 1 : item.revision;
+  const expected = `HULANE_APPROVAL ${args.event} ${item.id} revision=${revision}`;
+  // The comment a person left carries the revision the workbench read; a drift moved the requirement past it,
+  // so the stored comment no longer matches whatever the check expects now.
+  const commented = env.FAKE_HULANE_VERIFY_MODE !== 'no_comment' &&
+    env.FAKE_HULANE_VERIFY_MODE !== 'revision_drift' &&
+    (env.FAKE_HULANE_APPROVAL_LOGIN === undefined ||
+      env.FAKE_HULANE_APPROVAL_LOGIN.toLowerCase() === match[1].toLowerCase());
+  if (!commented) throw new Error('No current-revision GitHub human approval comment found: ' + expected);
+  return { verified: true, event: args.event, actor: match[1], issue_number: item.issue_number, proof: expected };
+}
+
+function transition(args) {
+  if (env.FAKE_HULANE_FAIL_TRANSITION) throw new Error(env.FAKE_HULANE_FAIL_TRANSITION);
+  const item = items.get(args.id);
+  if (item === undefined) throw new Error(`${args.id}: no such work item`);
+  if (AUTH_EVENTS.has(args.event)) {
+    const receipt = verifyHumanApproval(item, args);
+    // The state machine's approve_requirement: waiting_approval → ready, Gate A trace recorded.
+    if (args.event === 'approve_requirement') {
+      if (item.status !== 'waiting_approval') {
+        throw new Error(`${args.id} is ${item.status}; approve_requirement applies to waiting_approval`);
+      }
+      item.status = 'ready';
+      item.approval_source = 'issue_stop';
+      item.human_approval = 'approved';
+    }
+    item.revision += 1;
+    item.updated_at = now();
+    item.history = [...(item.history ?? []), {
+      revision: item.revision, event: args.event, from: 'waiting_approval', to: item.status,
+      actor: args.actor, evidence: args.evidence, at: now(),
+    }];
+    persistStore();
+    return { ...receipt, item, projection_file: '/fake/projection.md', github: { skipped: false } };
+  }
+  throw new Error(`Unsupported transition event: ${args.event}`);
+}
+
 const tools = {
   hulane_open_work_item: {
     required: ['title', 'type', 'risk_level', 'delivery_required', 'skip_allowed', 'planner_summary', 'acceptance_criteria'],
@@ -120,6 +192,7 @@ const tools = {
   },
   hulane_flush: { required: ['id', 'actor', 'evidence'], run: flush },
   hulane_status: { required: [], run: status },
+  hulane_transition: { required: ['id', 'event', 'actor', 'evidence'], run: transition },
 };
 
 for (const [name, tool] of Object.entries(tools)) {

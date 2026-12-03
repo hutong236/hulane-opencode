@@ -28,12 +28,14 @@ export interface WorkflowAdvanceOptions {
 
 export function enqueueWorkflowAdvance(database: WorkbenchDatabase, runId: string, projectId: string): void {
   // Every advance is its own submission: the queue retries THIS job on failure, and the gate's release
-  // enqueues the next one. Same-run advances are serialized by the per-project mutex.
+  // enqueues the next one. Same-run advances are serialized by the per-project mutex. The run id rides the
+  // row too, so the approval reaper can find and stop the advance a gate suspension left behind.
   database.jobs.enqueue({
     kind: 'workflow.advance',
     projectId,
     idempotencyKey: `wf-adv-${runId}-${randomUUID()}`,
     payload: { runId },
+    workflowRunId: runId,
     maxAttempts: 3,
   });
 }

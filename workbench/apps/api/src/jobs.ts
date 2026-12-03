@@ -3,6 +3,8 @@ import {
   HULANE_DEV_TEMPLATE,
   JobConflictError, WorkbenchDatabase, WorkflowDefinitionInvalidError, type JobState,
 } from '@hulane/workbench-database';
+import type { ApprovalCenterService } from './approvals.js';
+import { approvalFailure } from './approvals.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SESSION_ID = /^ses_[A-Za-z0-9]+$/;
@@ -28,10 +30,13 @@ function failure(reply: FastifyReply, error: unknown) {
 
 /**
  * The job API of WB-012: enqueue (idempotent by key), read the queue and one job with its attempts, cancel,
- * and approve what waited at a gate. Nothing here runs anything — the standalone Worker claims from the same
- * database — so a job enqueued from a page keeps running with the page closed and the API restarted.
+ * and the workflow endpoints of WB-013. Nothing here runs anything — the standalone Worker claims from the
+ * same database — so a job enqueued from a page keeps running with the page closed and the API restarted.
+ * (REQ-7: a gate-waiting job resumes only through the approval center's controlled channel.)
  */
-export function registerJobRoutes(app: FastifyInstance, database: () => WorkbenchDatabase): void {
+export function registerJobRoutes(
+  app: FastifyInstance, database: () => WorkbenchDatabase, approvals: ApprovalCenterService,
+): void {
   const BASE = '/api/jobs';
 
   app.post<{ Body: unknown }>(BASE, async (request, reply) => {
@@ -90,13 +95,9 @@ export function registerJobRoutes(app: FastifyInstance, database: () => Workbenc
     } catch (error) { return failure(reply, error); }
   });
 
-  app.post<{ Params: { jobId: string }; Body: unknown }>(`${BASE}/:jobId/approve`, async (request, reply) => {
-    try {
-      const job = jobOf(request.params.jobId);
-      if (job === null) return reply.code(404).send({ error: 'Job not found' });
-      return database().jobs.approve(request.params.jobId);
-    } catch (error) { return failure(reply, error); }
-  });
+  // REQ-7 收口:the bare `POST /api/jobs/:jobId/approve` route is gone — a waiting job resumes only through a
+  // verified approval decision (`jobs.approve()` stays a repository-internal method the verified path calls),
+  // never through a bare HTTP button.
 
   // The workflow endpoints of WB-013: define, start a run (its advance rides the job queue), decide a gate.
   app.post<{ Body: unknown }>('/api/workflows', async (request, reply) => {
@@ -193,30 +194,35 @@ export function registerJobRoutes(app: FastifyInstance, database: () => Workbenc
     }
   });
 
+  // REQ-7 收口:the gate decision is a thin delegate onto the approval center's controlled channel — the
+  // claimed login is an input the hulane exchange compares against, and only a verified receipt lands. No
+  // receipt, no write; a refusal or an unreachable channel is a 502 with the approval untouched.
   app.post<{ Params: { runId: string; stepKey: string }; Body: unknown }>(
     '/api/workflows/runs/:runId/gate/:stepKey', async (request, reply) => {
       const body = bodyOf(request.body);
       try {
         if (typeof body.decision !== 'string' || !['approved', 'rejected'].includes(body.decision) ||
-            typeof body.actor !== 'string' || !body.actor.trim()) {
-          throw new Error('decision (approved|rejected) and actor are required');
+            typeof body.claimedLogin !== 'string' || !body.claimedLogin.trim()) {
+          throw new Error('decision (approved|rejected) and claimedLogin are required');
         }
         const detail = database().workflows.detail(request.params.runId);
         if (detail === null) return reply.code(404).send({ error: 'Workflow run not found' });
-        const step = database().workflows.decideGateApproval(
-          request.params.runId, request.params.stepKey, body.decision as 'approved' | 'rejected', body.actor);
-        // An approval re-enqueues the next advance: the walk resumes with no page and no request involved.
-        // (A rejection stopped the run — nothing walks on.)
-        if (body.decision === 'approved') {
-          const item = database().connection.prepare('SELECT project_id FROM work_items WHERE id = ?')
-            .get(detail.run.work_item_id) as { project_id: string } | undefined;
-          if (item !== undefined) {
-            const { enqueueWorkflowAdvance } = await import('@hulane/workbench-worker');
-            enqueueWorkflowAdvance(database(), request.params.runId, item.project_id);
-          }
+        const step = detail.steps.find(candidate => candidate.step_key === request.params.stepKey);
+        if (step === undefined) return reply.code(404).send({ error: 'Workflow step not found' });
+        const requested = database().connection.prepare(`
+          SELECT id FROM approvals WHERE run_id = ? AND step_id = ? AND decision = 'requested'
+          ORDER BY created_at DESC LIMIT 1
+        `).get(request.params.runId, step.id) as { id: string } | undefined;
+        if (requested === undefined) {
+          return reply.code(409).send({ error: 'This gate has no requested approval to decide', reason: 'conflict' });
         }
-        return step;
-      } catch (error) { return failure(reply, error); }
+        const result = await approvals.decide(requested.id, {
+          decision: body.decision as 'approved' | 'rejected',
+          claimedLogin: body.claimedLogin,
+          ...(typeof body.hulaneWorkItemId === 'string' ? { hulaneWorkItemId: body.hulaneWorkItemId } : {}),
+        });
+        return result.step;
+      } catch (error) { return approvalFailure(reply, error); }
     });
 
   // The demo echo job the built-in worker handler serves; real kinds arrive with the execution stages.

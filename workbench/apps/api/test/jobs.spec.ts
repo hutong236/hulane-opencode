@@ -8,6 +8,22 @@ import { WorkerRuntime } from '@hulane/workbench-worker';
 import { buildApp } from '../src/app.js';
 import { createWorkflowAdvanceHandler } from '@hulane/workbench-worker';
 
+/** The fake hulane-control server the controlled approval channel of REQ-7 verifies decisions through. */
+const FAKE_HULANE = [process.execPath,
+  new URL('../../../packages/hulane-adapter/test/fake-hulane.mjs', import.meta.url).pathname];
+
+/** Points the app's hulane clients at the fake for one test; the env is read at MCP spawn time. */
+function withFakeHulaneEnv(env: Record<string, string>, run: () => Promise<void>): Promise<void> {
+  const saved = Object.entries(env).map(([key, value]) => [key, process.env[key]] as const);
+  for (const [key, value] of Object.entries(env)) process.env[key] = value;
+  return run().finally(() => {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+}
+
 const content: RequirementContent = {
   title: 't', background: '', goal: '', scope: '', priority: 'high', risk: '',
   environment: '扩容依赖 MySQL', acceptanceCriteria: [{ id: 'AC-1', text: 'a' }],
@@ -33,7 +49,7 @@ function fixture() {
     actor: 'alice', summary: '初稿',
   });
   const versionId = database.requirements.versions(requirement.id).at(-1)!.id;
-  const app = buildApp({ database });
+  const app = buildApp({ database, hulane: { command: FAKE_HULANE, callTimeoutMs: 5_000 } });
   const worker = new WorkerRuntime({ workerId: 'api-test-worker', pollIntervalMs: 50, database });
   worker.handle('workbench.echo', async job => ({
     outcome: 'succeeded',
@@ -99,7 +115,7 @@ test('the list filters by project and state; one job reads with its attempts', a
   } finally { await f.dispose(); }
 });
 
-test('cancel and approve over HTTP drive the state machine the worker honors', async (t) => {
+test('cancel over HTTP drives the state machine the worker honors; the bare approve route is gone (REQ-7)', async (t) => {
   const f = fixture();
   try {
     // A pending job cancels at once and is never handed to the worker.
@@ -110,24 +126,29 @@ test('cancel and approve over HTTP drive the state machine the worker honors', a
     const after = await f.call('GET', `/api/jobs/${p.json().id}`);
     assert.equal(after.json().job.state, 'cancelled');
 
-    // A gate-paused job is approved over HTTP and then finishes on the worker's next turn.
+    // REQ-7 收口:a gate-paused job no longer resumes through a bare HTTP button — the route is gone and the
+    // suspended job stays waiting until a verified approval decision (the approval center's channel) moves it.
     const worker = new WorkerRuntime({ workerId: 'gate-worker', pollIntervalMs: 50, database: f.database });
     worker.handle('k2', async () => ({ outcome: 'waiting_approval', reason: '需要确认' }));
     try {
       const g = await f.call('POST', '/api/jobs', { kind: 'k2', projectId: f.cmdb.id, idempotencyKey: 'api-key-g1-0001' });
       await worker.turn();
-      assert.equal((await f.call('GET', `/api/jobs/${g.json().id}`)).json().job.state, 'waiting_approval');
+      const paused = (await f.call('GET', `/api/jobs/${g.json().id}`)).json().job;
+      assert.equal(paused.state, 'waiting_approval');
       const approved = await f.call('POST', `/api/jobs/${g.json().id}/approve`);
-      assert.equal(approved.json().state, 'pending');
+      assert.equal(approved.status, 404, 'the bare approve route is deleted');
+      const still = (await f.call('GET', `/api/jobs/${g.json().id}`)).json().job;
+      assert.equal(still.state, 'waiting_approval', 'nothing moved the paused job');
+      // The repository-internal resume the verified decision path calls still works.
+      f.database.jobs.approve(g.json().id);
       worker.handle('k2', async job => ({ outcome: 'succeeded', result: { after: job.kind } }));
       await worker.turn();
       const done = await f.call('GET', `/api/jobs/${g.json().id}`);
       assert.equal(done.json().job.state, 'succeeded');
     } finally { await worker.stop(); }
 
-    // An unknown job answers 404 for both actions.
+    // An unknown job answers 404 for the cancel action.
     assert.equal((await f.call('POST', '/api/jobs/00000000-0000-0000-0000-000000000000/cancel')).status, 404);
-    assert.equal((await f.call('POST', '/api/jobs/00000000-0000-0000-0000-000000000000/approve')).status, 404);
     void content;
   } finally { await f.dispose(); }
 });
@@ -183,18 +204,43 @@ test('the workflow API: define, start a run, the advance rides the queue, the ga
     assert.equal(paused.json().run.status, 'waiting_approval');
     assert.deepEqual(paused.json().steps.map((row: { status: string }) => row.status),
       ['succeeded', 'waiting_approval', 'pending']);
-    // The gate decision carries the person's name; then the released advance finishes the run.
-    const decided = await f.call('POST', `/api/workflows/runs/${runId}/gate/gate`,
+    // REQ-7 收口:the gate decision goes through the controlled channel — the claimed login is only an input;
+    // the fake hulane-control verifies (its unset approval mode accepts any login's comment) and the verified
+    // receipt lands. A bare actor string is refused with 400 before any channel call.
+    const bare = await f.call('POST', `/api/workflows/runs/${runId}/gate/gate`,
       { decision: 'approved', actor: 'alice' });
-    assert.equal(decided.json().status, 'succeeded');
-    await f.worker.turn();
-    const done = await f.call('GET', `/api/workflows/runs/${runId}`);
-    assert.equal(done.json().run.status, 'succeeded');
-    assert.deepEqual(done.json().steps.map((row: { status: string }) => row.status),
-      ['succeeded', 'succeeded', 'succeeded']);
-    // The audit is one GET away.
-    assert.deepEqual(done.json().events.map((row: { event_type: string }) => row.event_type),
-      ['run_created', 'step_started', 'step_succeeded', 'step_started', 'gate_requested',
-       'gate_approved', 'step_started', 'step_succeeded', 'run_succeeded']);
+    assert.equal(bare.status, 400, 'body.actor alone is no longer accepted');
+    const undecidable = await f.call('POST', `/api/workflows/runs/${runId}/gate/gate`,
+      { decision: 'approved', claimedLogin: 'alice' });
+    assert.equal(undecidable.status, 400, 'no hulane work item, no channel exchange');
+
+    await withFakeHulaneEnv({ FAKE_HULANE_SEED: 'REQ-701:waiting_approval:1' }, async () => {
+      const decided = await f.call('POST', `/api/workflows/runs/${runId}/gate/gate`,
+        { decision: 'approved', claimedLogin: 'alice', hulaneWorkItemId: 'REQ-701' });
+      assert.equal(decided.status, 200, decided.json().error ?? '');
+      assert.equal(decided.json().status, 'succeeded');
+      await f.worker.turn();
+      const done = await f.call('GET', `/api/workflows/runs/${runId}`);
+      assert.equal(done.json().run.status, 'succeeded');
+      assert.deepEqual(done.json().steps.map((row: { status: string }) => row.status),
+        ['succeeded', 'succeeded', 'succeeded']);
+      // The audit is one GET away; the human decision event carries the receipt summary.
+      assert.deepEqual(done.json().events.map((row: { event_type: string }) => row.event_type),
+        ['run_created', 'step_started', 'step_succeeded', 'step_started', 'gate_requested',
+         'approval_item_bound', 'gate_approved', 'step_started', 'step_succeeded', 'run_succeeded']);
+      const gateEvent = done.json().events.find((row: { event_type: string }) => row.event_type === 'gate_approved');
+      assert.equal(gateEvent.payload.actor, 'alice');
+      assert.match(String(gateEvent.payload.receipt.summary), /hulane-control 核验通过/);
+      // The approvals row carries the verified decision: who, the receipt bytes, the event anchor.
+      const approval = f.database.connection.prepare(
+        'SELECT * FROM approvals WHERE run_id = ? AND decision = ?').get(runId, 'approved') as
+        { verified_by: string; verification_json: string; evidence_event_seq: number; external_work_item_id: string };
+      assert.equal(approval.verified_by, 'alice');
+      assert.equal(approval.external_work_item_id, 'REQ-701');
+      const verification = JSON.parse(approval.verification_json) as { verified: boolean; proof: string };
+      assert.equal(verification.verified, true);
+      assert.match(verification.proof, /^HULANE_APPROVAL approve_requirement REQ-701 revision=1$/);
+      assert.ok(approval.evidence_event_seq >= 1);
+    });
   } finally { await f.dispose(); }
 });
