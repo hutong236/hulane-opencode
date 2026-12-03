@@ -88,9 +88,10 @@ skipped 时就绪;跳过的步骤其后继视其为已完成;依赖未就绪的�
 
 ### Requirement: 步骤推进留序审计
 
-每次步骤与运行的状态变化 SHALL 产生顺序执行事件:同一运行内 seq 严格递增且唯一,可按序回
-放;事件覆盖运行创建、步骤启动/成功/失败/跳过、门禁请求与人工决策、运行结算,人工决策事件
-SHALL 标记 human 来源并记录决策人与决策。
+每次步骤与运行的状态变化 SHALL 产生顺序执行事件：同一运行内 seq 严格递增且唯一，可按序回放；事件
+覆盖运行创建、步骤启动/成功/失败/跳过、门禁请求、审批项绑定、人工决策、审批作废（范围漂移与超时
+收割）与运行结算；人工决策事件 SHALL 标记 human 来源并携带核验登录名与回执摘要（经 hulane-control
+核验通道产生，绝不只是裸 actor 字符串），决策行 SHALL 记录该事件 seq 作为锚点。
 
 #### Scenario: 推进产生顺序事件
 
@@ -100,29 +101,32 @@ SHALL 标记 human 来源并记录决策人与决策。
 #### Scenario: 人工决策留名
 
 - WHEN 人员对门禁步骤作出批准或拒绝
-- THEN 审计出现 human 来源的 gate_approved/gate_rejected 事件,载荷含决策人
+- THEN 审计出现 human 来源的 gate_approved/gate_rejected 事件，载荷含核验登录名与回执摘要，决策行记录该事件 seq
 
 ### Requirement: 审批门挂起与恢复
 
-命中审批门的步骤 SHALL 挂起为 waiting_approval(运行同步挂起),审批决策留 `approvals`
-记录:批准使步骤以该决策为工作直接结算为 succeeded、运行恢复 running 并由队列续走下一次推
-进;拒绝使步骤失败(错误为审批拒绝)、运行终结为 failed 且后继保持 pending。决策仅对存在
-requested 决策行的 waiting_approval 步骤有效。
+命中审批门的步骤 SHALL 挂起为 waiting_approval（运行同步挂起），并在 `approvals` 留 requested 决策
+行：行随请求冻结决策范围（运行当时 frozen_sha256 与目标仓库/分支）和过期窗口；此后每次决策 MUST
+携带 hulane-control 核验回执（verified、proof 与 hulane MCP 来源），拒绝裸 actor 决策。批准使步骤以
+该决策为工作直接结算为 succeeded、运行恢复 running、挂起的推进作业回队续走下一次推进；拒绝使步骤
+失败（错误为审批拒绝）、运行终结为 failed 且后继保持 pending、挂起的推进作业被终止。决策仅对存在
+requested 决策行的 waiting_approval 步骤有效；范围漂移的决策被拒绝且审批作废留原因（见
+workbench-approval-center），legacy 决策行不受超时收割。
 
 #### Scenario: 审批门批准后恢复
 
-- WHEN 人员批准挂起步骤
-- THEN 步骤离开 waiting_approval 结算为 succeeded,运行恢复并由队列续走推进
+- WHEN 人员以核验成功的回执批准挂起步骤
+- THEN 步骤离开 waiting_approval 结算为 succeeded，运行恢复，挂起的推进作业回队续走推进
 
 #### Scenario: 审批拒绝停住运行
 
-- WHEN 人员拒绝挂起步骤
-- THEN 步骤失败、运行终结为 failed,后继保持 pending
+- WHEN 人员以受控通道提交拒绝
+- THEN 步骤失败、运行终结为 failed，后继保持 pending，挂起的推进作业被终止
 
 #### Scenario: 门禁请求留决策记录
 
 - WHEN 运行中的门禁步骤请求审批
-- THEN 步骤与运行转为 waiting_approval,approvals 出现 requested 决策行
+- THEN 步骤与运行转为 waiting_approval，approvals 出现 requested 决策行并携带冻结范围与过期窗口
 
 ### Requirement: 推进经作业队列驱动
 

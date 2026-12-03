@@ -1,0 +1,826 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>人工审批 · REQ-7 原型</title>
+<style>
+/* ---------- 令牌：取自 workbench/apps/web/src/style.css 与 antd 预设色板，与 REQ-6 原型同套变量，明暗经变量翻转 ---------- */
+:root{
+  --primary:#1677ff; --primary-hover:#4096ff;
+  --bg-layout:#f5f7fa; --bg-container:#ffffff; --bg-sider:#001529;
+  --text:#172033; --text-secondary:rgba(23,32,51,.52); --text-tertiary:rgba(23,32,51,.36);
+  --border:#d9d9d9; --border-soft:#e8edf2; --split:#f0f0f0;
+  --row-hover:#f5f7fa; --row-selected:#e6f4ff; --table-head:#fafafa; --inset:#f5f7fa;
+  --shadow-card:0 1px 2px rgba(23,32,51,.04);
+  --shadow-pop:0 6px 16px rgba(23,32,51,.12);
+  --tag-processing-bg:#e6f4ff; --tag-processing-bd:#91caff; --tag-processing-tx:#0958d9;
+  --tag-success-bg:#f6ffed;    --tag-success-bd:#b7eb8f;    --tag-success-tx:#389e0d;
+  --tag-error-bg:#fff1f0;      --tag-error-bd:#ffccc7;      --tag-error-tx:#cf1322;
+  --tag-warning-bg:#fffbe6;    --tag-warning-bd:#ffe58f;    --tag-warning-tx:#d48806;
+  --tag-orange-bg:#fff7e6;     --tag-orange-bd:#ffd591;     --tag-orange-tx:#d46b08;
+  --tag-volcano-bg:#fff2e8;    --tag-volcano-bd:#ffbb96;    --tag-volcano-tx:#d4380d;
+  --tag-default-bg:#fafafa;    --tag-default-bd:#d9d9d9;    --tag-default-tx:rgba(23,32,51,.7);
+  --wait:#d48806; --danger:#cf1322; --ok:#389e0d; --mcp:#722ed1;
+  --focus-ring:0 0 0 2px rgba(22,119,255,.15);
+}
+[data-theme="dark"]{
+  --primary:#1677ff; --primary-hover:#3c89e8;
+  --bg-layout:#111318; --bg-container:#181b20; --bg-sider:#001529;
+  --text:rgba(255,255,255,.85); --text-secondary:rgba(255,255,255,.45); --text-tertiary:rgba(255,255,255,.3);
+  --border:#30343a; --border-soft:#30343a; --split:#26282d;
+  --row-hover:#1f232b; --row-selected:#111a2c; --table-head:#1f232b; --inset:#111318;
+  --shadow-card:0 1px 2px rgba(0,0,0,.3);
+  --shadow-pop:0 6px 16px rgba(0,0,0,.45);
+  --tag-processing-bg:#111a2c; --tag-processing-bd:#15395b; --tag-processing-tx:#3c89e8;
+  --tag-success-bg:#162312;    --tag-success-bd:#274916;    --tag-success-tx:#49aa19;
+  --tag-error-bg:#2a1616;      --tag-error-bd:#5c1f1f;      --tag-error-tx:#e84749;
+  --tag-warning-bg:#2b2611;    --tag-warning-bd:#594214;    --tag-warning-tx:#d3ab06;
+  --tag-orange-bg:#2b1d11;     --tag-orange-bd:#593815;     --tag-orange-tx:#d87a16;
+  --tag-volcano-bg:#2b1611;    --tag-volcano-bd:#592e16;    --tag-volcano-tx:#d84315;
+  --tag-default-bg:#26282d;    --tag-default-bd:#30343a;    --tag-default-tx:rgba(255,255,255,.65);
+  --wait:#d3ab06; --danger:#e84749; --ok:#49aa19; --mcp:#a157e9;
+  --focus-ring:0 0 0 2px rgba(22,119,255,.25);
+}
+*{box-sizing:border-box}
+html{font-family:Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}
+body{margin:0;background:var(--bg-layout);color:var(--text);font-size:14px;line-height:1.5715;
+  transition:background .25s ease,color .25s ease}
+.mono{font-family:ui-monospace,'SF Mono',Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
+
+/* ---------- 壳层：复刻 App.tsx（Sider 深色 + Header + Content 1120） ---------- */
+.layout{display:flex;min-height:100vh}
+.sider{width:232px;flex:0 0 232px;background:var(--bg-sider);min-height:100vh}
+.brand{padding:22px 20px;color:#fff;font-size:16px;font-weight:650;white-space:nowrap}
+.menu{padding:4px 0}
+.menu-item{display:flex;align-items:center;height:40px;padding:0 20px;color:rgba(255,255,255,.65);
+  font-size:14px;cursor:pointer;transition:background .2s,color .2s}
+.menu-item:hover{color:#fff}
+.menu-item.active{background:var(--primary);color:#fff}
+.main{flex:1;min-width:0;display:flex;flex-direction:column}
+.header{height:64px;display:flex;align-items:center;justify-content:space-between;padding:0 24px;
+  background:var(--bg-container);border-bottom:1px solid var(--border-soft)}
+.header-title{font-weight:600;font-size:14px}
+.header-right{display:flex;align-items:center;gap:10px}
+.content{padding:28px;width:100%;max-width:1120px;margin:0 auto}
+.crumb{font-size:14px;color:var(--text-tertiary);margin-bottom:16px}
+.crumb b{color:var(--text-secondary);font-weight:400}
+.page-title{font-size:20px;font-weight:600;margin:0 0 8px;letter-spacing:-.01em}
+.page-desc{color:var(--text-secondary);margin:0 0 16px}
+
+/* ---------- antd 等效组件 ---------- */
+.card{background:var(--bg-container);border:1px solid var(--split);border-radius:8px;
+  box-shadow:var(--shadow-card);transition:background .25s ease,border-color .25s ease}
+.card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:14px 20px;border-bottom:1px solid var(--split)}
+.card-title{font-size:16px;font-weight:600;display:flex;align-items:center;gap:8px}
+.tag{display:inline-flex;align-items:center;gap:5px;font-size:12px;line-height:20px;padding:0 7px;
+  border:1px solid;border-radius:4px;white-space:nowrap}
+.tag-processing{background:var(--tag-processing-bg);border-color:var(--tag-processing-bd);color:var(--tag-processing-tx)}
+.tag-success{background:var(--tag-success-bg);border-color:var(--tag-success-bd);color:var(--tag-success-tx)}
+.tag-error{background:var(--tag-error-bg);border-color:var(--tag-error-bd);color:var(--tag-error-tx)}
+.tag-warning{background:var(--tag-warning-bg);border-color:var(--tag-warning-bd);color:var(--tag-warning-tx)}
+.tag-volcano{background:var(--tag-volcano-bg);border-color:var(--tag-volcano-bd);color:var(--tag-volcano-tx)}
+.tag-default{background:var(--tag-default-bg);border-color:var(--tag-default-bd);color:var(--tag-default-tx)}
+.tag .dot{width:6px;height:6px;border-radius:50%;background:currentColor;flex:0 0 6px}
+.btn{height:32px;padding:0 15px;font-size:14px;border-radius:6px;border:1px solid var(--border);
+  background:var(--bg-container);color:var(--text);cursor:pointer;transition:all .2s;display:inline-flex;align-items:center;gap:6px}
+.btn:hover{border-color:var(--primary);color:var(--primary)}
+.btn:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+.btn-primary{background:var(--primary);border-color:var(--primary);color:#fff}
+.btn-primary:hover{background:var(--primary-hover);border-color:var(--primary-hover);color:#fff}
+.btn-danger{color:var(--danger);border-color:var(--danger)}
+.btn-danger:hover{color:#fff;background:var(--danger);border-color:var(--danger)}
+.btn-small{height:24px;padding:0 7px;font-size:12px;border-radius:4px}
+.btn[disabled]{opacity:.45;cursor:not-allowed}
+.btn[disabled]:hover{border-color:var(--border);color:var(--text);background:var(--bg-container)}
+.btn-primary[disabled]:hover{background:var(--primary);border-color:var(--primary);color:#fff}
+a.btn{text-decoration:none}
+.input{height:32px;border:1px solid var(--border);border-radius:6px;padding:0 11px;background:var(--bg-container);
+  color:var(--text);font:inherit;width:220px;transition:border-color .2s,box-shadow .2s}
+.input:focus{outline:none;border-color:var(--primary);box-shadow:var(--focus-ring)}
+.input[disabled]{opacity:.5;cursor:not-allowed}
+.select{height:32px;padding:0 8px 0 11px;border:1px solid var(--border);border-radius:6px;background:var(--bg-container);
+  color:var(--text);font:inherit;font-size:14px;cursor:pointer;min-width:150px;transition:border-color .2s;appearance:auto}
+.select:hover{border-color:var(--primary)}
+.select:focus-visible{outline:2px solid var(--primary);outline-offset:1px}
+
+/* ---------- 提示条（Alert 等效，四色同 antd 语义） ---------- */
+.alert{display:flex;align-items:flex-start;gap:10px;padding:10px 14px;border-radius:8px;font-size:14px;border:1px solid}
+.alert-warning{background:var(--tag-warning-bg);border-color:var(--tag-warning-bd)}
+.alert-error{background:var(--tag-error-bg);border-color:var(--tag-error-bd)}
+.alert-success{background:var(--tag-success-bg);border-color:var(--tag-success-bd)}
+.alert-info{background:var(--tag-processing-bg);border-color:var(--tag-processing-bd)}
+.alert-icon{flex:0 0 14px;margin-top:3px}
+.alert-warning .alert-icon{color:var(--tag-warning-tx)}
+.alert-error .alert-icon{color:var(--tag-error-tx)}
+.alert-success .alert-icon{color:var(--tag-success-tx)}
+.alert-info .alert-icon{color:var(--tag-processing-tx)}
+.alert-body{flex:1;min-width:0}
+.alert-title{font-weight:600;color:var(--text);margin-bottom:2px}
+.alert-text{font-size:13px;color:var(--text-secondary)}
+.alert-actions{flex:0 0 auto}
+.page-alert{margin-bottom:16px}
+
+/* ---------- 指挥条 ---------- */
+.command-bar{display:flex;align-items:center;justify-content:space-between;gap:16px;
+  padding:12px 20px;margin-bottom:16px;flex-wrap:wrap}
+.cb-left{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.cb-stats{font-size:12px;color:var(--text-secondary)}
+.cb-stats b{color:var(--text);font-weight:600}
+.cb-right{display:flex;align-items:center;gap:10px}
+.cb-clock{font-size:12px;color:var(--text-secondary)}
+
+/* ---------- 审批队列 ---------- */
+.queue-head{display:grid;grid-template-columns:minmax(0,1.7fr)96px 96px minmax(0,1.1fr)88px 88px;gap:10px;
+  padding:10px 16px 8px;font-size:12px;color:var(--text-tertiary);border-bottom:1px solid var(--split)}
+.q-row{display:grid;grid-template-columns:minmax(0,1.7fr)96px 96px minmax(0,1.1fr)88px 88px;gap:10px;align-items:center;
+  min-height:52px;padding:8px 16px;cursor:pointer;transition:background .15s;border-bottom:1px solid var(--split)}
+.q-row:hover{background:var(--row-hover)}
+.q-row.selected{background:var(--row-selected)}
+.q-row.selected:hover{background:var(--row-selected)}
+.q-row:focus-visible{outline:2px solid var(--primary);outline-offset:-2px}
+.q-title{display:flex;align-items:center;gap:8px;min-width:0;font-size:13px}
+.q-title .caret{color:var(--text-tertiary);font-size:10px;flex:0 0 auto;transition:transform .2s}
+.q-item.open .q-title .caret{transform:rotate(90deg)}
+.q-title .name{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.proj-chip{font-size:11px;line-height:16px;padding:0 5px;border-radius:3px;background:var(--tag-default-bg);
+  border:1px solid var(--tag-default-bd);color:var(--tag-default-tx);flex:0 0 auto}
+.q-source{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary)}
+.q-source .dot{width:7px;height:7px;border-radius:50%;flex:0 0 7px}
+.dot-web{background:var(--primary)} .dot-mcp{background:var(--mcp)}
+.dot-legacy{background:var(--text-tertiary)} .dot-ticket{background:var(--wait)}
+.q-scope{font-size:12px;color:var(--text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.q-remain{font-size:12px;color:var(--text-secondary);text-align:left}
+.q-remain.urgent{color:var(--wait);font-weight:600}
+.q-remain.cutoff{color:var(--danger);font-weight:600}
+.q-remain.none{color:var(--text-tertiary)}
+.q-action{display:flex;align-items:center;gap:6px;justify-content:flex-start}
+.reason-chip{font-size:12px;color:var(--danger)}
+.receipt-chip{font-size:11px;color:var(--text-tertiary)}
+
+/* ---------- 证据卡（行展开） ---------- */
+.q-detail{display:none;border-bottom:1px solid var(--split);background:var(--bg-container)}
+.q-item.open .q-detail{display:block;animation:eviIn .25s ease}
+@keyframes eviIn{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
+.evi{padding:16px 20px 20px 34px;display:grid;gap:18px}
+.evi-sec-title{font-size:13px;font-weight:600;margin-bottom:10px;display:flex;align-items:center;gap:8px}
+.evi-sec-title .idx{width:18px;height:18px;border-radius:50%;background:var(--tag-default-bg);border:1px solid var(--tag-default-bd);
+  color:var(--tag-default-tx);font-size:11px;display:inline-flex;align-items:center;justify-content:center;font-weight:600}
+/* 正确姿势三步条 */
+.steps-strip{display:inline-flex;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap}
+.step-chip{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);
+  border:1px solid var(--border);border-radius:999px;padding:2px 10px 2px 3px;background:var(--bg-container)}
+.step-chip .n{width:16px;height:16px;border-radius:50%;background:var(--primary);color:#fff;font-size:10px;
+  display:inline-flex;align-items:center;justify-content:center;font-weight:600}
+.step-arrow{color:var(--text-tertiary);font-size:11px}
+/* proof 模板盒 */
+.proof-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.proof-box{flex:1;min-width:280px;background:var(--inset);border:1px solid var(--split);border-radius:6px;
+  padding:8px 12px;font-size:12.5px;overflow-x:auto;white-space:nowrap}
+.proof-box.dead{opacity:.55;text-decoration:line-through}
+/* 风险范围四格 */
+.stat-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+@media (max-width:1100px){.stat-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.stat{border:1px solid var(--split);border-radius:6px;padding:9px 12px;background:var(--inset)}
+.stat .k{font-size:11px;color:var(--text-tertiary);margin-bottom:3px}
+.stat .v{font-size:12.5px;color:var(--text);word-break:break-all}
+/* 审计时间线：复用 REQ-6 事件流表格语言 */
+.tl{border:1px solid var(--split);border-radius:6px;overflow:hidden}
+.tl-head{display:grid;grid-template-columns:76px 46px 96px 92px minmax(0,1fr);gap:10px;
+  padding:7px 14px;background:var(--table-head);border-bottom:1px solid var(--split);
+  font-size:12px;color:var(--text-tertiary)}
+.tl-row{display:grid;grid-template-columns:76px 46px 96px 92px minmax(0,1fr);gap:10px;align-items:center;
+  padding:8px 14px;border-bottom:1px solid var(--split);font-size:12px;transition:background .15s}
+.tl-row:last-child{border-bottom:0}
+.tl-row:hover{background:var(--row-hover)}
+.tl-time{color:var(--text-secondary)} .tl-seq{color:var(--text-tertiary)}
+.tl-event{font-size:12.5px;font-weight:500}
+.tl-event.ok{color:var(--ok)} .tl-event.bad{color:var(--danger)}
+.tl-summary{color:var(--text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+/* 核验回执 */
+.receipt{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--text-secondary);
+  padding:7px 12px;border:1px solid var(--split);border-radius:6px;background:var(--inset);margin-bottom:6px}
+.receipt .rid{color:var(--text);font-weight:600}
+.receipt-none{font-size:12px;color:var(--text-tertiary)}
+/* 受控决策表单 */
+.decide{display:flex;align-items:flex-start;gap:12px;flex-wrap:wrap}
+.decide-fields{display:flex;flex-direction:column;gap:6px}
+.form-note{font-size:12px;color:var(--text-secondary)}
+.decide-actions{display:flex;gap:8px;padding-top:0}
+
+/* ---------- 空态 ---------- */
+.empty{padding:44px 0;text-align:center;color:var(--text-tertiary);font-size:13px;display:none}
+.empty.show{display:block}
+.empty svg{margin-bottom:10px;opacity:.5}
+
+/* ---------- Popconfirm 等效 ---------- */
+.pop{position:fixed;z-index:60;width:300px;background:var(--bg-container);border:1px solid var(--split);
+  border-radius:8px;box-shadow:var(--shadow-pop);padding:12px 14px;animation:eviIn .18s ease}
+.pop-title{font-size:13px;font-weight:600;margin-bottom:4px;display:flex;gap:8px;align-items:flex-start}
+.pop-title svg{flex:0 0 14px;margin-top:3px;color:var(--tag-warning-tx)}
+.pop-desc{font-size:12px;color:var(--text-secondary);margin:0 0 10px 22px;word-break:break-all}
+.pop-actions{display:flex;justify-content:flex-end;gap:8px}
+.pop-arrow{position:absolute;top:-5px;right:26px;width:10px;height:10px;background:var(--bg-container);
+  border-left:1px solid var(--split);border-top:1px solid var(--split);transform:rotate(45deg)}
+
+/* ---------- 全局消息（message 等效） ---------- */
+.toast-wrap{position:fixed;top:24px;left:50%;transform:translateX(-50%);z-index:80;display:flex;flex-direction:column;gap:8px;align-items:center}
+.toast{display:flex;align-items:center;gap:8px;background:var(--bg-container);border:1px solid var(--split);
+  border-radius:8px;box-shadow:var(--shadow-pop);padding:8px 14px;font-size:13px;animation:eviIn .2s ease}
+.toast svg{flex:0 0 14px}
+.toast-success svg{color:var(--ok)} .toast-error svg{color:var(--danger)}
+.toast-warning svg{color:var(--wait)} .toast-info svg{color:var(--primary)}
+
+/* 顶部主题切换按钮 */
+.theme-btn{height:32px;padding:0 12px;border-radius:6px;border:1px solid var(--border);
+  background:var(--bg-container);color:var(--text);cursor:pointer;font-size:13px;transition:all .2s}
+.theme-btn:hover{border-color:var(--primary);color:var(--primary)}
+.theme-btn:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+@media (max-width:991px){.sider{display:none}.content{padding:18px 16px}
+  .queue-head,.q-row{grid-template-columns:minmax(0,1.4fr)96px minmax(0,1fr)88px}
+  .queue-head span:nth-child(2),.queue-head span:nth-child(6),.q-src-col,.q-act-col{display:none}}
+</style>
+</head>
+<body>
+<div class="layout">
+  <!-- 壳层侧边栏：复刻 App.tsx 深色 Sider；人工审批为 routes 第七段 -->
+  <aside class="sider" aria-label="工作台导航">
+    <div class="brand">OpenCode 工作台</div>
+    <nav class="menu">
+      <div class="menu-item">项目管理</div>
+      <div class="menu-item">需求中心</div>
+      <div class="menu-item">工作流中心</div>
+      <div class="menu-item">执行监控</div>
+      <div class="menu-item">集成测试</div>
+      <div class="menu-item">系统配置</div>
+      <div class="menu-item active" aria-current="page">人工审批</div>
+    </nav>
+  </aside>
+
+  <div class="main">
+    <header class="header">
+      <span class="header-title">本地研发工作台</span>
+      <div class="header-right">
+        <span class="tag tag-default">原型演示</span>
+        <span class="tag tag-success"><span class="dot"></span>API 已连接</span>
+        <button class="theme-btn" id="theme-toggle" aria-label="切换明暗主题">切换暗色</button>
+      </div>
+    </header>
+
+    <main class="content">
+      <div class="crumb">工作台 <span aria-hidden="true">/</span> <b>人工审批</b></div>
+      <h3 class="page-title">人工审批</h3>
+      <p class="page-desc">汇聚工作流门禁与 hulane 工单的停等事项，决策以 GitHub 评论核验为准。</p>
+
+      <!-- 通道异常：明确呈现不可用，不伪装空队列 -->
+      <div class="alert alert-warning page-alert" role="alert" aria-label="核验通道不可用提示">
+        <svg class="alert-icon" width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M7 1.5 13 12H1L7 1.5zm0 3.4v3.2M7 9.7v1.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+        <div class="alert-body">
+          <div class="alert-title">hulane-control 核验通道不可用</div>
+          <div class="alert-text">hulane 工单来源的 1 条待批事项暂不可提交决策；该来源队列为只读快照，通道恢复后自动放行。工作流门禁来源不受影响。</div>
+        </div>
+        <div class="alert-actions"><button class="btn btn-small btn-primary" id="retry-channel" aria-label="重试核验通道连接">重试连接</button></div>
+      </div>
+
+      <!-- 指挥条：筛选 + 统计 + 通道状态，对齐 RunMonitorPanel 命令条 -->
+      <div class="card command-bar" aria-label="筛选与通道状态">
+        <div class="cb-left">
+          <select class="select" id="f-project" aria-label="按项目筛选">
+            <option value="">全部项目（2）</option>
+            <option value="hulane-opencode">hulane-opencode</option>
+            <option value="ops-runbook">ops-runbook</option>
+          </select>
+          <select class="select" id="f-status" aria-label="按状态筛选">
+            <option value="">全部状态</option>
+            <option value="waiting">待批</option>
+            <option value="approved">已批准</option>
+            <option value="rejected">已拒绝</option>
+            <option value="revoked">已失效</option>
+            <option value="blocked">已超时</option>
+          </select>
+          <span class="cb-stats" id="cb-stats" aria-label="队列统计"></span>
+        </div>
+        <div class="cb-right">
+          <span class="tag tag-error" aria-label="核验通道状态"><span class="dot"></span>核验通道 · 不可用</span>
+          <span class="cb-clock mono" id="clock" aria-label="当前时间">--:--:--</span>
+          <button class="btn btn-small" id="btn-refresh" style="height:28px" aria-label="刷新审批队列">刷新</button>
+        </div>
+      </div>
+
+      <!-- 审批队列 -->
+      <section class="card" aria-label="审批队列">
+        <div class="card-head">
+          <div class="card-title">审批队列</div>
+          <div><span class="tag tag-default">工作流门禁 · hulane 工单</span></div>
+        </div>
+        <div class="queue-head" aria-hidden="true">
+          <span>事项</span><span>来源</span><span>状态</span><span>风险范围</span><span>剩余时间</span><span>操作</span>
+        </div>
+        <div id="queue"></div>
+        <div class="empty" id="empty">
+          <svg width="42" height="42" viewBox="0 0 42 42" fill="none" aria-hidden="true">
+            <rect x="5" y="12" width="32" height="22" rx="2" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M5 16h32M14 24h14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+          <div>当前没有符合筛选的审批事项</div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<div class="toast-wrap" id="toast-wrap" aria-live="polite"></div>
+
+<script>
+/* ================= 演示数据：六条队列覆盖全部规定场景 ================= */
+const ISSUE_BASE = 'https://github.com/hutong236/hulane-opencode/issues/';
+/* 状态词表独立于执行监控既有词（树侧 排队中/推进中/等人工/已完成/失败/已终止/需关注；
+   STATE_TAG/RUN_TAG/STEP_TAG 待执行/执行中/待审批/等待审批/已成功/已失败/完成/已取消/需人工处理），逐词零冲突 */
+const STATUS_META = {
+  waiting:  { text:'待批',   tag:'tag-warning' },
+  approved: { text:'已批准', tag:'tag-success' },
+  rejected: { text:'已拒绝', tag:'tag-error'   },
+  revoked:  { text:'已失效', tag:'tag-error'   },
+  blocked:  { text:'已超时', tag:'tag-volcano' },
+};
+const SOURCE_META = {
+  web:    { text:'web',         dot:'dot-web'    },
+  mcp:    { text:'mcp',         dot:'dot-mcp'    },
+  legacy: { text:'legacy',      dot:'dot-legacy' },
+  ticket: { text:'hulane 工单', dot:'dot-ticket' },
+};
+const ITEMS = [
+  {
+    id:'wl-01', project:'hulane-opencode', source:'web', state:'waiting',
+    title:'REQ-7 人工审批中心 · 方案门禁',
+    scopeLine:'PR #97 · c7a91d0 · 冻结 6a2f8c1e',
+    remain:1*3600+42*60+36, ticking:true, urgentAfter:2*3600,
+    proof:'HULANE_APPROVAL approve_requirement REQ-7 revision=5', issue:94,
+    stats:[['目标仓库','hutong236/hulane-opencode'],['目标分支','feat/req-7-approvals → main'],
+      ['PR 与头 SHA','#97 · c7a91d04'],['运行冻结 sha256','6a2f8c1e…a19e']],
+    timeline:[
+      {time:'10:03:48',seq:308,src:'engine',event:'proof 签发',summary:'HULANE_APPROVAL approve_requirement REQ-7 revision=5'},
+      {time:'10:03:48',seq:307,src:'engine',event:'门禁待批',summary:'方案门禁 · revision=5（当前请求）'},
+      {time:'10:02:11',seq:301,src:'worker',event:'步骤开始',summary:'gate · 人工审批门禁（重新进入）'},
+      {time:'09:40:13',seq:297,src:'engine',event:'回执落库',summary:'回执 rc-8409 · verified_by=hutong236'},
+      {time:'09:40:12',seq:296,src:'human',event:'门禁拒绝',tone:'bad',summary:'revision=4 决策：驳回'},
+      {time:'09:39:55',seq:295,src:'mcp',event:'评论核验',summary:'登录名 hutong236 · Issue #94 评论事实一致'},
+      {time:'09:14:30',seq:291,src:'engine',event:'proof 签发',summary:'HULANE_APPROVAL approve_requirement REQ-7 revision=4'},
+      {time:'09:14:30',seq:290,src:'engine',event:'门禁待批',summary:'方案门禁 · revision=4'},
+      {time:'09:12:05',seq:288,src:'worker',event:'运行创建',summary:'运行 a3f9c2d1 · hulane-dev v3'},
+    ],
+    receipts:[{id:'rc-8409',decision:'已拒绝',by:'hutong236',when:'2026-12-03 09:40',summary:'revision=4：证据链缺 PR 冻结校验，补齐后重提'}],
+    decide:{ mode:'form' },
+  },
+  {
+    id:'wl-02', project:'hulane-opencode', source:'ticket', state:'waiting',
+    title:'工单 #94 审批中心挂载 · 停等',
+    scopeLine:'Issue #94 · 冻结 58b2e6f3',
+    remain:23*3600+5*60+11, ticking:true, urgentAfter:2*3600,
+    proof:'HULANE_APPROVAL approve_workorder ISSUE-94 revision=2', issue:94,
+    stats:[['工单','ISSUE-94 · waiting_approval'],['停等挂载点','/approvals 审批中心'],
+      ['停等冻结 sha256','58b2e6f3…c07d'],['审批窗口','至 2026-12-04 11:20']],
+    timeline:[
+      {time:'11:21:30',seq:553,src:'mcp',event:'评论核验',summary:'Issue #94 尚无匹配证明评论'},
+      {time:'11:20:06',seq:552,src:'engine',event:'proof 签发',summary:'HULANE_APPROVAL approve_workorder ISSUE-94 revision=2'},
+      {time:'11:20:05',seq:551,src:'engine',event:'等待审批',summary:'工单进入 waiting_approval · 挂载审批中心'},
+      {time:'11:18:44',seq:549,src:'worker',event:'任务认领',summary:'hulane-opencode · 尝试 1 · worker-local-01'},
+    ],
+    receipts:[],
+    decide:{ mode:'form' },
+  },
+  {
+    id:'wl-03', project:'hulane-opencode', source:'web', state:'revoked', reason:'已过期',
+    title:'REQ-5 数据面只读 API · 合并门禁',
+    scopeLine:'PR #82 · 91f0b3c · 冻结 e5b77d29',
+    remain:null,
+    proof:'HULANE_APPROVAL approve_requirement REQ-5 revision=3', issue:82, proofDead:true,
+    stats:[['目标仓库','hutong236/hulane-opencode'],['目标分支','req-5-read-api → main'],
+      ['PR 与头 SHA','#82 · 91f0b3c2'],['运行冻结 sha256','e5b77d29…88f0']],
+    timeline:[
+      {time:'17:59:40',seq:231,src:'engine',event:'窗口截止',tone:'bad',summary:'审批窗口到达截止时间 18:00 · 运行自动关闭'},
+      {time:'09:00:12',seq:204,src:'engine',event:'proof 签发',summary:'HULANE_APPROVAL approve_requirement REQ-5 revision=3'},
+      {time:'09:00:11',seq:203,src:'engine',event:'门禁待批',summary:'合并门禁 · revision=3'},
+      {time:'08:58:02',seq:198,src:'worker',event:'步骤开始',summary:'gate · 人工审批门禁'},
+      {time:'08:57:55',seq:197,src:'worker',event:'运行创建',summary:'运行 b7d21c04 · hulane-dev v3'},
+    ],
+    receipts:[],
+    decide:{ mode:'alert', kind:'error',
+      text:'已过期：审批窗口于 2026-12-02 18:00 截止，运行已自动关闭。如需继续，请重新发起门禁。' },
+  },
+  {
+    id:'wl-04', project:'hulane-opencode', source:'legacy', state:'revoked', reason:'范围漂移',
+    title:'工单 #88 执行监控联调 · 人工合并',
+    scopeLine:'Issue #88 · 冻结 58b2e6f3',
+    remain:null,
+    proof:'HULANE_APPROVAL approve_workorder ISSUE-88 revision=1', issue:88, proofDead:true,
+    stats:[['工单','ISSUE-88 · waiting_human_merge'],['提交时 PR 头 SHA','d41c88a0'],
+      ['停等冻结 sha256','58b2e6f3…c07d'],['漂移检测','提交核验 · 不予落库']],
+    timeline:[
+      {time:'15:42:10',seq:655,src:'engine',event:'范围漂移',tone:'bad',summary:'PR 头 SHA d41c88a0 ≠ 冻结 58b2e6f3 · 停等作废'},
+      {time:'15:40:00',seq:651,src:'mcp',event:'评论核验',summary:'登录名 liwei-dev · Issue #88 评论事实一致'},
+      {time:'12:10:33',seq:601,src:'engine',event:'proof 签发',summary:'HULANE_APPROVAL approve_workorder ISSUE-88 revision=1'},
+      {time:'12:10:30',seq:600,src:'engine',event:'等待审批',summary:'工单进入 waiting_human_merge'},
+    ],
+    receipts:[],
+    decide:{ mode:'alert', kind:'error',
+      text:'范围漂移：提交时 PR 头 SHA d41c88a0 与停等冻结的 58b2e6f3 不一致，本次停等作废。请重新冻结范围后再发起。' },
+  },
+  {
+    id:'wl-05', project:'hulane-opencode', source:'web', state:'approved', receiptId:'rc-8407',
+    title:'REQ-6 执行监控页 · 方案门禁',
+    scopeLine:'PR #91 · e5b77d2 · 冻结 6a2f8c1e',
+    remain:null,
+    proof:'HULANE_APPROVAL approve_requirement REQ-6 revision=2', issue:91,
+    stats:[['目标仓库','hutong236/hulane-opencode'],['目标分支','req-6-run-monitor → main'],
+      ['PR 与头 SHA','#91 · e5b77d29'],['运行冻结 sha256','6a2f8c1e…a19e']],
+    timeline:[
+      {time:'16:22:03',seq:812,src:'engine',event:'回执落库',summary:'回执 rc-8407 · verified_by=hutong236'},
+      {time:'16:22:02',seq:811,src:'engine',event:'门禁批准',tone:'ok',summary:'方案门禁 · revision=2 批准'},
+      {time:'16:21:47',seq:810,src:'mcp',event:'评论核验',summary:'登录名 hutong236 · Issue #91 评论事实一致'},
+      {time:'15:10:19',seq:790,src:'engine',event:'proof 签发',summary:'HULANE_APPROVAL approve_requirement REQ-6 revision=2'},
+      {time:'15:10:18',seq:789,src:'engine',event:'门禁待批',summary:'方案门禁 · revision=2'},
+      {time:'15:08:40',seq:783,src:'worker',event:'运行创建',summary:'运行 c41b88e2 · hulane-dev v3'},
+    ],
+    receipts:[{id:'rc-8407',decision:'已批准',by:'hutong236',when:'2026-12-02 16:22',summary:'revision=2：与 Issue #91 评论事实一致'}],
+    decide:{ mode:'alert', kind:'success',
+      text:'回执已落库 rc-8407 · verified_by=hutong236 · 与 Issue #91 评论事实一致。' },
+  },
+  {
+    id:'wl-06', project:'ops-runbook', source:'ticket', state:'blocked',
+    title:'工单 #91 发布标签确认',
+    scopeLine:'Issue #91 · 冻结 91f0b3c2',
+    remain:47*3600+59*60+40, ticking:true, urgentAfter:2*3600,
+    proof:'HULANE_APPROVAL approve_workorder ISSUE-91 revision=1', issue:91,
+    stats:[['工单','ISSUE-91 · waiting_tag_confirm'],['关联项目','ops-runbook'],
+      ['停等冻结 sha256','91f0b3c2…2b7e'],['审批窗口','至 2026-12-05 10:00']],
+    timeline:[
+      {time:'10:02:41',seq:921,src:'mcp',event:'评论核验',summary:'hulane-control 通道不可用 · 核验暂停'},
+      {time:'10:00:12',seq:920,src:'engine',event:'proof 签发',summary:'HULANE_APPROVAL approve_workorder ISSUE-91 revision=1'},
+      {time:'10:00:10',seq:919,src:'engine',event:'等待审批',summary:'工单进入 waiting_tag_confirm'},
+    ],
+    receipts:[],
+    decide:{ mode:'blocked', kind:'warning',
+      text:'核验已超时：hulane-control 通道持续不可用，核验等待超过上限，决策暂不可提交；通道恢复后自动放行并重算窗口。' },
+  },
+];
+
+/* ================= 渲染 ================= */
+const $ = (sel, root=document) => root.querySelector(sel);
+const ICONS = {
+  warn:'<svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M7 1.5 13 12H1L7 1.5zm0 3.4v3.2M7 9.7v1.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
+  ok:'<svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><circle cx="7" cy="7" r="5.6" stroke="currentColor" stroke-width="1.4"/><path d="M4.4 7.2 6.2 9l3.4-3.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  err:'<svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><circle cx="7" cy="7" r="5.6" stroke="currentColor" stroke-width="1.4"/><path d="M4.8 4.8l4.4 4.4M9.2 4.8l-4.4 4.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
+  info:'<svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><circle cx="7" cy="7" r="5.6" stroke="currentColor" stroke-width="1.4"/><path d="M7 6.4v3.4M7 3.6v.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
+};
+function esc(s){ return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function fmtRemain(sec){
+  const h = String(Math.floor(sec/3600)).padStart(2,'0');
+  const m = String(Math.floor(sec%3600/60)).padStart(2,'0');
+  const s = String(sec%60).padStart(2,'0');
+  return `${h}:${m}:${s}`;
+}
+
+function effectiveStatus(item){ return item.decided ? item.decided.action : item.state; }
+function statsText(){
+  const p = new Set(ITEMS.map(i=>i.project)).size;
+  const c = k => ITEMS.filter(i=>effectiveStatus(i)===k).length;
+  return `<b>${p}</b> 项目 · <b>${c('waiting')}</b> 待批 · <b>${c('blocked')}</b> 已超时 · <b>${c('revoked')}</b> 已失效 · <b>${c('approved')+c('rejected')}</b> 已决策`;
+}
+
+function sourceChip(key){
+  const m = SOURCE_META[key];
+  return `<span class="q-source"><span class="dot ${m.dot}"></span>${m.text}</span>`;
+}
+function statusTag(item){
+  const m = STATUS_META[effectiveStatus(item)];
+  return `<span class="tag ${m.tag}">${m.text}</span>`;
+}
+function remainCell(item){
+  if (item.remain === null) return '<span class="q-remain none">—</span>';
+  if (item.cutoff) return '<span class="q-remain cutoff">已截止</span>';
+  const urgent = item.remain < item.urgentAfter;
+  return `<span class="q-remain mono ${urgent?'urgent':''}" data-remain="${item.id}">${fmtRemain(item.remain)}</span>`;
+}
+function actionCell(item){
+  if (item.decided) return `<span class="receipt-chip mono">${item.decided.receipt}</span>`;
+  if (item.state==='revoked') return `<span class="reason-chip">${item.reason}</span>`;
+  if (item.state==='approved') return `<span class="receipt-chip mono">${item.receiptId}</span>`;
+  if (item.state==='blocked') return '<button class="btn btn-small" disabled aria-label="核验通道不可用，审批已超时，暂不可提交">审批</button>';
+  return `<button class="btn btn-small btn-primary" data-decide-open="${item.id}" aria-label="审批 ${esc(item.title)}">审批</button>`;
+}
+
+function timelineRows(item){
+  return item.timeline.map(e=>{
+    const src = e.src==='mcp' ? {dot:'dot-mcp',text:'mcp'} :
+      e.src==='human' ? {dot:'dot-ticket',text:'human'} :
+      e.src==='worker' ? {dot:'dot-web',text:'worker'} : {dot:'dot-legacy',text:'engine'};
+    return `<div class="tl-row">
+      <span class="tl-time mono">${e.time}</span>
+      <span class="tl-seq mono">${e.seq}</span>
+      <span class="q-source"><span class="dot ${src.dot}"></span>${src.text}</span>
+      <span class="tl-event ${e.tone||''}">${e.event}</span>
+      <span class="tl-summary mono" title="${esc(e.summary)}">${esc(e.summary)}</span>
+    </div>`;
+  }).join('');
+}
+
+function decideSection(item){
+  const sec = item.decide;
+  if (sec.mode==='alert'){
+    const icon = sec.kind==='success'?ICONS.ok:sec.kind==='error'?ICONS.err:ICONS.warn;
+    return `<div class="alert alert-${sec.kind}">${icon.replace('<svg','<svg class="alert-icon"')}
+      <div class="alert-body"><div class="alert-text" style="color:var(--text)">${sec.text}</div></div></div>`;
+  }
+  const blocked = sec.mode==='blocked';
+  return `
+    ${blocked ? `<div class="alert alert-warning" style="margin-bottom:12px">${ICONS.warn.replace('<svg','<svg class="alert-icon"')}
+      <div class="alert-body"><div class="alert-text" style="color:var(--text)">${sec.text}</div></div></div>` : ''}
+    ${item.decided ? `<div class="alert alert-${item.decided.action==='approved'?'success':'error'}">
+      ${(item.decided.action==='approved'?ICONS.ok:ICONS.err).replace('<svg','<svg class="alert-icon"')}
+      <div class="alert-body"><div class="alert-text" style="color:var(--text)">
+        决策已落库：${item.decided.action==='approved'?'已批准':'已拒绝'} · 回执 ${item.decided.receipt} · verified_by=${esc(item.decided.login)} · 与 Issue #${item.issue} 评论事实一致。</div></div></div>`
+    : item.verifying ? `<div class="alert alert-info">${ICONS.info.replace('<svg','<svg class="alert-icon"')}
+      <div class="alert-body"><div class="alert-text" style="color:var(--text)">已提交，hulane-control 正在核验 GitHub 评论事实…</div></div></div>`
+    : `<div class="decide">
+        <div class="decide-fields">
+          <input class="input mono" id="login-${item.id}" ${blocked?'disabled':''} maxlength="39"
+            placeholder="你的 GitHub 登录名" aria-label="声称的 GitHub 登录名">
+          <span class="form-note">此登录名仅为比对输入，授权以 GitHub 评论核验为准。</span>
+        </div>
+        <div class="decide-actions">
+          <button class="btn btn-primary" data-approve="${item.id}" ${blocked?'disabled':''} aria-label="批准 ${esc(item.title)}">批准</button>
+          <button class="btn btn-danger" data-reject="${item.id}" ${blocked?'disabled':''} aria-label="拒绝 ${esc(item.title)}">拒绝</button>
+        </div>
+      </div>`}`;
+}
+
+function detailHtml(item){
+  const steps = `
+    <div class="steps-strip" aria-label="审批正确姿势三步">
+      <span class="step-chip"><span class="n">1</span>复制证明原文</span><span class="step-arrow">→</span>
+      <span class="step-chip"><span class="n">2</span>去 Issue #${item.issue} 留评论</span><span class="step-arrow">→</span>
+      <span class="step-chip"><span class="n">3</span>回到本页提交登录名</span>
+    </div>`;
+  const proof = `
+    <div class="proof-row">
+      <code class="proof-box mono ${item.proofDead?'dead':''}" aria-label="证明模板原文">${esc(item.proof)}</code>
+      <button class="btn btn-small" data-copy="${item.id}" aria-label="复制证明模板">复制</button>
+      <a class="btn btn-small" href="${ISSUE_BASE}${item.issue}" target="_blank" rel="noopener"
+        aria-label="去 Issue ${item.issue} 评论">去 Issue 评论 ↗</a>
+    </div>`;
+  const stats = `<div class="stat-grid">${item.stats.map(([k,v]) =>
+    `<div class="stat"><div class="k">${k}</div><div class="v mono">${esc(v)}</div></div>`).join('')}</div>`;
+  const receipts = item.receipts.length === 0
+    ? '<div class="receipt-none">尚无历史回执</div>'
+    : item.receipts.map(r => `<div class="receipt">
+        <span class="rid mono">${r.id}</span>
+        <span class="tag ${r.decision==='已批准'?'tag-success':'tag-error'}">${r.decision}</span>
+        <span>verified_by <b>${esc(r.by)}</b></span>
+        <span class="mono">${r.when}</span>
+        <span>摘要：${esc(r.summary)}</span>
+      </div>`).join('');
+  return `
+    <div class="evi" aria-label="证据卡 ${esc(item.title)}">
+      <section>
+        <div class="evi-sec-title"><span class="idx">1</span>审批证明</div>
+        ${steps}${proof}
+      </section>
+      <section>
+        <div class="evi-sec-title"><span class="idx">2</span>风险范围</div>
+        ${stats}
+      </section>
+      <section>
+        <div class="evi-sec-title"><span class="idx">3</span>审计时间线</div>
+        <div class="tl">
+          <div class="tl-head" aria-hidden="true"><span>时间</span><span>seq</span><span>来源</span><span>事件</span><span>摘要（已脱敏）</span></div>
+          ${timelineRows(item)}
+        </div>
+      </section>
+      <section>
+        <div class="evi-sec-title"><span class="idx">4</span>核验回执</div>
+        ${receipts}
+      </section>
+      <section>
+        <div class="evi-sec-title"><span class="idx">5</span>受控决策</div>
+        ${decideSection(item)}
+      </section>
+    </div>`;
+}
+
+function rowHtml(item){
+  return `
+    <div class="q-row" role="button" tabindex="0" data-row="${item.id}" aria-label="展开证据卡 ${esc(item.title)}"
+      aria-expanded="${item.open?'true':'false'}">
+      <span class="q-title"><span class="caret">▸</span><span class="name">${esc(item.title)}</span>
+        <span class="proj-chip">${item.project}</span></span>
+      <span class="q-src-col">${sourceChip(item.source)}</span>
+      <span>${statusTag(item)}</span>
+      <span class="q-scope mono" title="${esc(item.scopeLine)}">${esc(item.scopeLine)}</span>
+      ${remainCell(item)}
+      <span class="q-action q-act-col">${actionCell(item)}</span>
+    </div>
+    <div class="q-detail">${item.open ? detailHtml(item) : ''}</div>`;
+}
+
+function renderQueue(){
+  const fp = $('#f-project').value, fs = $('#f-status').value;
+  const wrap = $('#queue');
+  let visible = 0;
+  wrap.innerHTML = ITEMS.map(item=>{
+    const show = (!fp || item.project===fp) && (!fs || effectiveStatus(item)===fs);
+    if (show) visible++;
+    return `<div class="q-item ${item.open?'open':''}" data-item="${item.id}" style="display:${show?'':'none'}">${rowHtml(item)}</div>`;
+  }).join('');
+  $('#empty').classList.toggle('show', visible===0);
+  $('#cb-stats').innerHTML = statsText();
+}
+
+function rerenderItem(item){
+  const el = document.querySelector(`.q-item[data-item="${item.id}"]`);
+  if (!el) return;
+  el.className = `q-item ${item.open?'open':''}`;
+  el.innerHTML = rowHtml(item);
+  $('#cb-stats').innerHTML = statsText();
+}
+
+/* ================= 全局消息 ================= */
+function toast(kind, text){
+  const icon = kind==='success'?ICONS.ok:kind==='error'?ICONS.err:kind==='warning'?ICONS.warn:ICONS.info;
+  const el = document.createElement('div');
+  el.className = `toast toast-${kind}`;
+  el.innerHTML = `${icon}<span>${esc(text)}</span>`;
+  $('#toast-wrap').appendChild(el);
+  setTimeout(()=>{ el.style.opacity='0'; el.style.transition='opacity .3s'; setTimeout(()=>el.remove(), 300); }, 2600);
+}
+
+/* ================= Popconfirm 等效 ================= */
+let popEl = null;
+function escClose(e){ if (e.key==='Escape') closePop(); }
+function outsideClose(e){ if (popEl && !popEl.contains(e.target)) closePop(); }
+function closePop(){
+  if (popEl){ popEl.remove(); popEl = null; }
+  document.removeEventListener('keydown', escClose);
+  document.removeEventListener('click', outsideClose);
+}
+function openPop(anchor, {title, desc, okText, danger, onOk}){
+  closePop();
+  popEl = document.createElement('div');
+  popEl.className = 'pop';
+  popEl.setAttribute('role','alertdialog');
+  popEl.setAttribute('aria-label', title);
+  popEl.innerHTML = `<div class="pop-arrow"></div>
+    <div class="pop-title">${ICONS.warn}<span>${esc(title)}</span></div>
+    <div class="pop-desc">${esc(desc)}</div>
+    <div class="pop-actions">
+      <button class="btn btn-small" data-pop-cancel aria-label="取消决策">取消</button>
+      <button class="btn btn-small ${danger?'btn-danger':'btn-primary'}" data-pop-ok aria-label="${esc(okText)}">${esc(okText)}</button>
+    </div>`;
+  document.body.appendChild(popEl);
+  const r = anchor.getBoundingClientRect();
+  popEl.style.left = Math.max(12, Math.min(r.right - 300, window.innerWidth - 312)) + 'px';
+  popEl.style.top = (r.bottom + 8) + 'px';
+  popEl.querySelector('[data-pop-cancel]').addEventListener('click', closePop);
+  popEl.querySelector('[data-pop-ok]').addEventListener('click', ()=>{ closePop(); onOk(); });
+  document.addEventListener('keydown', escClose);
+  setTimeout(()=>document.addEventListener('click', outsideClose), 0);
+}
+
+/* ================= 决策流 ================= */
+function submitDecision(item, action){
+  const input = $(`#login-${item.id}`);
+  const login = (input?.value || '').trim();
+  if (!login){
+    toast('warning','请先填写声称的 GitHub 登录名');
+    input?.focus();
+    return;
+  }
+  item.verifying = true;
+  rerenderItem(item);
+  // 模拟 hulane-control 核验 GitHub 评论事实后回执驱动落库
+  setTimeout(()=>{
+    item.verifying = false;
+    item.decided = { action, login, receipt: action==='approved' ? 'rc-9001' : 'rc-9002' };
+    rerenderItem(item);
+    toast(action==='approved'?'success':'error',
+      `决策已落库：${action==='approved'?'已批准':'已拒绝'} · 回执 ${item.decided.receipt} · verified_by=${login}`);
+  }, 1100);
+}
+
+/* ================= 复制证明 ================= */
+function copyProof(item){
+  const fallback = ()=>{
+    const ta = document.createElement('textarea');
+    ta.value = item.proof;
+    ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); toast('success','证明模板已复制到剪贴板'); }
+    catch { toast('info','请手动选择证明原文复制'); }
+    ta.remove();
+  };
+  if (navigator.clipboard?.writeText){
+    navigator.clipboard.writeText(item.proof)
+      .then(()=>toast('success','证明模板已复制到剪贴板'))
+      .catch(fallback);
+  } else fallback();
+}
+
+/* ================= 交互 ================= */
+document.addEventListener('click', e=>{
+  const copyBtn = e.target.closest('[data-copy]');
+  if (copyBtn){
+    copyProof(ITEMS.find(i=>i.id===copyBtn.dataset.copy));
+    return;
+  }
+  const decideOpen = e.target.closest('[data-decide-open]');
+  if (decideOpen){
+    const item = ITEMS.find(i=>i.id===decideOpen.dataset.decideOpen);
+    item.open = true;
+    rerenderItem(item);
+    setTimeout(()=>$(`#login-${item.id}`)?.focus(), 80);
+    return;
+  }
+  const approve = e.target.closest('[data-approve]');
+  if (approve){
+    const item = ITEMS.find(i=>i.id===approve.dataset.approve);
+    openPop(approve, {
+      title:`确认批准 ${item.title.split('·')[0].trim()}？`,
+      desc:`系统将核验 Issue #${item.issue} 是否存在你留下的证明评论，核验一致后回执落库并放行。`,
+      okText:'确认批准', danger:false,
+      onOk:()=>submitDecision(item,'approved'),
+    });
+    return;
+  }
+  const reject = e.target.closest('[data-reject]');
+  if (reject){
+    const item = ITEMS.find(i=>i.id===reject.dataset.reject);
+    openPop(reject, {
+      title:`确认拒绝 ${item.title.split('·')[0].trim()}？`,
+      desc:'拒绝后本次门禁终止，需要修正后重新发起；回执同样落库留痕。',
+      okText:'确认拒绝', danger:true,
+      onOk:()=>submitDecision(item,'rejected'),
+    });
+    return;
+  }
+  const row = e.target.closest('.q-row');
+  if (row){
+    const item = ITEMS.find(i=>i.id===row.dataset.row);
+    item.open = !item.open;
+    rerenderItem(item);
+  }
+});
+document.addEventListener('keydown', e=>{
+  if ((e.key==='Enter'||e.key===' ') && e.target.classList?.contains('q-row')){
+    e.preventDefault();
+    const item = ITEMS.find(i=>i.id===e.target.dataset.row);
+    item.open = !item.open;
+    rerenderItem(item);
+  }
+});
+$('#f-project').addEventListener('change', renderQueue);
+$('#f-status').addEventListener('change', renderQueue);
+$('#btn-refresh').addEventListener('click', ()=>toast('success','审批队列已刷新'));
+$('#retry-channel').addEventListener('click', ()=>toast('warning','hulane-control 仍不可达，稍后自动重试'));
+
+/* ================= 时钟与倒计时 ================= */
+function tick(){
+  $('#clock').textContent = new Date().toLocaleTimeString('zh-CN',{hour12:false});
+  for (const item of ITEMS){
+    if (!item.ticking || item.remain===null) continue;
+    item.remain = Math.max(0, item.remain-1);
+    if (item.remain===0 && !item.cutoff){ item.cutoff = true; }
+    const cell = document.querySelector(`[data-remain="${item.id}"]`);
+    if (!cell) continue;
+    if (item.cutoff){ cell.textContent='已截止'; cell.className='q-remain cutoff'; }
+    else {
+      cell.textContent = fmtRemain(item.remain);
+      cell.classList.toggle('urgent', item.remain < item.urgentAfter);
+    }
+  }
+}
+
+/* ================= 主题 ================= */
+const themeBtn = $('#theme-toggle');
+function applyTheme(dark){
+  document.documentElement.setAttribute('data-theme', dark?'dark':'light');
+  themeBtn.textContent = dark ? '切换亮色' : '切换暗色';
+}
+let dark = false;
+try { dark = localStorage.getItem('workbench-theme')==='dark'; } catch {}
+applyTheme(dark);
+themeBtn.addEventListener('click', ()=>{
+  dark = !dark;
+  applyTheme(dark);
+  try { localStorage.setItem('workbench-theme', dark?'dark':'light'); } catch {}
+});
+
+/* ================= 首屏 ================= */
+ITEMS[0].open = true; // REQ-7 证据卡默认展开，完整演示
+renderQueue();
+tick();
+setInterval(tick, 1000);
+</script>
+</body>
+</html>

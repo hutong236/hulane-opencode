@@ -147,7 +147,7 @@ test("dogfood specs in this repository pass their own validator", () => {
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  assert.deepEqual(capabilities, ["hulane-execution-discipline", "hulane-release-workflow", "hulane-spec-layer", "hulane-work-item-lifecycle", "workbench-execution-event-stream", "workbench-hulane-diagnostics", "workbench-job-queue-runtime", "workbench-opencode-executor", "workbench-requirement-subtasks", "workbench-work-item-sync", "workbench-workflow-engine"]);
+  assert.deepEqual(capabilities, ["hulane-execution-discipline", "hulane-release-workflow", "hulane-spec-layer", "hulane-work-item-lifecycle", "workbench-approval-center", "workbench-execution-event-stream", "workbench-hulane-diagnostics", "workbench-job-queue-runtime", "workbench-opencode-executor", "workbench-requirement-subtasks", "workbench-work-item-sync", "workbench-workflow-engine"]);
   const requirementCounts = {};
   for (const capability of capabilities) {
     const spec = validateSpecFile(
@@ -174,6 +174,8 @@ test("dogfood specs in this repository pass their own validator", () => {
   assert.equal(requirementCounts["workbench-opencode-executor"], 3);
   // REQ-6(WB-014)执行事件流:四个需求、六个场景(采集管道/脱敏/SSE 续传/监控页,按实读代码校准)
   assert.equal(requirementCounts["workbench-execution-event-stream"], 4);
+  // REQ-8(WB-015)人工审批中心:四个需求、七个场景(队列与证据/受控决策/范围绑定/超时收割,按实读代码校准)
+  assert.equal(requirementCounts["workbench-approval-center"], 4);
 
   // 扫描全部决策史归档 delta:新增归档自动纳入校验
   const archiveRoot = path.join(repositoryRoot, "openspec", "changes", "archive");
@@ -181,7 +183,7 @@ test("dogfood specs in this repository pass their own validator", () => {
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  assert.deepEqual(archivedIds, ["REQ-1", "REQ-11", "REQ-12", "REQ-3", "REQ-4", "REQ-5", "REQ-6", "REQ-7", "REQ-9"]);
+  assert.deepEqual(archivedIds, ["REQ-1", "REQ-11", "REQ-12", "REQ-3", "REQ-4", "REQ-5", "REQ-6", "REQ-7", "REQ-8", "REQ-9"]);
   // REQ-7 的 delta 是首个 MODIFIED 归档:两个能力各一个 MODIFIED 组;
   // REQ-11 的 delta:新能力四个 ADDED + 两个能力各展期一个 MODIFIED 条目;
   // REQ-1 的 delta 是追溯性补规格:两个 workbench 能力合并为一个 ADDED 组;
@@ -189,7 +191,7 @@ test("dogfood specs in this repository pass their own validator", () => {
   // REQ-12 的 delta:WB-012 CP3a(opencode.run 执行器)一个能力 3 条 ADDED 需求
   //   (工单号为 REQ-5,归档目录因既有 REQ-5 被占用而落位 REQ-12,见其 decisions.md D1)
   // REQ-6 的 delta:WB-014 执行事件流,一个能力 4 条 ADDED 需求、场景共六个(2+1+2+1)
-  const expectedGroups = { "REQ-1": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-12": ["ADDED"], "REQ-3": ["ADDED"], "REQ-4": ["ADDED"], "REQ-5": ["ADDED"], "REQ-6": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-9": ["ADDED"] };
+  const expectedGroups = { "REQ-1": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-12": ["ADDED"], "REQ-3": ["ADDED"], "REQ-4": ["ADDED"], "REQ-5": ["ADDED"], "REQ-6": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-8": ["ADDED", "MODIFIED"], "REQ-9": ["ADDED"] };
   for (const id of archivedIds) {
     const delta = validateSpecFile(
       `openspec/changes/archive/${id}/${DELTA_SPEC_FILE}`,
@@ -207,6 +209,23 @@ test("dogfood specs in this repository pass their own validator", () => {
     "预授权硬边界（状态机强制）",
     "approval_source 留痕与写入通道收口",
     "delta 全文进 Gate A 审批包",
+  ]);
+  // REQ-8 的 delta:WB-015 人工审批中心,一个能力 4 条 ADDED 需求 + 工作流引擎两条 MODIFIED 需求
+  //   (工单号为 REQ-7,归档目录因既有 REQ-7 被 V3.7 占用而落位 REQ-8,见其 decisions.md/proposal 头注)
+  const req8 = validateSpecFile(
+    `openspec/changes/archive/REQ-8/${DELTA_SPEC_FILE}`,
+    fs.readFileSync(path.join(archiveRoot, "REQ-8", DELTA_SPEC_FILE), "utf8"),
+  );
+  assert.deepEqual(req8.groups.flatMap((group) => group.group), ["ADDED", "MODIFIED"]);
+  assert.deepEqual(req8.groups[0].requirements, [
+    "审批队列与证据展示",
+    "决策只经受控核验通道写入",
+    "范围绑定与漂移失效",
+    "超时收割",
+  ]);
+  assert.deepEqual(req8.groups[1].requirements, [
+    "步骤推进留序审计",
+    "审批门挂起与恢复",
   ]);
   // REQ-9 的 delta 是执行纪律守卫新能力:五个 ADDED 需求
   const req9 = validateSpecFile(
