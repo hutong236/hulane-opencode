@@ -74,3 +74,27 @@ main `73f2ba0b` 交付（PR #80），本文件为追溯性补规格。queued 子
 
 - WHEN 建立一条会闭环的依赖
 - THEN 请求以 409 失败，依赖表不变
+
+### Requirement: 排队交接创建执行工作项
+
+子任务从 confirmed 转为 queued 的同一事务内，系统 SHALL 为其创建执行工作项行（work_items）：
+行上携带该子任务的 project_id、requirement_version_id、external_key 等于子任务 id、status 为
+queued，payload 记录来源子任务 id 与标题；draft 子任务与仅经分派确认而未排队的子任务 MUST NOT
+产生任何执行工作项行；排队的乐观锁 CAS 失败（重复排队或 revision 不匹配）MUST NOT 产生执行
+工作项行。
+
+#### Scenario: 排队即交接
+
+- WHEN 对一个 confirmed 子任务以匹配的 expectedRevision 发起排队
+- THEN 同一事务内产生恰好一条 work_items 行，其 project_id 与 requirement_version_id 与子任务
+  所载一致，status 为 queued，external_key 为该子任务 id
+
+#### Scenario: 重复排队不产生第二行
+
+- WHEN 对已 queued 的子任务再次排队，或携带过期 revision 排队
+- THEN 请求以冲突失败，该子任务对应的 work_items 行数不变（仍为一条）
+
+#### Scenario: 确认阶段不建执行工作项
+
+- WHEN 子任务仅被分派确认而从未排队
+- THEN 不产生任何对应的 work_items 行

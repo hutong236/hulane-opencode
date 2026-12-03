@@ -69,3 +69,37 @@
 
 - WHEN 对三个项目分别建立同一需求版本的工单链接
 - THEN 三条链接共存且互不影响，各自的事件历史完整可回读
+
+### Requirement: 离线建单携带完整交付策略
+
+工作台经 hulane_open_work_item 的离线创建 SHALL 携带完整交付策略：delivery_required=false 时
+MUST 同时携带非空 delivery_reason（默认文案说明无独立发布诉求、按批次随合并后的批量发布出
+镜像，可由请求显式覆盖）；控制面校验拒绝时 API SHALL 以 502 返回工具错误，且链接镜像与外部
+状态保持调用前原样。
+
+#### Scenario: 交付策略齐全的离线建单成功
+
+- WHEN 以 delivery_required=false 与非空 delivery_reason 发起离线创建
+- THEN 控制面通过校验，链接以 pending_local 落库，hulane 侧工单 issue_pending=true 且持久化
+  了 delivery_reason
+
+#### Scenario: 缺失 delivery_reason 被拒且镜像不变
+
+- WHEN delivery_required=false 而未携带 delivery_reason
+- THEN 控制面校验失败，API 返回 502，requirement_work_item_links 与外部状态均无新增或变更
+
+### Requirement: 适配器默认命令解析到仓库自带控制面
+
+HulaneMcpClient 在未显式传入 command 时 SHALL 以仓库检出自带的 hulane/mcp/server.mjs 为默认
+启动命令，src 与 dist 两种模块深度 MUST 解析到同一真实存在的文件；显式传入的 command（含
+WORKBENCH_HULANE_COMMAND 注入的测试缝）SHALL 优先于默认值，测试缝行为 MUST 不变。
+
+#### Scenario: 未设环境时默认路径存在
+
+- WHEN 未设置 WORKBENCH_HULANE_COMMAND 且构造客户端未传 command，读取默认命令解析出的绝对路径
+- THEN 该路径指向仓库根 hulane/mcp/server.mjs 且文件存在，src 与 dist 基准解析结果一致
+
+#### Scenario: 显式命令优先
+
+- WHEN 构造客户端时传入 command（如 fake-hulane 测试缝）
+- THEN 以传入命令启动服务，不使用默认路径
