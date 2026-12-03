@@ -1764,6 +1764,8 @@ export interface WorkflowStepRow {
   output: Record<string, unknown> | null;
   error: string | null;
   skip_reason: string | null;
+  started_at: string | null;
+  finished_at: string | null;
 }
 export interface WorkflowEventRow {
   seq: number;
@@ -1790,8 +1792,14 @@ export interface WorkflowDefinitionView {
   created_at: string;
 }
 
-export function listWorkflowRuns(signal?: AbortSignal): Promise<WorkflowRunRow[]> {
-  return requestJson('/api/workflows/runs-list', (value) => {
+export function listWorkflowRuns(
+  filter: { projectId?: string; workItemId?: string } = {}, signal?: AbortSignal,
+): Promise<WorkflowRunRow[]> {
+  const params = new URLSearchParams();
+  if (filter.projectId !== undefined) params.set('projectId', filter.projectId);
+  if (filter.workItemId !== undefined) params.set('workItemId', filter.workItemId);
+  const query = params.size > 0 ? `?${params.toString()}` : '';
+  return requestJson(`/api/workflows/runs-list${query}`, (value) => {
     if (!value || typeof value !== 'object' || !Array.isArray((value as { runs?: unknown }).runs)) {
       throw new Error('Invalid runs list');
     }
@@ -1835,4 +1843,184 @@ export function decideWorkflowGate(
   signal?: AbortSignal,
 ): Promise<unknown> {
   return postJson(`/api/workflows/runs/${runId}/gate/${stepKey}`, 'POST', input, (value) => value, signal);
+}
+
+/* --------------------- WB-014 execution event streams ---------------------- */
+
+/** One execution event, as the streams serve it: its stream, its per-stream `seq`, its redacted payload. */
+export interface ExecutionEventView {
+  id: string;
+  run_id: string | null;
+  step_id: string | null;
+  job_id: string | null;
+  project_id: string | null;
+  seq: number;
+  source: string;
+  event_type: string;
+  payload: Record<string, unknown>;
+  occurred_at: string;
+}
+
+/** Which stream to read: one workflow run's or one job's. Exactly one of the two. */
+export interface EventStreamTarget { runId?: string; jobId?: string }
+
+function decodeExecutionEvent(value: unknown): ExecutionEventView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid execution event');
+  const row = value as Record<string, unknown>;
+  const optionalId = (key: string): boolean =>
+    row[key] === null || (typeof row[key] === 'string' && UUID.test(row[key] as string));
+  if (typeof row.id !== 'string' || !UUID.test(row.id) ||
+      typeof row.seq !== 'number' || !Number.isSafeInteger(row.seq) || row.seq < 1 ||
+      typeof row.source !== 'string' || !row.source ||
+      typeof row.event_type !== 'string' || !row.event_type ||
+      !(row.payload !== null && typeof row.payload === 'object' && !Array.isArray(row.payload)) ||
+      typeof row.occurred_at !== 'string' || !row.occurred_at ||
+      !optionalId('run_id') || !optionalId('step_id') || !optionalId('job_id') || !optionalId('project_id')) {
+    throw new Error('Invalid execution event');
+  }
+  return {
+    id: row.id,
+    run_id: row.run_id as string | null,
+    step_id: row.step_id as string | null,
+    job_id: row.job_id as string | null,
+    project_id: row.project_id as string | null,
+    seq: row.seq,
+    source: row.source,
+    event_type: row.event_type,
+    payload: row.payload as Record<string, unknown>,
+    occurred_at: row.occurred_at,
+  };
+}
+
+function eventStreamPath(target: EventStreamTarget): string {
+  if ((target.runId !== undefined) === (target.jobId !== undefined)) {
+    throw new ApiError('事件流必须恰好指定一个运行或一个任务', 400);
+  }
+  if (target.runId !== undefined) {
+    if (!UUID.test(target.runId)) throw new ApiError('运行 ID 无效', 400);
+    return `/api/runs/${target.runId}/events`;
+  }
+  const jobId = target.jobId as string;
+  if (!UUID.test(jobId)) throw new ApiError('任务 ID 无效', 400);
+  return `/api/jobs/${jobId}/events`;
+}
+
+/** One replay page of a stream, `seq` ascending, plus the stream's total size. */
+export function listRunEvents(
+  target: EventStreamTarget, after = 0, limit = 200, signal?: AbortSignal,
+): Promise<{ events: ExecutionEventView[]; total: number }> {
+  if (!Number.isSafeInteger(after) || after < 0) throw new ApiError('事件游标无效', 400);
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new ApiError('事件页大小无效', 400);
+  return requestJson(`${eventStreamPath(target)}?after=${after}&limit=${limit}`, (value) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid event page');
+    const row = value as Record<string, unknown>;
+    if (!Array.isArray(row.events) || typeof row.total !== 'number' || !Number.isSafeInteger(row.total) ||
+        row.total < 0) {
+      throw new Error('Invalid event page');
+    }
+    return { events: row.events.map(decodeExecutionEvent), total: row.total };
+  }, signal);
+}
+
+/** How the connection to a stream is doing, as the page shows it. */
+export type EventStreamStatus = 'live' | 'reconnecting' | 'closed';
+
+/** One SSE frame of an execution event stream: its `id` cursor, its `event` kind, its `data` envelope JSON. */
+export interface EventFrame { id: number; event: string; data: string }
+
+/** Parses one frame (the text between two blank lines). A comment-only or shapeless frame reads as null. */
+export function parseEventFrame(frame: string): EventFrame | null {
+  let id: number | null = null;
+  let event = '';
+  let data = '';
+  for (const line of frame.split('\n')) {
+    if (line.startsWith(':')) continue; // a comment: keep-alive only
+    if (line.startsWith('id:')) {
+      const value = Number(line.slice(3).trim());
+      if (Number.isSafeInteger(value) && value >= 0) id = value;
+    } else if (line.startsWith('event:')) {
+      event = line.slice(6).trim();
+    } else if (line.startsWith('data:')) {
+      data = line.slice(5).trim();
+    }
+  }
+  if (id === null || data === '') return null;
+  return { id, event, data };
+}
+
+export interface StreamRunEventsOptions {
+  onEvent: (event: ExecutionEventView) => void;
+  /** The connection's state, with the reconnect attempt number and the last `seq` received so far. */
+  onStatus?: (status: EventStreamStatus, meta: { attempt: number; lastSeq: number }) => void;
+  signal?: AbortSignal;
+}
+
+/**
+ * Reads one execution event stream until the signal is aborted, reconnecting on its own: after a break the next
+ * request resumes from the last `seq` received — as the request's `Last-Event-ID`, the cursor the API replays
+ * after — so nothing is lost and nothing is shown twice; an event whose `seq` is not newer than what this
+ * connection already saw is dropped. The status callback drives the page's live/reconnecting/closed tag.
+ */
+export function streamRunEvents(target: EventStreamTarget, options: StreamRunEventsOptions): void {
+  const { onEvent, onStatus, signal } = options;
+  const path = eventStreamPath(target);
+  let lastSeq = 0;
+  let attempt = 0;
+  void (async () => {
+    while (signal === undefined || !signal.aborted) {
+      try {
+        if (attempt > 0) onStatus?.('reconnecting', { attempt, lastSeq });
+        const response = await fetch(path, {
+          ...(signal === undefined ? {} : { signal }), cache: 'no-store',
+          // No `after` here: a query asking for a page would be answered JSON. The resume rides the header.
+          ...(lastSeq > 0 ? { headers: { 'Last-Event-ID': String(lastSeq) } } : {}),
+        });
+        if (!response.ok || !(response.headers.get('content-type') ?? '').includes('text/event-stream')) {
+          throw new ApiError('无法打开执行事件流', response.status);
+        }
+        if (!response.body) throw new ApiError('执行事件流为空', response.status);
+        onStatus?.('live', { attempt: 0, lastSeq });
+        attempt = 0;
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let at;
+            while ((at = buffer.indexOf('\n\n')) >= 0) {
+              const frame = parseEventFrame(buffer.slice(0, at));
+              buffer = buffer.slice(at + 2);
+              if (frame === null) continue; // a comment or a shapeless frame is skipped, not the stream
+              let envelope: unknown;
+              try { envelope = JSON.parse(frame.data); } catch { continue; }
+              let decoded: ExecutionEventView;
+              try { decoded = decodeExecutionEvent(envelope); } catch { continue; }
+              // Only what is new is reported; a rewind of the replay never repeats an event.
+              if (decoded.seq <= lastSeq) continue;
+              lastSeq = decoded.seq;
+              onEvent(decoded);
+            }
+          }
+        } finally {
+          void reader.cancel().catch(() => undefined);
+        }
+        // The server closed its side: fall through to the reconnect below.
+      } catch (error) {
+        if (signal?.aborted) break;
+        if (error instanceof ApiError && error.status === 404) {
+          // A stream that was refused (the run or job is gone) is not retried in a loop.
+          onStatus?.('closed', { attempt, lastSeq });
+          return;
+        }
+      }
+      if (signal?.aborted) break;
+      attempt += 1;
+      onStatus?.('reconnecting', { attempt, lastSeq });
+      await new Promise(resolve => setTimeout(resolve, Math.min(1_000 * attempt, 5_000)));
+    }
+    onStatus?.('closed', { attempt, lastSeq });
+  })();
 }
