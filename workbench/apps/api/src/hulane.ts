@@ -8,6 +8,13 @@ import { HulaneMcpClient, HulaneToolError } from '@hulane/workbench-hulane-adapt
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VERSION = /^[1-9][0-9]{0,8}$/;
 
+/**
+ * The delivery policy the workbench's own offline creations carry: `delivery_required=false` without a
+ * non-empty `delivery_reason` is refused by the control plane's hardening, so every offline ticket states
+ * why no standalone delivery is asked for. A request may override it explicitly (≤500 characters).
+ */
+const DEFAULT_DELIVERY_REASON = '工作台离线建单：无独立发布诉求，按批次随合并后的批量发布出镜像';
+
 function bodyOf(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
@@ -83,6 +90,7 @@ export class HulaneSyncService {
     input: {
       title: string; type: string; riskLevel: string; plannerSummary: string;
       acceptanceCriteria: readonly string[]; idempotencyKey: string; subtaskId?: string | null; actor: string;
+      deliveryReason?: string;
     },
   ): Promise<WorkItemWithRef> {
     // The replay check comes before the offline creation: a retried create makes no second ticket.
@@ -93,6 +101,7 @@ export class HulaneSyncService {
       type: input.type,
       risk_level: input.riskLevel,
       delivery_required: false,
+      delivery_reason: input.deliveryReason?.trim() || DEFAULT_DELIVERY_REASON,
       skip_allowed: true,
       planner_summary: input.plannerSummary,
       acceptance_criteria: [...input.acceptanceCriteria],
@@ -279,6 +288,15 @@ export function registerWorkItemRoutes(
           create.acceptanceCriteria.length === 0) {
         throw new Error('Creating offline needs title, type, riskLevel, plannerSummary and acceptanceCriteria');
       }
+      // An explicit delivery reason overrides the default policy text; it must be text of at most 500 characters.
+      let deliveryReason: string | undefined;
+      if (create.deliveryReason !== undefined) {
+        if (typeof create.deliveryReason !== 'string' || !create.deliveryReason.trim() ||
+            create.deliveryReason.trim().length > 500) {
+          throw new Error('deliveryReason must be non-empty text of at most 500 characters');
+        }
+        deliveryReason = create.deliveryReason.trim();
+      }
       const link = await hulane.createOffline(request.params.id, versionId, body.projectId, {
         title: create.title, type: create.type, riskLevel: create.riskLevel,
         plannerSummary: create.plannerSummary,
@@ -286,6 +304,7 @@ export function registerWorkItemRoutes(
         idempotencyKey: body.idempotencyKey,
         subtaskId,
         actor: body.actor,
+        ...(deliveryReason === undefined ? {} : { deliveryReason }),
       });
       return reply.code(201).send(link);
     } catch (error) { return failure(reply, error); }

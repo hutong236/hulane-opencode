@@ -52,6 +52,11 @@ function openWorkItem(args) {
   if (args.repository && env.FAKE_HULANE_REPOSITORY && args.repository !== env.FAKE_HULANE_REPOSITORY) {
     throw new Error(`State store belongs to ${env.FAKE_HULANE_REPOSITORY}, not ${args.repository}`);
   }
+  // The control plane's delivery-policy hardening, mirrored: delivery_required=false demands a
+  // non-empty delivery_reason (state-machine.mjs validateWorkItemInput).
+  if (args.delivery_required === false && !String(args.delivery_reason ?? '').trim()) {
+    throw new Error('Non-runtime delivery policy requires delivery_reason');
+  }
   seq += 1;
   const id = env.FAKE_HULANE_NEXT_ID ?? `REQ-${100 + seq}`;
   const item = {
@@ -60,6 +65,7 @@ function openWorkItem(args) {
     status: 'waiting_approval',
     risk_level: args.risk_level,
     delivery_required: args.delivery_required,
+    delivery_reason: String(args.delivery_reason ?? '').trim(),
     skip_allowed: args.skip_allowed,
     human_approval: 'required',
     issue_pending: true,

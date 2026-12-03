@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { WorkbenchDatabase, type RequirementContent } from '@hulane/workbench-database';
+import { HulaneMcpClient, HulaneToolError } from '@hulane/workbench-hulane-adapter';
 import { buildApp } from '../src/app.js';
 
 const FAKE = [process.execPath, new URL('../../../packages/hulane-adapter/test/fake-hulane.mjs', import.meta.url).pathname];
@@ -17,6 +18,11 @@ const content: RequirementContent = {
 /** The fake hulane server's own store file: what the hulane side really has, tickets included. */
 function readFakeStore(): Array<{ id: string }> {
   return JSON.parse(readFileSync(process.env.FAKE_HULANE_STORE!, 'utf8')) as Array<{ id: string }>;
+}
+
+/** The same read, but a store the fake never wrote is an empty hulane side, not an error. */
+function readFakeStoreOrEmpty(): Array<{ id: string }> {
+  try { return readFakeStore(); } catch { return []; }
 }
 
 /** A workbench app whose hulane sync drives the fake hulane-control server; env injects its behavior. */
@@ -96,6 +102,87 @@ test('offline creation links the version, stores the mirror, and the idempotency
     // The single read carries the events.
     const detail = await f.call('GET', `${items}/${link.item.id}`);
     assert.deepEqual(detail.json().events.map((row: { action: string }) => row.action), ['pending']);
+  } finally { await f.dispose(); }
+});
+
+test('offline creation carries a delivery policy the hardened control plane accepts', async (t) => {
+  const f = fixture();
+  try {
+    const items = f.items(f.requirement.id);
+    // The fake now enforces the control plane's rule: delivery_required=false demands a delivery_reason.
+    // The route's default text satisfies it, so the create lands 201 with the reason persisted hulane-side.
+    const created = await f.call('POST', items, { ...createBody, projectId: f.cmdb.id });
+    assert.equal(created.status, 201);
+    assert.equal(created.json().item.status, 'pending_local');
+    const stored = readFakeStore() as Array<{ id: string; delivery_reason?: string; issue_pending?: boolean }>;
+    assert.equal(stored.length, 1);
+    assert.equal(stored[0]!.issue_pending, true);
+    assert.ok(stored[0]!.delivery_reason && stored[0]!.delivery_reason.trim().length > 0,
+      `delivery_reason must be non-empty, got: ${JSON.stringify(stored[0]!.delivery_reason)}`);
+    assert.equal(stored[0]!.delivery_reason, '工作台离线建单：无独立发布诉求，按批次随合并后的批量发布出镜像');
+    // An explicit deliveryReason overrides the default. Each project gets its own fake process, and each
+    // mirrors only its own tickets to the shared store file — so this read sees the watch-side ticket.
+    const overridden = await f.call('POST', items, {
+      projectId: f.watch.id, idempotencyKey: 'wb-sync-reason-01', actor: 'alice',
+      create: { ...createBody.create, deliveryReason: '本单随批量发布出镜像，无独立发布诉求' },
+    });
+    assert.equal(overridden.status, 201);
+    const after = readFakeStore() as Array<{ id: string; delivery_reason?: string }>;
+    assert.equal(after.length, 1);
+    assert.equal(after[0]!.delivery_reason, '本单随批量发布出镜像，无独立发布诉求');
+    // An over-long or blank explicit reason is refused before any external call.
+    const tooLong = await f.call('POST', items, {
+      projectId: f.cmdb.id, idempotencyKey: 'wb-sync-reason-02', actor: 'alice',
+      create: { ...createBody.create, deliveryReason: 'x'.repeat(501) },
+    });
+    assert.equal(tooLong.status, 400);
+    const blank = await f.call('POST', items, {
+      projectId: f.cmdb.id, idempotencyKey: 'wb-sync-reason-03', actor: 'alice',
+      create: { ...createBody.create, deliveryReason: '   ' },
+    });
+    assert.equal(blank.status, 400);
+    // Exactly the two accepted creates hold links; the refused reasons added none.
+    const links = (await f.call('GET', items)).json().links as unknown[];
+    assert.equal(links.length, 2);
+  } finally { await f.dispose(); }
+});
+
+test('a create missing the delivery reason is refused by the control plane with the mirror untouched', async (t) => {
+  // The route always sends a reason now; the negative path is the direct tool call the hardened fake
+  // mirrors — delivery_required=false without delivery_reason answers isError with the control plane's
+  // own wording, and a route-level tool failure maps to 502 with zero mirror or hulane-side changes.
+  const f = fixture();
+  try {
+    const items = f.items(f.requirement.id);
+    const direct = new HulaneMcpClient({ command: FAKE, cwd: process.cwd(), callTimeoutMs: 5_000 });
+    await direct.start();
+    try {
+      await assert.rejects(
+        () => direct.call('hulane_open_work_item', {
+          title: '缺原因的建单', type: 'feature', risk_level: 'low',
+          delivery_required: false, skip_allowed: true,
+          planner_summary: 's', acceptance_criteria: ['a'],
+        }),
+        (error: unknown) => error instanceof HulaneToolError && error.tool === 'hulane_open_work_item' &&
+          error.message.includes('Non-runtime delivery policy requires delivery_reason'),
+      );
+    } finally { await direct.stop(); }
+    // The store the fake mirrors stayed empty: the refused call created no ticket.
+    assert.equal(readFakeStoreOrEmpty().length, 0);
+    // And the route's link list is still empty: the mirror has no row either.
+    assert.deepEqual((await f.call('GET', items)).json().links, []);
+    // A route-level tool failure still maps to 502 with the link untouched (regression for the mapping).
+    await f.app.close();
+    const broken = fixture({ FAKE_HULANE_FAIL_OPEN: 'Non-runtime delivery policy requires delivery_reason' });
+    try {
+      const refused = await broken.call('POST', broken.items(broken.requirement.id), {
+        projectId: broken.cmdb.id, idempotencyKey: 'wb-sync-noreason-1', actor: 'alice', create: createBody.create,
+      });
+      assert.equal(refused.status, 502);
+      assert.ok(refused.json().error.includes('Non-runtime delivery policy requires delivery_reason'));
+      assert.deepEqual((await broken.call('GET', broken.items(broken.requirement.id))).json().links, []);
+      assert.equal(readFakeStoreOrEmpty().length, 0, 'the hulane side got no ticket');
+    } finally { await broken.dispose(); }
   } finally { await f.dispose(); }
 });
 
