@@ -5,7 +5,19 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   EXPECTED_TABLES, WorkbenchDatabase, WorkflowDefinitionInvalidError, WorkflowStepConflictError,
+  type GateVerificationReceipt,
 } from '../src/index.ts';
+
+/** A receipt shaped the way the controlled channel produces it (REQ-7): verified, hulane-origin, proofed. */
+const receiptOf = (decision: 'approved' | 'rejected', actor: string): GateVerificationReceipt => ({
+  verified: true,
+  event: decision === 'approved' ? 'approve_requirement' : 'reject',
+  actor,
+  issue_number: 94,
+  proof: decision === 'approved' ? 'HULANE_APPROVAL approve_requirement REQ-901 revision=1' : null,
+  source: 'hulane_mcp',
+  summary: '核验通道回执（测试）',
+});
 
 function fixture(prefix: string) {
   const dir = mkdtempSync(join(realpathSync(tmpdir()), prefix));
@@ -213,7 +225,7 @@ test('the full state machine: the template walks intake→design→gate→…→
     assert.ok(requested.approvalId.length > 0);
     assert.equal(f.database.workflows.findRun(run.id)!.status, 'waiting_approval');
     assert.equal(f.database.workflows.step(run.id, 'gate').status, 'waiting_approval');
-    const rejected = f.database.workflows.decideGateApproval(run.id, 'gate', 'rejected', 'bob');
+    const rejected = f.database.workflows.decideGateApproval(run.id, 'gate', 'rejected', receiptOf('rejected', 'bob'));
     assert.equal(rejected.status, 'failed');
     assert.equal(f.database.workflows.findRun(run.id)!.status, 'failed');
     assert.equal(f.database.workflows.step(run.id, 'worktree').status, 'pending');
@@ -252,7 +264,7 @@ test('an approved gate resumes; skipping a condition unblocks its dependents; a 
     f.database.workflows.completeStep(run.id, 'intake', {});
     f.database.workflows.startStep(run.id, 'gate');
     f.database.workflows.requestGateApproval(run.id, 'gate');
-    const approved = f.database.workflows.decideGateApproval(run.id, 'gate', 'approved', 'alice');
+    const approved = f.database.workflows.decideGateApproval(run.id, 'gate', 'approved', receiptOf('approved', 'alice'));
     // The person's vote IS the gate's work: the step settles succeeded and the run resumes.
     assert.equal(approved.status, 'succeeded');
     assert.equal(f.database.workflows.findRun(run.id)!.status, 'running');

@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { WorkbenchDatabase } from '@hulane/workbench-database';
+import { WorkbenchDatabase, type GateVerificationReceipt } from '@hulane/workbench-database';
 import { WorkerRuntime } from '../src/runtime.ts';
 import { createWorkflowAdvanceHandler, enqueueWorkflowAdvance } from '../src/workflow-advance.ts';
 
@@ -85,7 +85,11 @@ test('a gate pauses the advance; the approval plus a new advance carries it on',
     assert.equal(f.database.workflows.findRun(run.id)!.status, 'waiting_approval');
     assert.equal(f.database.workflows.step(run.id, 'gate').status, 'waiting_approval');
     // The person approves; the release enqueues the NEXT advance, which carries the rest.
-    f.database.workflows.decideGateApproval(run.id, 'gate', 'approved', 'bob');
+    f.database.workflows.decideGateApproval(run.id, 'gate', 'approved', {
+      verified: true, event: 'approve_requirement', actor: 'bob', issue_number: 94,
+      proof: 'HULANE_APPROVAL approve_requirement REQ-901 revision=1',
+      source: 'hulane_mcp', summary: '核验通道回执（测试）',
+    } satisfies GateVerificationReceipt);
     f.enqueue(run.id);
     await f.runtime.turn();
     const detail = f.database.workflows.detail(run.id)!;
