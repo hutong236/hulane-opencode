@@ -7,6 +7,7 @@ import { OpenCodeServers, registerOpenCodeRoutes, type OpenCodeOptions } from '.
 import { registerImpactRoutes } from './impact.js';
 import { HulaneSyncService, registerWorkItemRoutes, type HulaneOptions } from './hulane.js';
 import { registerHulaneRoutes, type HulaneOptions as HulaneDiagnosticOptions } from './hulane-diagnostics.js';
+import { ApprovalCenterService, registerApprovalRoutes } from './approvals.js';
 import { registerJobRoutes } from './jobs.js';
 import { registerExecutionEventRoutes } from './execution-events.js';
 import { registerSubtaskRoutes } from './subtasks.js';
@@ -30,7 +31,11 @@ export function buildApp(options: {
   const opencode = new OpenCodeServers(database, options.opencode, options.opencode?.mayAsk);
   app.decorate('opencode', opencode);
   const hulane = new HulaneSyncService(database, options.hulane);
+  // The approval center's controlled channel (REQ-7): the only writer the approvals table has. It shares the
+  // hulane options — the same per-project MCP command the sync service builds its clients from.
+  const approvals = new ApprovalCenterService(database, options.hulane);
   app.addHook('onClose', async () => {
+    await approvals.close();
     await hulane.close();
     await opencode.close();
     ownedDatabase?.close();
@@ -149,7 +154,9 @@ export function buildApp(options: {
   registerSubtaskRoutes(app, database);
   registerWorkItemRoutes(app, database, hulane);
   registerHulaneRoutes(app, database, options.hulane);
-  registerJobRoutes(app, database);
+  // The approval center after the workflow group it decides on; the job routes' gate decision delegates here.
+  registerApprovalRoutes(app, database, approvals);
+  registerJobRoutes(app, database, approvals);
   registerOpenCodeRoutes(app, () => opencode);
   // The execution event streams of WB-014, after every group that appends to or owns the underlying entities.
   registerExecutionEventRoutes(app, database);
