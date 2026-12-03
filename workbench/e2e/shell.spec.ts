@@ -1,9 +1,9 @@
 import { test, expect } from '@playwright/test';
 
-test('navigation and deep links work for all six pages', async ({ page }) => {
+test('navigation and deep links work for all seven pages', async ({ page }) => {
   const sections = [
     ['/projects', '项目管理'], ['/requirements', '需求中心'], ['/workflows', '工作流中心'],
-    ['/runs', '执行监控'], ['/integration', '集成测试'], ['/settings', '系统配置'],
+    ['/runs', '执行监控'], ['/approvals', '人工审批'], ['/integration', '集成测试'], ['/settings', '系统配置'],
   ] as const;
   await page.goto('/');
   await expect(page).toHaveURL(/\/projects$/);

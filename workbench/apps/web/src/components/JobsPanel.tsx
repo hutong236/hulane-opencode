@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Button, Card, Select, Space, Table, Tag, Typography } from 'antd';
 import {
-  ApiError, approveJob, cancelJob, enqueueEchoJob, getJob, getProjects, listJobs,
+  ApiError, cancelJob, enqueueEchoJob, getJob, getProjects, listJobs,
   type JobAttemptView, type JobView, type RegisteredProject,
 } from '../api/client';
 
@@ -144,9 +144,9 @@ export function JobsPanel() {
             {(row.state === 'pending' || row.state === 'running') &&
               <Button size="small" danger aria-label={`取消任务 ${row.kind}`} loading={busy === row.id}
                 onClick={event => { event.stopPropagation(); void act(row, () => cancelJob(row.id)); }}>取消</Button>}
+            {/* REQ-7 收口:裸批准按钮已移除——等待审批的作业只能经 /approvals 的受控核验通道恢复。 */}
             {row.state === 'waiting_approval' &&
-              <Button size="small" type="primary" aria-label={`批准任务 ${row.kind}`} loading={busy === row.id}
-                onClick={event => { event.stopPropagation(); void act(row, () => approveJob(row.id)); }}>批准</Button>}
+              <Text type="secondary" style={{ fontSize: 12 }}>经人工审批中心恢复</Text>}
           </Space> },
         ]}
         expandable={{

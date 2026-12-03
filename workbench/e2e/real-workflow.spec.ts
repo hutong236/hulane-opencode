@@ -9,9 +9,15 @@ import { expect, test, type Page } from '@playwright/test';
  * The WB-013 acceptance example on the real stack: the page starts the built-in Hulane template on an
  * execution work item, the queue walks intake → design → gate → worktree → code → test → review → pr in the
  * project's own repository, the gate waits for the person's decision right on the page, and the run settles
- * with the full audit. Nothing under /api is mocked; the worker is a real separate process.
+ * with the full audit. Since REQ-7 收口 the decision goes through the approval center's controlled channel —
+ * the claimed login is verified by a hulane-control exchange, stood in by the repository's fake MCP server
+ * (the same one the adapter and approvals suites drive). Nothing under /api is mocked; the worker is a real
+ * separate process.
  */
 test.describe.configure({ mode: 'serial', timeout: 120_000 });
+
+const GATE_APPROVER = 'the-gate-approver';
+const GATE_HULANE_ITEM = 'REQ-902';
 
 const freePort = (): Promise<number> => new Promise((resolve, reject) => {
   const probe = createServer();
@@ -31,9 +37,20 @@ test.beforeAll(async () => {
   const workbenchRoot = dirname(test.info().config.configFile!);
   dataDirectory = mkdtempSync(join(realpathSync(tmpdir()), 'workbench-wf-'));
   const port = await freePort();
+  // The controlled approval channel of REQ-7: the API's hulane-control clients point at the repository's
+  // fake MCP server (the WORKBENCH_HULANE_COMMAND opt-in seam, the same stand-in the approvals suite uses).
+  // The seeded ticket is a flushed waiting_approval item whose current-revision approval comment belongs to
+  // GATE_APPROVER only — the verification is a real exchange with a real refusal mode for any other login.
+  const fakeHulane = join(workbenchRoot, 'packages', 'hulane-adapter', 'test', 'fake-hulane.mjs');
   const child: ChildProcess = spawn(process.execPath, ['--import', 'tsx', 'apps/api/src/server.ts'], {
     cwd: workbenchRoot,
-    env: { ...process.env, WORKBENCH_HOST: '127.0.0.1', WORKBENCH_API_PORT: String(port), WORKBENCH_DATA_DIR: dataDirectory },
+    env: {
+      ...process.env,
+      WORKBENCH_HOST: '127.0.0.1', WORKBENCH_API_PORT: String(port), WORKBENCH_DATA_DIR: dataDirectory,
+      WORKBENCH_HULANE_COMMAND: `${process.execPath} ${fakeHulane}`,
+      FAKE_HULANE_SEED: `${GATE_HULANE_ITEM}:waiting_approval:1`,
+      FAKE_HULANE_APPROVAL_LOGIN: GATE_APPROVER,
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   process.on('exit', () => child.kill('SIGKILL'));
@@ -124,6 +141,7 @@ test('the Hulane template runs its stages with the gate decided on the page', as
   const response = await startResponse;
   const responseBody = await response.text();
   expect(response.status(), responseBody.slice(0, 300)).toBe(201);
+  const runId = (JSON.parse(responseBody) as { run: { id: string } }).run.id;
 
   const runRow = page.getByLabel('工作流运行列表').getByRole('row').filter({ hasText: 'hulane-dev v1' });
   await expect(runRow).toBeVisible({ timeout: 30_000 });
@@ -131,13 +149,33 @@ test('the Hulane template runs its stages with the gate decided on the page', as
   await expect(runRow.getByText('等待审批')).toBeVisible({ timeout: 60_000 });
   await runRow.click();
   const steps = page.getByLabel(/运行步骤/);
-  // The fresh detail shows the gate waiting and its buttons right there.
+  // The fresh detail shows the gate waiting and its controlled-decision form right there.
   await expect(steps.getByText('等待审批')).toBeVisible();
-  await expect(page.getByRole('button', { name: '批准门禁 gate' })).toBeVisible();
+  await expect(page.getByLabel('声称的 GitHub 登录名 gate')).toBeVisible();
+  await expect(steps.getByRole('button', { name: /批\s*准/ })).toBeVisible();
 
-  // The person decides on the page; the released advance finishes the rest. The walk is polled through the
-  // API (the source of truth) with a generous budget; on timeout the actual run state lands in the error.
-  await page.getByRole('button', { name: '批准门禁 gate' }).click();
+  // The person decides on the page through the approval center's controlled channel (REQ-7 收口): the
+  // claimed login and the gate's hulane item are real inputs beside the gate buttons, the ConfirmAction
+  // popconfirm states what the channel will verify, and the fake hulane-control verifies the login's
+  // current-revision comment before anything is written.
+  await page.getByLabel('声称的 GitHub 登录名 gate').fill(GATE_APPROVER);
+  await page.getByLabel('门禁 hulane 工单 ID gate').fill(GATE_HULANE_ITEM);
+  await steps.getByRole('button', { name: /批\s*准/ }).click();
+  await page.getByRole('button', { name: '确认批准' }).click();
+
+  // The verification exchange runs in the API process; the run leaves its suspension once the receipt
+  // landed. A bounded wait here fails fast, before the full-walk budget is spent.
+  const resumedDeadline = Date.now() + 30_000;
+  let resumed = false;
+  while (Date.now() < resumedDeadline) {
+    const read = (await (await fetch(`${api!.origin}/api/workflows/runs/${runId}`)).json());
+    if (read.run.status !== 'waiting_approval') { resumed = true; break; }
+    await new Promise(resolve => setTimeout(resolve, 300));
+  }
+  expect(resumed, '受控通道核验通过后门禁恢复推进').toBe(true);
+
+  // The released advance finishes the rest. The walk is polled through the API (the source of truth) with a
+  // generous budget; on timeout the actual run state lands in the error.
   const deadline = Date.now() + 120_000;
   let detail: any;
   let finalState = '';
@@ -162,13 +200,22 @@ test('the Hulane template runs its stages with the gate decided on the page', as
   await expect(steps.getByText('完成', { exact: true })).toHaveCount(8, { timeout: 30_000 });
 
   // The stored audit: the frozen checksum, the gate's request and the decision, in order.
-  const list = await apiJson('GET', '/api/workflows/runs-list');
-  const runId = list.body.runs[0].id as string;
   const audit = (await apiJson('GET', `/api/workflows/runs/${runId}`)).body;
   expect(audit.run.status).toBe('succeeded');
   expect(audit.run.frozen_sha256).toHaveLength(64);
   expect(audit.events.map((row: { event_type: string }) => row.event_type)).toContain('gate_requested');
   expect(audit.events.map((row: { event_type: string }) => row.event_type)).toContain('gate_approved');
+  // The decision's evidence is the controlled channel's, not a bare local actor: the claimed login was
+  // verified against the bound hulane item's Issue comment, and the receipt says exactly that.
+  expect(audit.events.map((row: { event_type: string }) => row.event_type)).toContain('approval_item_bound');
+  const approved = audit.events.find((row: { event_type: string }) => row.event_type === 'gate_approved');
+  expect(approved.source).toBe('human');
+  expect(approved.payload.actor).toBe(GATE_APPROVER);
+  expect(String(approved.payload.receipt.summary)).toMatch(/hulane-control 核验通过/);
+  const storedApproval = (await apiJson('GET', `/api/approvals?runId=${runId}`)).body.approvals[0];
+  expect(storedApproval.decision).toBe('approved');
+  expect(storedApproval.verified_by).toBe(GATE_APPROVER);
+  expect(storedApproval.external_work_item_id).toBe(GATE_HULANE_ITEM);
   expect(audit.steps.find((row: { step_key: string }) => row.step_key === 'pr').status).toBe('succeeded');
   expect(audit.steps.find((row: { step_key: string }) => row.step_key === 'worktree').depends_on)
     .toEqual(['gate']);
