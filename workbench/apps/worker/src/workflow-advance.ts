@@ -1,7 +1,30 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { WorkbenchDatabase, type JobRecord } from '@hulane/workbench-database';
+import { DELEGATE_STEP_KINDS, WorkbenchDatabase, type JobRecord, type WorkflowStepRecord } from '@hulane/workbench-database';
 import type { JobHandler } from './runtime.js';
+
+/** The kinds a run may delegate to a real `opencode.run` job — the schema's own list, shared verbatim. */
+const DELEGATE_KINDS: readonly string[] = DELEGATE_STEP_KINDS;
+
+const isDelegateKind = (kind: string): boolean => DELEGATE_KINDS.includes(kind);
+
+/**
+ * The instruction a delegate-kind step's frozen payload carries, verbatim. Present and 1–20 000 characters of
+ * non-blank text means the step delegates; anything else (missing, blank, wrong type) means it does not — the
+ * step keeps its recorded settlement, it is not skipped and it does not fail.
+ */
+export function delegateInstruction(payload: Record<string, unknown>): string | undefined {
+  const instruction = payload.instruction;
+  return typeof instruction === 'string' && instruction.length >= 1 && instruction.length <= 20_000 &&
+    instruction.trim() !== ''
+    ? instruction
+    : undefined;
+}
+
+/** The deterministic idempotency key of one step's delegation job: the same step never spawns a second job. */
+export function delegateJobKey(runId: string, stepKey: string): string {
+  return `wf-delegate-${runId}-${stepKey}`;
+}
 
 export interface AdvanceDelegateResult {
   outcome: 'succeeded' | 'failed';
@@ -10,9 +33,10 @@ export interface AdvanceDelegateResult {
 }
 
 /**
- * A delegate runs one delegated step kind (worktree, intake, design, review, pr_evidence). Delegates are the
- * seam the Hulane tools plug into: CP4 wires the worktree delegate to the checkout's own hulane MCP; the other
- * kinds are coordination steps whose record IS the deliverable until their real runners land.
+ * A delegate runs one delegated step kind. Delegates are the seam the Hulane tools plug into: an injected
+ * delegate keeps the highest priority; without one, an instructed intake/design/review step delegates to a
+ * real `opencode.run` job (REQ-9 / WB-012 CP3b), and the worktree/pr_evidence coordination kinds record
+ * themselves — their real actions live in Hulane's own control plane.
  */
 export type AdvanceDelegate = (
   step: { key: string; kind: string; payload: Record<string, unknown> },
@@ -44,7 +68,12 @@ export function enqueueWorkflowAdvance(database: WorkbenchDatabase, runId: strin
  * The `workflow.advance` handler of WB-013: walks a run's ready steps until the DAG blocks. code/test run the
  * frozen template's command as a direct argv (no shell — protected actions never degrade to one); a gate pauses
  * the whole advance job at `waiting_approval` until the person's decision enqueues the next advance; a
- * condition decides deterministically from a prior step's stored output; delegated kinds go to their delegate.
+ * condition decides deterministically from a prior step's stored output; a delegate-kind step carrying an
+ * instruction (REQ-9 / WB-012 CP3b) is enqueued as a real `opencode.run` job and the walk ends for the round —
+ * the delegate job's own completion enqueues the settling advance. Before the walk, every delegate-kind step
+ * left running by an earlier round is settled from its job: succeeded completes it, spent states fail the run,
+ * and a job still in flight ends this round with a waiting note (never `waiting_approval` — that state belongs
+ * to a person's gate and would wedge the approval suspension).
  */
 export function createWorkflowAdvanceHandler(
   database: WorkbenchDatabase,
@@ -65,6 +94,60 @@ export function createWorkflowAdvanceHandler(
       return { outcome: 'succeeded', result: { note: `run 已是 ${detail.run.status}，无事可做` } };
     }
     const repoRoot = projectRepoRoot(database, detail.run.work_item_id);
+
+    // The settlement scan (REQ-9): steps of a delegate kind left running by an earlier round settle from the
+    // job their delegation enqueued, keyed deterministically. Idempotent by construction — a replayed advance
+    // finds an already-settled step (no longer running) and re-does nothing.
+    const waiting: string[] = [];
+    for (const step of detail.steps.filter(row => row.status === 'running' && isDelegateKind(row.kind))) {
+      const delegateJob = database.jobs.byIdempotencyKey(delegateJobKey(runId, step.step_key));
+      if (delegateJob === null) {
+        // A crash between startStep and the enqueue: re-enqueue on the same deterministic key (self-heal).
+        const instruction = delegateInstruction(step.payload);
+        if (instruction === undefined) {
+          // Unreachable through this handler (a step only runs when its delegation was decided); no job and
+          // no instruction can never settle — fail it with a reason a person can act on.
+          database.workflows.failStep(runId, step.step_key, '委托步骤没有对应的委托作业，且载荷缺少可委托的指令');
+          return { outcome: 'failed', error: `步骤 ${step.step_key} 的委托作业缺失且无法补入队`, retry: false };
+        }
+        const { job: healed, created } =
+          enqueueDelegateJob(database, job.project_id, runId, step, instruction);
+        if (created) {
+          database.workflows.appendEvent(runId, step.id, 'engine', 'step_delegated', {
+            step: step.step_key, kind: step.kind, job_id: healed.id, instruction_chars: instruction.length,
+          }, new Date().toISOString());
+        }
+        waiting.push(step.step_key);
+        continue;
+      }
+      if (delegateJob.state === 'succeeded') {
+        // The answer's full text stays in the delegate job's result; the step records where it lives.
+        const result = delegateJob.result ?? {};
+        const answer = typeof result.answer === 'string' ? result.answer : '';
+        database.workflows.completeStep(runId, step.step_key, {
+          job_id: delegateJob.id,
+          session_id: typeof result.sessionId === 'string' ? result.sessionId : null,
+          answer_chars: answer.length,
+          duration_ms: typeof result.durationMs === 'number' ? result.durationMs : null,
+        });
+        continue;
+      }
+      if (['failed', 'cancelled', 'needs_attention'].includes(delegateJob.state)) {
+        // The delegate job's attempt budget is spent: the walk does not retry what already retried.
+        const reason = (delegateJob.error ?? `委托作业 ${delegateJob.state}`).slice(0, 2000);
+        database.workflows.failStep(runId, step.step_key, reason);
+        return { outcome: 'failed', error: `步骤 ${step.step_key} 的委托作业 ${delegateJob.state}：${reason}`, retry: false };
+      }
+      // pending / running: the job is in flight or waiting out its backoff. This round ends here — never
+      // with waiting_approval, which is a person's gate state and would wedge the approval suspension.
+      waiting.push(step.step_key);
+    }
+    if (waiting.length > 0) {
+      return {
+        outcome: 'succeeded',
+        result: { note: `等待委托作业结算：${waiting.join('、')}（结算后由下一次推进续走）`, awaiting: waiting },
+      };
+    }
 
     // Walk until the DAG blocks or the walk budget runs out (a 50-step definition cannot loop forever).
     for (let walked = 0; walked < 50; walked++) {
@@ -119,7 +202,28 @@ export function createWorkflowAdvanceHandler(
           break;
         }
         default: {
-          // The coordination kinds record themselves — their real actions live in Hulane's own control
+          // A delegate kind with an instruction becomes a real `opencode.run` job (REQ-9): the walk ends for
+          // this round, the delegate job's own completion enqueues the advance that settles it. An injected
+          // delegate still wins — the seam the Hulane tools plug into keeps its priority.
+          const instruction = isDelegateKind(step.kind) ? delegateInstruction(step.payload) : undefined;
+          if (instruction !== undefined && options.delegates?.[step.kind] === undefined) {
+            const { job: delegateJob, created } =
+              enqueueDelegateJob(database, job.project_id, runId, step, instruction);
+            if (created) {
+              // The audit says the step was handed out — keys and sizes only, never the instruction text.
+              database.workflows.appendEvent(runId, step.id, 'engine', 'step_delegated', {
+                step: key, kind: step.kind, job_id: delegateJob.id, instruction_chars: instruction.length,
+              }, new Date().toISOString());
+            }
+            return {
+              outcome: 'succeeded',
+              result: {
+                note: `步骤 ${key} 已委托 opencode.run 作业 ${delegateJob.id}（结算后由下一次推进续走）`,
+                delegated: { step: key, kind: step.kind, job_id: delegateJob.id },
+              },
+            };
+          }
+          // The other coordination kinds record themselves — their real actions live in Hulane's own control
           // plane (the worktree, the PR and their guards are Hulane's; the workflow orders and records
           // them). Injected delegates override the default when a real runner lands.
           const coordination = ['intake', 'design', 'review', 'pr_evidence', 'worktree'].includes(step.kind);
@@ -141,6 +245,29 @@ export function createWorkflowAdvanceHandler(
     }
     return { outcome: 'succeeded', result: { note: '推进预算用尽，下一轮继续' } };
   };
+}
+
+/**
+ * Enqueues one step's delegation as a real `opencode.run` job under the deterministic key: the frozen
+ * instruction rides verbatim, the title names the run and the step, the step's own timeout bounds the attempt
+ * (the executor's 120 s default otherwise), and the run id rides the row so the Worker can chain the settling
+ * advance. A replayed submission returns the stored job — never a second one.
+ */
+function enqueueDelegateJob(
+  database: WorkbenchDatabase, projectId: string, runId: string,
+  step: WorkflowStepRecord, instruction: string,
+): { job: JobRecord; created: boolean } {
+  return database.jobs.enqueue({
+    kind: 'opencode.run',
+    projectId,
+    idempotencyKey: delegateJobKey(runId, step.step_key),
+    payload: {
+      instruction,
+      title: `wf ${runId.slice(0, 8)} ${step.step_key}`,
+      timeoutMs: step.timeout_ms ?? 120_000,
+    },
+    workflowRunId: runId,
+  });
 }
 
 function projectRepoRoot(database: WorkbenchDatabase, workItemId: string): string {
