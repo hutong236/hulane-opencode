@@ -1,4 +1,5 @@
 import { WorkbenchDatabase, type JobRecord } from '@hulane/workbench-database';
+import { enqueueWorkflowAdvance } from './workflow-advance.js';
 
 /** What a handler does with one claimed job. The runtime holds the lease; the handler only works. */
 export type JobHandler = (job: JobRecord, signal: AbortSignal) => Promise<{
@@ -161,6 +162,7 @@ export class WorkerRuntime {
           project_id: job.project_id, attempt: job.attempt_count,
           duration_ms: Date.now() - started, reason: '作业执行成功',
         });
+        this.advanceWorkflowOf(job);
       } else if (answer.outcome === 'failed') {
         const settled = this.database().jobs.fail(job.id, this.workerId, answer.error);
         this.emitJobEvent(job, 'job_failed', {
@@ -168,6 +170,9 @@ export class WorkerRuntime {
           duration_ms: Date.now() - started, error: answer.error,
           reason: settled.state === 'pending' ? '作业失败，将按预算退避重试' : '作业失败，尝试预算已用尽',
         });
+        // Only a spent attempt budget chains the workflow onward; a backed-off retry is a middle state the
+        // next attempt may still undo.
+        if (settled.state === 'failed') this.advanceWorkflowOf(job);
       } else {
         this.database().jobs.markAwaitingApproval(job.id, this.workerId);
         this.emitJobEvent(job, 'job_waiting_approval', {
@@ -185,8 +190,32 @@ export class WorkerRuntime {
         error: message.slice(0, 2000),
         reason: settled.state === 'pending' ? '作业失败，将按预算退避重试' : '作业失败，尝试预算已用尽',
       });
+      // A crashed attempt that lands terminal is a terminal state like any other: the workflow chain reads
+      // it in the settlement scan.
+      if (settled.state === 'failed') this.advanceWorkflowOf(job);
     } finally {
       clearInterval(beat);
+    }
+  }
+
+  /**
+   * REQ-9 (WB-012 CP3b): a job that carries a `workflow_run_id` is part of a workflow run — when it reaches a
+   * terminal state, the next `workflow.advance` is enqueued so the run's settlement scan reads the job's
+   * outcome and carries the DAG on (a delegate step completes; a spent delegate job fails its step). A mid
+   * state (a backed-off retry) never triggers the chain. The advance job itself carries the run id too (the
+   * approval reaper reads it), but chaining from its own completion would re-enqueue an advance for every
+   * finished advance — an endless chain of no-ops — so the chain starts only from the other kinds; the gate's
+   * release enqueues its own next advance. A failure to enqueue is never a failure of the job: it is reported
+   * on standard error, and the next advance for the run — whenever anything enqueues one — still finds the
+   * settled job in its scan.
+   */
+  private advanceWorkflowOf(job: JobRecord): void {
+    if (job.workflow_run_id === null || job.kind === 'workflow.advance') return;
+    try {
+      enqueueWorkflowAdvance(this.database(), job.workflow_run_id, job.project_id);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`worker: 运行 ${job.workflow_run_id} 的续推进未入队（作业照常继续）：${message}\n`);
     }
   }
 
