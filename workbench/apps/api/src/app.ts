@@ -13,6 +13,7 @@ import { registerExecutionEventRoutes } from './execution-events.js';
 import { registerSubtaskRoutes } from './subtasks.js';
 import { registerProjectSignalRoutes } from './project-signals.js';
 import { registerRequirementRoutes } from './requirements.js';
+import { registerWorkItemDagRoutes } from './work-item-dag.js';
 
 /** The reason names a kind of problem and is safe to show. The path itself is never echoed. */
 const reasonOf = (error: unknown) => error instanceof RepositoryRootError ? error.reason : 'not_git_root';
@@ -152,6 +153,8 @@ export function buildApp(options: {
   registerProjectSignalRoutes(app, database);
   registerImpactRoutes(app, database, () => opencode);
   registerSubtaskRoutes(app, database);
+  // The cross-project task DAG of WB-016, after the groups that create the work items its edges join.
+  registerWorkItemDagRoutes(app, database);
   registerWorkItemRoutes(app, database, hulane);
   registerHulaneRoutes(app, database, options.hulane);
   // The approval center after the workflow group it decides on; the job routes' gate decision delegates here.

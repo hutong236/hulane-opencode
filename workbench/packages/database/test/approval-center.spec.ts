@@ -101,11 +101,11 @@ test('a version-12 database gains the approval-center columns: legacy rows read 
   } finally { old.close(); }
   const database = new WorkbenchDatabase({ dataDirectory: dir });
   try {
-    // 1–12 keep their bytes; the file's version says 13 exactly once.
+    // 1–12 keep their bytes; the file's version says 13 exactly once, and 14 (the cross-project DAG) rides along.
     const applied = database.connection.prepare('SELECT version FROM schema_migrations ORDER BY version')
       .all() as Array<{ version: number }>;
-    assert.equal(applied.length, 13);
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 13);
+    assert.equal(applied.length, 14);
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 14);
     const columns = (database.connection.prepare('PRAGMA table_info(approvals)').all() as
       Array<{ name: string }>).map(column => column.name);
     for (const column of ['source', 'gate_kind', 'target_repository', 'target_branch', 'target_pr_sha',

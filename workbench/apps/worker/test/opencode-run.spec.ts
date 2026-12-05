@@ -336,7 +336,7 @@ test('a lost lease stops the attempt; the next one re-verifies and opens its own
     } finally { f.dispose(); }
   });
 
-test('an enqueued opencode.run job runs the whole chain and leaves the schema at migration 13',
+test('an enqueued opencode.run job runs the whole chain and leaves the schema at migration 14',
   { timeout: 90_000 }, async (t) => {
     const f = fixture('wb-oc-run-queue-');
     try {
@@ -366,7 +366,7 @@ test('an enqueued opencode.run job runs the whole chain and leaves the schema at
         const migrations = (f.database.connection.prepare(
           'SELECT COUNT(*) AS count FROM schema_migrations',
         ).get() as { count: number }).count;
-        assert.equal(migrations, 13);
+        assert.equal(migrations, 14);
         assert.deepEqual(f.runningFakes(), []);
       } finally { await runtime.stop(); }
     } finally { f.dispose(); }

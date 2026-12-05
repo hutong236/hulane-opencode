@@ -6,6 +6,7 @@ import {
   type WorkflowRunRow, type WorkflowStepRow,
 } from '../api/client';
 import { ConfirmAction } from './UiPrimitives';
+import { WorkItemDagPanel } from './WorkItemDagPanel';
 
 const { Text } = Typography;
 
@@ -233,6 +234,9 @@ export function WorkflowRunsPanel() {
               </Space>
             : <Text type="secondary" style={{ fontSize: 12 }}>点击行以查看步骤状态</Text>,
         }} />
+      {/* WB-016: the cross-project work-item dependency graph lives on the same page as the runs it feeds —
+          a collapsed list panel below the run table, never a second route. */}
+      <WorkItemDagPanel />
     </Space>
   </Card>;
 }

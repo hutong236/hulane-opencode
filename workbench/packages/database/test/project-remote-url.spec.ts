@@ -28,6 +28,7 @@ test('every shipped migration keeps its published checksum', () => {
     [11, 'workflow_engine', '830c2947ccd5edf9cd36b795e4efa749e9d5665339663f9bc9c2c764fa5b8f4c'],
     [12, 'execution_event_streams', '8c57c0a4356acc3208154a222ebfd2066e7984272e4b0cb801f8f7611f88d68c'],
     [13, 'approval_center', '466cc128f01c585c804d852cc3bafdbd89714b6f190ac283f16d4bff8531fba5'],
+    [14, 'cross_project_task_dag', 'fa461c5738ea0636b39510b712f74cbcd7b3fe7bd66de5775f57a3a0f0f360aa'],
   ]);
 });
 
