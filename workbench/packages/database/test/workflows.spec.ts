@@ -118,6 +118,11 @@ test('invalid documents are refused with every problem named', () => {
       }, /cycle/],
       [{ steps: [{ key: 'a', kind: 'intake', dependsOn: ['a'] }] }, /cannot depend on itself/],
       [{ steps: [{ key: 'a', kind: 'intake', timeoutMs: 100 }] }, /timeoutMs/],
+      // REQ-9(WB-012 CP3b): a delegate kind's instruction is optional, and when present 1–20000 non-blank.
+      [{ steps: [{ key: 'a', kind: 'design', payload: { instruction: '' } }] }, /instruction/],
+      [{ steps: [{ key: 'a', kind: 'review', payload: { instruction: '   ' } }] }, /instruction/],
+      [{ steps: [{ key: 'a', kind: 'intake', payload: { instruction: 'x'.repeat(20_001) } }] }, /instruction/],
+      [{ steps: [{ key: 'a', kind: 'intake', payload: { instruction: 42 } }] }, /instruction/],
     ];
     for (const [document, pattern] of cases) {
       assert.throws(
@@ -139,6 +144,28 @@ test('invalid documents are refused with every problem named', () => {
       assert.ok(error instanceof WorkflowDefinitionInvalidError);
       assert.ok(error.errors.length >= 2, `expected both problems, got ${JSON.stringify(error.errors)}`);
     }
+  } finally { f.dispose(); }
+});
+
+test('a delegate kind carries an optional instruction into the frozen steps', () => {
+  const f = fixture('wb-wf-instruction-');
+  try {
+    // Omitted instruction stays legal; a 1–20000 non-blank one is accepted and frozen byte-exact.
+    const definition = f.database.workflows.createDefinition('instructed-flow', {
+      steps: [
+        { key: 'intake', kind: 'intake' },
+        { key: 'design', kind: 'design', dependsOn: ['intake'], payload: { instruction: '请只读分析本仓库' } },
+        { key: 'review', kind: 'review', dependsOn: ['design'],
+          payload: { instruction: `审阅${'x'.repeat(19_000)}` } },
+      ],
+    }).definition;
+    const run = f.database.workflows.createRun(definition.id, f.itemId);
+    assert.deepEqual(run.steps.find(step => step.step_key === 'intake')!.payload, {});
+    assert.deepEqual(
+      run.steps.find(step => step.step_key === 'design')!.payload,
+      { instruction: '请只读分析本仓库' });
+    const review = run.steps.find(step => step.step_key === 'review')!;
+    assert.equal((review.payload as { instruction: string }).instruction.length, 19_002);
   } finally { f.dispose(); }
 });
 

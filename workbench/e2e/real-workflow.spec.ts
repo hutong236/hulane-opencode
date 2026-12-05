@@ -1,5 +1,7 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import {
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync,
+} from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -11,13 +13,17 @@ import { expect, test, type Page } from '@playwright/test';
  * project's own repository, the gate waits for the person's decision right on the page, and the run settles
  * with the full audit. Since REQ-7 收口 the decision goes through the approval center's controlled channel —
  * the claimed login is verified by a hulane-control exchange, stood in by the repository's fake MCP server
- * (the same one the adapter and approvals suites drive). Nothing under /api is mocked; the worker is a real
- * separate process.
+ * (the same one the adapter and approvals suites drive). Since REQ-9 (WB-012 CP3b) the intake/design/review
+ * steps carry instructions and are delegated to real `opencode.run` jobs — the Worker starts real (fake-shim)
+ * OpenCode servers, the delegated steps settle from their job's answer, and the service password stays out of
+ * the database. Nothing under /api is mocked; the worker is a real separate process.
  */
-test.describe.configure({ mode: 'serial', timeout: 120_000 });
+test.describe.configure({ mode: 'serial', timeout: 240_000 });
 
 const GATE_APPROVER = 'the-gate-approver';
 const GATE_HULANE_ITEM = 'REQ-902';
+/** The answer the fake OpenCode hands every delegated prompt (the shim stands in for the real CLI). */
+const FAKE_ANSWER = 'fake 回答：只读分析完成，影响面与问题清单见上。';
 
 const freePort = (): Promise<number> => new Promise((resolve, reject) => {
   const probe = createServer();
@@ -32,6 +38,7 @@ const freePort = (): Promise<number> => new Promise((resolve, reject) => {
 let api: { port: number; origin: string; stop(): Promise<void> } | undefined;
 let worker: ChildProcess | undefined;
 let dataDirectory: string | undefined;
+let receipt: string | undefined;
 
 test.beforeAll(async () => {
   const workbenchRoot = dirname(test.info().config.configFile!);
@@ -64,6 +71,17 @@ test.beforeAll(async () => {
   }
   api = { port, origin, stop: async () => { child.kill('SIGTERM'); await exited; } };
 
+  // The program the delegated steps' opencode.run jobs start: the fake, behind a shim that stands for
+  // `opencode` (the real-execution-events pattern). The receipt carries the service password so the test
+  // can prove it never reached the database.
+  const scratch = mkdtempSync(join(realpathSync(tmpdir()), 'workbench-wf-shim-'));
+  const fake = join(workbenchRoot, 'packages', 'opencode-adapter', 'test', 'fake-opencode.mjs');
+  const shim = join(scratch, 'opencode');
+  writeFileSync(shim, `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`);
+  chmodSync(shim, 0o755);
+  receipt = join(scratch, 'receipt.json');
+  process.on('exit', () => rmSync(scratch, { recursive: true, force: true }));
+
   worker = spawn(process.execPath, ['--import', 'tsx', 'apps/worker/src/index.ts'], {
     cwd: workbenchRoot,
     env: {
@@ -72,6 +90,11 @@ test.beforeAll(async () => {
       WORKBENCH_WORKER_ID: 'wf-e2e-worker',
       WORKBENCH_WORKER_POLL_MS: '200',
       WORKBENCH_WORKER_LEASE_MS: '30000',
+      WORKBENCH_OPENCODE_BIN: shim,
+      WORKBENCH_OPENCODE_START_TIMEOUT_MS: '30000',
+      FAKE_OPENCODE_ANSWER: FAKE_ANSWER,
+      FAKE_OPENCODE_RECEIPT: receipt,
+      FAKE_OPENCODE_RECEIPT_PASSWORD: '1',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -143,7 +166,9 @@ test('the Hulane template runs its stages with the gate decided on the page', as
   expect(response.status(), responseBody.slice(0, 300)).toBe(201);
   const runId = (JSON.parse(responseBody) as { run: { id: string } }).run.id;
 
-  const runRow = page.getByLabel('工作流运行列表').getByRole('row').filter({ hasText: 'hulane-dev v1' });
+  // A fresh database seeds the template at v1; the version tag is read loosely so a seeded-over directory
+  // (a later template version) reads just as well.
+  const runRow = page.getByLabel('工作流运行列表').getByRole('row').filter({ hasText: /hulane-dev v\d+/ });
   await expect(runRow).toBeVisible({ timeout: 30_000 });
   // The list polls every 3 s: wait until the run tag says the walk reached the gate.
   await expect(runRow.getByText('等待审批')).toBeVisible({ timeout: 60_000 });
@@ -219,6 +244,55 @@ test('the Hulane template runs its stages with the gate decided on the page', as
   expect(audit.steps.find((row: { step_key: string }) => row.step_key === 'pr').status).toBe('succeeded');
   expect(audit.steps.find((row: { step_key: string }) => row.step_key === 'worktree').depends_on)
     .toEqual(['gate']);
+
+  // REQ-9 (WB-012 CP3b): the instructed intake/design/review steps were delegated to real opencode.run
+  // jobs and settled from their answers. The audit says the hand-outs (keys and sizes only) and each
+  // delegated step records where its answer lives — the answer text stays in the job's result.
+  const delegated = audit.events.filter((row: { event_type: string }) => row.event_type === 'step_delegated');
+  expect(delegated.map((row: { payload: { step: string } }) => row.payload.step)).toEqual(['intake', 'design', 'review']);
+  for (const row of delegated) {
+    expect(Object.keys(row.payload).sort()).toEqual(['instruction_chars', 'job_id', 'kind', 'step']);
+    expect(row.source).toBe('engine');
+  }
+  expect(JSON.stringify(audit.events)).not.toContain(FAKE_ANSWER);
+  for (const key of ['intake', 'design', 'review']) {
+    const step = audit.steps.find((row: { step_key: string }) => row.step_key === key);
+    expect(step.status, `${key} 已结算`).toBe('succeeded');
+    const output = step.output as { job_id: string; session_id: string; answer_chars: number; duration_ms: number };
+    expect(output.job_id).toBeTruthy();
+    expect(String(output.session_id)).toMatch(/^ses_/);
+    expect(output.answer_chars).toBe(FAKE_ANSWER.length);
+    expect(output.duration_ms).toBeGreaterThanOrEqual(0);
+  }
+  // The delegation state rides the existing /runs job tree: three succeeded opencode.run jobs bound to the
+  // run — no new API surface.
+  const delegateJobs = ((await apiJson('GET', `/api/jobs?projectId=${project.id}`)).body.jobs as
+    Array<{ kind: string; state: string; workflow_run_id: string | null }>)
+    .filter(job => job.kind === 'opencode.run');
+  expect(delegateJobs).toHaveLength(3);
+  expect(delegateJobs.every(job => job.state === 'succeeded')).toBe(true);
+  expect(delegateJobs.every(job => job.workflow_run_id === runId)).toBe(true);
+
+  // The service password existed only in the Worker's memory: the receipt carries it, the database (the
+  // event rows included) never does — the real-execution-events scan, over this run's own store.
+  const storedPassword = (JSON.parse(readFileSync(receipt!, 'utf8')) as { password?: string }).password;
+  expect(typeof storedPassword).toBe('string');
+  expect((storedPassword as string).length).toBeGreaterThanOrEqual(16);
+  const databaseText = ['workbench.sqlite', 'workbench.sqlite-wal', 'workbench.sqlite-shm']
+    .map(name => join(dataDirectory!, name))
+    .filter(name => existsSync(name))
+    .map(name => readFileSync(name).toString('latin1'))
+    .join('\n');
+  expect(databaseText.includes(storedPassword as string), 'the password appears in the database file').toBe(false);
+  const scan = new (Sqlite as any)(join(dataDirectory!, 'workbench.sqlite'), { readonly: true });
+  try {
+    const rows = scan.prepare('SELECT payload_json FROM execution_events').all() as
+      Array<{ payload_json: string }>;
+    expect(rows.length).toBeGreaterThan(0);
+    for (const row of rows) {
+      expect(row.payload_json.includes(storedPassword as string), 'the password appears in an event row').toBe(false);
+    }
+  } finally { scan.close(); }
   await context.close();
 });
 

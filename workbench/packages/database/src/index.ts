@@ -53,7 +53,7 @@ export type {
   ApprovalRecord, ApprovalDecision, ApprovalSource, GateVerificationReceipt,
 } from './workflows.js';
 export {
-  validateWorkflowDefinition, readyStepKeys, STEP_KINDS,
+  validateWorkflowDefinition, readyStepKeys, STEP_KINDS, DELEGATE_STEP_KINDS,
 } from './workflow-schema.js';
 export { HULANE_DEV_TEMPLATE } from './hulane-template.js';
 export type {

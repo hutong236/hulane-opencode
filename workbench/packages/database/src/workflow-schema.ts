@@ -10,6 +10,13 @@ export const STEP_KINDS = [
 
 export type StepKind = (typeof STEP_KINDS)[number];
 
+/**
+ * The kinds a run may delegate to a real `opencode.run` job (WB-012 CP3b): the coordination steps whose
+ * payload may carry an `instruction` the engine hands the read-only agent. A step of these kinds without an
+ * instruction stays on the recorded settlement — delegation is opt-in per definition, never a behavior change.
+ */
+export const DELEGATE_STEP_KINDS = ['intake', 'design', 'review'] as const;
+
 export interface WorkflowStepDefinition {
   /** The DAG key: unique within the definition, lowercase letters, digits and dashes. */
   key: string;
@@ -65,6 +72,16 @@ function validatePayload(kind: StepKind, payload: Record<string, unknown> | unde
     const command = payload?.command;
     if (typeof command !== 'string' || !command.trim() || command.length > 500) {
       errors.push(`${key}: ${kind} steps carry the command they run (at most 500 characters)`);
+    }
+  }
+  if ((DELEGATE_STEP_KINDS as readonly string[]).includes(kind)) {
+    // The instruction a delegation hands the read-only agent: optional — a step without one is recorded as
+    // before — and when present 1–20 000 characters of non-blank text, refused at publish time otherwise.
+    const instruction = payload?.instruction;
+    if (instruction !== undefined &&
+        (typeof instruction !== 'string' || instruction.length < 1 || instruction.length > 20_000 ||
+         !instruction.trim())) {
+      errors.push(`${key}: instruction, when present, is 1–20000 characters of non-blank text`);
     }
   }
 }

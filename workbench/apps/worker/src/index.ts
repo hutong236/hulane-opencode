@@ -8,7 +8,7 @@ export { WorkerRuntime } from './runtime.js';
 export type { JobHandler, WorkerRuntimeOptions } from './runtime.js';
 export { createOpenCodeRunHandler } from './opencode-run.js';
 export type { OpenCodeRunOptions } from './opencode-run.js';
-export { createWorkflowAdvanceHandler, enqueueWorkflowAdvance } from './workflow-advance.js';
+export { createWorkflowAdvanceHandler, enqueueWorkflowAdvance, delegateInstruction, delegateJobKey } from './workflow-advance.js';
 export type { AdvanceDelegate, WorkflowAdvanceOptions } from './workflow-advance.js';
 export { createApprovalExpireHandler, enqueueApprovalExpire, DEFAULT_REAP_INTERVAL_MS } from './approval-expire.js';
 export type { ApprovalExpireOptions } from './approval-expire.js';
