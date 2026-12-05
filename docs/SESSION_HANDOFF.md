@@ -1,3 +1,10 @@
+### REQ-10 branch refresh — 2026-12-05: PR #98（docs 测试基线单）本地合并 main 消除幽灵冲突
+
+- Step: work item REQ-10 (Issue #101; Gate A approved auto_intake, package comment 7438842361; owner's 2026-12-05 「处理下」 on the PR #98 line). PR #98 (`docs/test-baseline-sandbox-projects` @ `64d5a35`, the owner's own docs PR) was judged CONFLICTING with main, but merge-tree proved the only conflicted file is `docs/SESSION_HANDOFF.md` — a union-driver file both sides appended to (branch side: sandbox baseline; main side: the REQ-9 entry) — the REQ-3/REQ-9 phantom-conflict precedent.
+- Branch: `docs/test-baseline-sandbox-projects`. Commits: `146507c` (merge of main `b861660` into the branch — zero authored decisions, union auto-merge) plus this handoff commit.
+- Validation: merged tree is code-identical to main (`git diff origin/main HEAD -- workbench/ packages/ hulane/ opencode/ .github/` empty — docs-only); root `npm test` 208/208; `check:syntax` clean; union coexistence verified (REQ-9 entry and sandbox-baseline entries both present). Round-1 verification caught a real orchestrator ref error (the merge initially landed on local main via cwd drift — ref repaired: main reset to b861660, branch advanced to 146507c as a pure fast-forward from 64d5a35; round-2 validator confirmed refs, parents, ff relationship, and content unchanged).
+- Next: push updates PR #98 in place (phantom conflict gone), verify on the new head, control-plane merge; PR #98's content (test baseline + sandbox registrations) lands on main.
+
 ### 测试基线记录 + 三个固定沙箱测试项目 — 2026-12-04: docs/05 新增，tmp_code 三项目建成、初始化、登记、冒烟
 
 - Step: 环境准备类任务（无 Issue/工单，按 AGENTS.md 检查点循环执行，用户直接指令）。①记录当前测试基线：新增 `docs/05-测试基线与测试项目.md`（分层测试表+命令+文件数、2026-12-04 实跑数字、CI 对应、默认跳过的真实门禁轨道、固定测试项目用法与复位命令、已知缺口）；README 文档列表加链接；`docs/04` §1.1 加注「三个真实沙箱仓库已存在」。②建三个固定测试项目（用户指定目录 `/Users/hutong/hutong_mac/code/tmp_code/`，私有远程仓库，Node/Go/Vue 各一）：`hulane-sandbox-node`（Node/TS+node:test）、`hulane-sandbox-go`（Go 1.25+httptest）、`hulane-sandbox-vue`（Vue3+Vite+vitest），各带 Dockerfile。
