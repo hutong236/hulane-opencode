@@ -15,6 +15,7 @@
 ## 1. 管理员准备（必须在独立环境）
 
 1. 新建一个**私有、可丢弃**的 GitHub 测试仓库（以下称 `OWNER/hulane-v2-sandbox`，这是占位符，不是已创建的仓库），配置 `main` 为默认分支。不要共享生产 secrets、部署凭据或 GHCR 包权限。
+   > 2026-12-04 更新：三个真实沙箱仓库已存在（`hutong236/hulane-sandbox-{node,go,vue}`，私有，含最小测试入口 + Dockerfile + PR Checks/Build Image 模板，见 `docs/05-测试基线与测试项目.md`）。本条其余要求（独立测试身份、最小权限、隔离）与 §1.4 的 Ruleset 配置仍待管理员执行。
 2. 用独立测试身份和最小权限 token 登录 `gh`，检查 `gh auth status`；有可能发起 Issue、PR、创建标签和测试镜像的授权，但不要授予生产代码或包访问权。
 3. 将本项目的 `hulane/templates/github-actions/pr-checks.yml` 复制到沙盒 `.github/workflows/pr-checks.yml`；将 `hulane/templates/github-actions/hulane-pr-checks.sh` 复制到 `.github/scripts/hulane-pr-checks.sh`。加入可运行的最小 npm 或其他测试入口和安全的测试 Dockerfile（只使用公开基础镜像，无 secrets）。
 4. 管理员在 **Settings → Rules → Rulesets** 为沙盒 `main` 建立 Active branch ruleset：要求 Pull Request、阻止 force push / 删除、要求 PR checks 必须通过并为最新提交。确认 **Hulane PR Checks** 工作流的实际 Job `verify` 在 GitHub UI 中显示的必需检查名称和 App 身份；UI 常见显示为 `Hulane PR Checks / verify`，保存前以真实检查上下文为准，不要假设字符串。
