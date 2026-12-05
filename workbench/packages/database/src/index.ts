@@ -36,6 +36,13 @@ export {
   SubtaskRepository, SubtaskConflictError, SubtaskDependencyError,
 } from './subtasks.js';
 export { WorkItemRepository, WorkItemConflictError } from './work-items.js';
+export {
+  WorkItemDependencyRepository, WorkItemDependencyError, MAX_GRAPH_ROWS,
+} from './work-item-dag.js';
+export type {
+  WorkItemDependencyInput, WorkItemDagNode, WorkItemDagEdge,
+  WorkItemDependencyEventRecord, WorkItemDagGraph,
+} from './work-item-dag.js';
 export { JobRepository, JobConflictError } from './jobs.js';
 export type { JobRecord, JobState, JobAttemptRecord } from './jobs.js';
 export { ExecutionEventRepository } from './execution-events.js';

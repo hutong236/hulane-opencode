@@ -583,6 +583,39 @@ ALTER TABLE approvals ADD COLUMN expires_at TEXT
 CREATE INDEX ix_approvals_open ON approvals(decision, expires_at) WHERE decision = 'requested';
 `,
   },
+  {
+    version: 14,
+    name: 'cross_project_task_dag',
+    // WB-016: the handover layer of the cross-project task DAG. An edge says one execution work item must not
+    // finish before another does — across projects, unlike the WB-008 subtask dependencies that stay inside one
+    // requirement version. Both endpoints are `work_items` rows: the depended-on side is RESTRICTed (a task
+    // others wait on is never deleted under them), the depending side cascades with its audit. The edges are
+    // declarative in this batch — the queue and the workflow engine do not read them yet; the graph endpoint
+    // and the write-time cycle check do. Purely additive: no ALTER, no rebuild, no backfill.
+    sql: `
+CREATE TABLE work_item_dependencies (
+  work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+  depends_on_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE RESTRICT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(work_item_id, depends_on_id),
+  CHECK(work_item_id <> depends_on_id)
+);
+
+CREATE INDEX ix_work_item_dependencies_depends_on ON work_item_dependencies(depends_on_id);
+
+CREATE TABLE work_item_dependency_events (
+  id TEXT PRIMARY KEY NOT NULL,
+  work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+  actor TEXT NOT NULL CHECK(length(actor) BETWEEN 1 AND 100),
+  action TEXT NOT NULL CHECK(action IN ('dependency_added','dependency_removed')),
+  detail_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(detail_json)),
+  created_at TEXT NOT NULL,
+  CHECK(length(id) = 36)
+);
+
+CREATE INDEX ix_work_item_dependency_events_item ON work_item_dependency_events(work_item_id, created_at);
+`,
+  },
 ] as const;
 
 export const EXPECTED_TABLES = [
@@ -594,6 +627,7 @@ export const EXPECTED_TABLES = [
   'requirement_dispatches', 'requirement_dispatch_subtasks',
   'requirement_work_item_links', 'external_work_item_refs', 'requirement_link_events',
   'jobs', 'job_attempts',
+  'work_item_dependencies', 'work_item_dependency_events',
 ] as const;
 
 export function verifySchema(db: Sqlite.Database): void {
