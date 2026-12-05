@@ -2233,3 +2233,148 @@ export function submitApprovalDecision(
     };
   }, signal);
 }
+
+/* ------------------ WB-016 cross-project work-item DAG --------------------- */
+
+/** One node of the dependency graph: an execution work item with its project name, as the API serves it. */
+export interface WorkItemDagNodeView {
+  id: string;
+  project_id: string;
+  project_name: string;
+  status: string;
+  title: string;
+}
+export interface WorkItemDagEdgeView {
+  work_item_id: string;
+  depends_on_id: string;
+  created_at: string;
+}
+/**
+ * The graph answer, honest by contract: a real topological order when `valid`, the cycle path when not —
+ * never both at once, and never a repo_root or any other local path.
+ */
+export interface WorkItemDagView {
+  nodes: WorkItemDagNodeView[];
+  edges: WorkItemDagEdgeView[];
+  valid: boolean;
+  topo_order: string[];
+  cycle: string[];
+}
+
+function decodeDagNode(value: unknown): WorkItemDagNodeView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid DAG node');
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || !UUID.test(row.id) ||
+      typeof row.project_id !== 'string' || !UUID.test(row.project_id) ||
+      typeof row.project_name !== 'string' || !row.project_name.trim() ||
+      typeof row.status !== 'string' || !row.status ||
+      typeof row.title !== 'string') {
+    throw new Error('Invalid DAG node');
+  }
+  return {
+    id: row.id, project_id: row.project_id, project_name: row.project_name,
+    status: row.status, title: row.title,
+  };
+}
+
+function decodeDagEdge(value: unknown): WorkItemDagEdgeView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid DAG edge');
+  const row = value as Record<string, unknown>;
+  if (typeof row.work_item_id !== 'string' || !UUID.test(row.work_item_id) ||
+      typeof row.depends_on_id !== 'string' || !UUID.test(row.depends_on_id) ||
+      row.work_item_id === row.depends_on_id ||
+      typeof row.created_at !== 'string' || !row.created_at.trim()) {
+    throw new Error('Invalid DAG edge');
+  }
+  return {
+    work_item_id: row.work_item_id, depends_on_id: row.depends_on_id, created_at: row.created_at,
+  };
+}
+
+/** The graph contract is strict end to end: the order covers every node, or the cycle names real ones. */
+function decodeWorkItemDag(value: unknown): WorkItemDagView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid DAG graph');
+  const row = value as Record<string, unknown>;
+  if (!Array.isArray(row.nodes) || !Array.isArray(row.edges) || typeof row.valid !== 'boolean' ||
+      !Array.isArray(row.topo_order) || !Array.isArray(row.cycle)) {
+    throw new Error('Invalid DAG graph');
+  }
+  const seen = new Set<string>();
+  const nodes = row.nodes.map(item => {
+    const node = decodeDagNode(item);
+    if (seen.has(node.id)) throw new Error('Invalid DAG graph');
+    seen.add(node.id);
+    return node;
+  });
+  const edges = row.edges.map(decodeDagEdge);
+  const uuidList = (list: unknown[]): string[] => {
+    if (!list.every(id => typeof id === 'string' && UUID.test(id))) throw new Error('Invalid DAG graph');
+    return list as string[];
+  };
+  const topoOrder = uuidList(row.topo_order);
+  const cycle = uuidList(row.cycle);
+  if (row.valid) {
+    if (cycle.length > 0 || topoOrder.length !== nodes.length ||
+        !topoOrder.every(id => seen.has(id))) {
+      throw new Error('Invalid DAG graph');
+    }
+  } else {
+    if (topoOrder.length > 0 || cycle.length === 0 || !cycle.every(id => seen.has(id))) {
+      throw new Error('Invalid DAG graph');
+    }
+  }
+  return { nodes, edges, valid: row.valid, topo_order: topoOrder, cycle };
+}
+
+/** The stored graph, optionally focused on one project (cross-project neighbours included). */
+export function listWorkItemDag(filter: { projectId?: string } = {}, signal?: AbortSignal): Promise<WorkItemDagView> {
+  const params = new URLSearchParams();
+  if (filter.projectId !== undefined) params.set('projectId', filter.projectId);
+  const query = params.size > 0 ? `?${params.toString()}` : '';
+  return requestJson(`/api/work-items/dag${query}`, decodeWorkItemDag, signal);
+}
+
+/** Adds one dependency edge. A closing edge comes back as 409 and the message says so. */
+export async function addWorkItemDependency(
+  workItemId: string, input: { dependsOnId: string; actor: string }, signal?: AbortSignal,
+): Promise<{ dependencies: WorkItemDagNodeView[] }> {
+  return postJson(workItemDagPath(workItemId, '/dependencies'), 'POST', input, (value) => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { dependencies?: unknown }).dependencies)) {
+      throw new Error('Invalid dependency answer');
+    }
+    return { dependencies: ((value as { dependencies: unknown[] }).dependencies).map(decodeDagNode) };
+  }, signal);
+}
+
+/** Removes one dependency edge. An edge that is not there reads as already removed. */
+export async function removeWorkItemDependency(
+  workItemId: string, dependsOnId: string, actor: string, signal?: AbortSignal,
+): Promise<void> {
+  const path = `${workItemDagPath(workItemId, `/dependencies/${dependsOnId}`)}?actor=${encodeURIComponent(actor)}`;
+  const response = await fetch(path, { method: 'DELETE', signal, cache: 'no-store' }).catch(() => null);
+  if (response === null || (response.status !== 204 && response.status !== 404)) {
+    throw new ApiError('移除依赖失败，请重试', response?.status ?? 0);
+  }
+}
+
+/** Both sides of one work item's edges, each node with its project name. */
+export async function listWorkItemDependencies(
+  workItemId: string, signal?: AbortSignal,
+): Promise<{ dependencies: WorkItemDagNodeView[]; dependents: WorkItemDagNodeView[] }> {
+  return requestJson(workItemDagPath(workItemId, '/dependencies'), (value) => {
+    if (!value || typeof value !== 'object' ||
+        !Array.isArray((value as { dependencies?: unknown }).dependencies) ||
+        !Array.isArray((value as { dependents?: unknown }).dependents)) {
+      throw new Error('Invalid dependency list');
+    }
+    return {
+      dependencies: ((value as { dependencies: unknown[] }).dependencies).map(decodeDagNode),
+      dependents: ((value as { dependents: unknown[] }).dependents).map(decodeDagNode),
+    };
+  }, signal);
+}
+
+function workItemDagPath(workItemId: string, rest = ''): string {
+  if (!UUID.test(workItemId)) throw new ApiError('工作项 ID 无效', 400);
+  return `/api/work-items/${workItemId}${rest}`;
+}
