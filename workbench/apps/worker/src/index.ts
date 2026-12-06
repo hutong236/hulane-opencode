@@ -1,4 +1,4 @@
-import { WorkbenchDatabase } from '@hulane/workbench-database';
+import { WorkbenchDatabase, defaultDataDirectory } from '@hulane/workbench-database';
 import { WorkerRuntime } from './runtime.js';
 import { createOpenCodeRunHandler } from './opencode-run.js';
 import { createWorkflowAdvanceHandler } from './workflow-advance.js';
@@ -34,9 +34,10 @@ async function main(): Promise<void> {
   // The workflow engine's advance handler: the queue walks ready steps of frozen runs. The `opencode.run`
   // handler of WB-012 CP3a drives a real OpenCode session per attempt, in the project's registered root.
   {
-    const shared = process.env.WORKBENCH_DATA_DIR;
-    if (shared !== undefined) {
-      const database = new WorkbenchDatabase({ dataDirectory: shared });
+    // The database is the same one the API uses (default dir or WORKBENCH_DATA_DIR) — the handlers are
+    // registered unconditionally: a worker without them claims jobs only to fail them.
+    const shared = process.env.WORKBENCH_DATA_DIR ?? defaultDataDirectory();
+    const database = new WorkbenchDatabase({ dataDirectory: shared });
       runtime.handle('workflow.advance', createWorkflowAdvanceHandler(database));
       // The event store the attempt narrates into is the same table the page's streams read (WB-014).
       runtime.handle('opencode.run', createOpenCodeRunHandler(database, { events: database.executionEvents }));
@@ -44,7 +45,6 @@ async function main(): Promise<void> {
       const reapIntervalMs = numberFromEnv('WORKBENCH_APPROVAL_REAP_MS', DEFAULT_REAP_INTERVAL_MS);
       runtime.handle('approval.expire', createApprovalExpireHandler(database, { intervalMs: reapIntervalMs }));
       enqueueApprovalExpire(database, { intervalMs: reapIntervalMs });
-    }
   }
 
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
