@@ -89,9 +89,40 @@ export class ProjectRepository {
     return this.db.prepare('SELECT * FROM projects ORDER BY created_at ASC, id ASC').all() as Project[];
   }
 
-  /** Remove only the registration row; never access the repository filesystem. */
+  /**
+   * Removes the registration row together with the project-scoped execution domain: its jobs (and attempts),
+   * execution work items, their workflow runs (steps, events, approvals, gate decisions), the per-project
+   * subtask and work-item-link rows, and the dispatch edges into them — all in one transaction, children
+   * first. Requirement-domain data (requirements, versions, diffs) is never touched: a requirement outlives
+   * any one project. Never accesses the repository filesystem.
+   */
   delete(id: string): boolean {
-    return this.db.prepare('DELETE FROM projects WHERE id = ?').run(id).changes === 1;
+    const exists = this.db.prepare('SELECT id FROM projects WHERE id = ?').get(id);
+    if (exists === undefined) return false;
+    this.db.transaction((): void => {
+      // 项目自己的执行工作项上的审批与运行（含步骤/事件）：先删子表，再删运行
+      this.db.prepare(`
+        DELETE FROM approvals WHERE run_id IN (
+          SELECT id FROM workflow_runs WHERE work_item_id IN (SELECT id FROM work_items WHERE project_id = ?))
+      `).run(id);
+      // 作业（含尝试记录）先于运行删除：作业的 workflow_run_id 对运行是 RESTRICT
+      this.db.prepare('DELETE FROM jobs WHERE project_id = ?').run(id);
+      this.db.prepare(`
+        DELETE FROM workflow_runs WHERE work_item_id IN (SELECT id FROM work_items WHERE project_id = ?)
+      `).run(id);
+      // 跨项目交接边：项目离开时，它的出边随之消失，指向它的入边因被依赖方不复存在而一并清除
+      this.db.prepare(`
+        DELETE FROM work_item_dependencies WHERE work_item_id IN (
+          SELECT id FROM work_items WHERE project_id = ?)
+          OR depends_on_id IN (SELECT id FROM work_items WHERE project_id = ?)
+      `).run(id, id);
+      // 每项目工单链接与子任务（依赖/事件/派发边随级联消失）
+      this.db.prepare('DELETE FROM requirement_work_item_links WHERE project_id = ?').run(id);
+      this.db.prepare('DELETE FROM requirement_subtasks WHERE project_id = ?').run(id);
+      this.db.prepare('DELETE FROM work_items WHERE project_id = ?').run(id);
+      this.db.prepare('DELETE FROM projects WHERE id = ?').run(id);
+    })();
+    return true;
   }
 
   updateName(id: string, expectedRevision: number, name: string): Project | null {

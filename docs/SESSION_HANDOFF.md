@@ -1394,3 +1394,12 @@ npm test
 - Files: `workbench/apps/worker/src/workflow-advance.ts`, `workbench/apps/worker/test/workflow-advance.spec.ts`.
 - Validation: local advance suite 5/5 against the committed tree; new SHA CI pending.
 - Next: CI on `5c75a0e`; if green, WB-013 is delivered and waits for #17's acceptance.
+
+### fix — 注销项目级联清除执行域（unregister 500 的产品修复）（2026-12-06）
+- Step / acceptance: 用户在页面注销 `hutong-project-cmdb` 报 HTTP 500。根因：该项目名下有 434 个 `approval.expire` 作业，`jobs.workflow_run_id` 对运行是 RESTRICT、运行挂在执行工作项上，`projects.delete()` 只删登记行，作业把 DELETE 挡死 → SQLITE_CONSTRAINT → 500。修复：`ProjectRepository.delete()` 现在在一个事务里按 FK 安全顺序清除项目作用域执行域——审批行 → 作业（含尝试）→ 工作流运行 → 跨项目依赖边 → 工单链接 → 子任务 → 执行工作项 → 登记行；需求域数据（需求/版本/差异）永不触碰。新增回归测试：注销前断言 {wi:1,jobs:1,st:1,runs:1}，注销后全 0 且需求保留。
+- 现场验证：dist 重建 + 干净 dev 栈重启后，通过 API 逐个注销 12 个非沙箱项目，全部 204（此前 12 个全部被约束挡死）；仅保留 hulane-sandbox-node/go/vue 三个 Hulane 沙箱项目。
+- 已知边界（后续任务）：worker 停止时清历史作业安全；`approval.expire` 心跳作业会在 worker 运行时为活审批重建，注销语义不变（作业随事务清除）。注销路由对有任务历史的项目不再 500，但更友好的 409-with-blockers 交互可作为后续增强。
+- Branch: `fix/unregister-purge`; parent verified `e42d359`（= origin/main，PR #103 合并点）。
+- Files: `workbench/packages/database/src/projects.ts`, `workbench/packages/database/test/workflows.spec.ts`。
+- Validation: database 套件 138/138（新增 1 例）；现场 12/12 项目注销 204。
+- Next: 同分支第二提交——worker 入口无条件注册处理器（默认数据目录，浏览器验收期修复）；随后 CI 与 PR。

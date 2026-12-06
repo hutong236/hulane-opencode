@@ -39,7 +39,7 @@ function fixture(prefix: string) {
     VALUES (?, ?, ?, 'wb-013-run-1', '{}', ?, ?)
   `).run(itemId, cmdb.id, versionId, new Date().toISOString(), new Date().toISOString());
   return {
-    dir, database, cmdb, itemId,
+    dir, database, cmdb, itemId, requirementId: requirement.id, versionId,
     dispose: () => { database.close(); rmSync(dir, { recursive: true, force: true }); },
   };
 }
@@ -315,5 +315,43 @@ test('an approved gate resumes; skipping a condition unblocks its dependents; a 
     // A finished run takes no further transitions: the step guard fires first, and on a still-pending
     // step of a dead run the run guard does.
     assert.throws(() => f.database.workflows.startStep(run.id, 'intake'), /Only a pending step can start/);
+  } finally { f.dispose(); }
+});
+
+test('unregistering a project purges its execution domain and keeps the requirement', () => {
+  const f = fixture('wb-wf-unregister-');
+  try {
+    // 子任务 + 作业 + 执行工作项：注销时应一并清除，需求域数据保留
+    const definition = f.database.workflows.createDefinition('purge-flow', {
+      steps: [{ key: 'intake', kind: 'intake' }],
+    }).definition;
+    const { run } = f.database.workflows.createRun(definition.id, f.itemId);
+    // 一个挂在项目名下的子任务：注销时应与执行域一起清除
+    const analyzed = f.database.impactAnalyses.analyze(f.requirementId, f.versionId);
+    f.database.impactAnalyses.addCandidate(analyzed.analysis.id, f.cmdb.id, ['验收'], 'manual');
+    const candidate = f.database.impactAnalyses.candidatesOf(analyzed.analysis.id).at(-1)!;
+    f.database.impactAnalyses.setCandidateStatus(analyzed.analysis.id, candidate.id, candidate.revision, 'approved');
+    f.database.subtasks.draft(f.requirementId, f.versionId,
+      [{ projectId: f.cmdb.id, title: 'CMDB 侧子任务', objective: '扩容实施' }], 'alice');
+    f.database.jobs.enqueue({ kind: 'workbench.echo', projectId: f.cmdb.id, idempotencyKey: 'purge-key-echo-01' });
+    const before = f.database.connection.prepare(`
+      SELECT
+        (SELECT COUNT(*) FROM work_items WHERE project_id = ?) AS wi,
+        (SELECT COUNT(*) FROM jobs WHERE project_id = ?) AS jobs,
+        (SELECT COUNT(*) FROM requirement_subtasks WHERE project_id = ?) AS st,
+        (SELECT COUNT(*) FROM workflow_runs WHERE work_item_id IN (SELECT id FROM work_items WHERE project_id = ?)) AS runs
+    `).get(f.cmdb.id, f.cmdb.id, f.cmdb.id, f.cmdb.id);
+    assert.deepEqual(before, { wi: 1, jobs: 1, st: 1, runs: 1 });
+    void run;
+    assert.equal(f.database.projects.delete(f.cmdb.id), true);
+    const after = f.database.connection.prepare(`
+      SELECT
+        (SELECT COUNT(*) FROM work_items WHERE project_id = ?) AS wi,
+        (SELECT COUNT(*) FROM jobs WHERE project_id = ?) AS jobs,
+        (SELECT COUNT(*) FROM requirement_subtasks WHERE project_id = ?) AS st,
+        (SELECT COUNT(*) FROM workflow_runs WHERE work_item_id IN (SELECT id FROM work_items WHERE project_id = ?)) AS runs,
+        (SELECT COUNT(*) FROM requirements WHERE id = ?) AS req
+    `).get(f.cmdb.id, f.cmdb.id, f.cmdb.id, f.cmdb.id, f.requirementId);
+    assert.deepEqual(after, { wi: 0, jobs: 0, st: 0, runs: 0, req: 1 });
   } finally { f.dispose(); }
 });
