@@ -14,6 +14,7 @@ import { registerSubtaskRoutes } from './subtasks.js';
 import { registerProjectSignalRoutes } from './project-signals.js';
 import { registerRequirementRoutes } from './requirements.js';
 import { registerWorkItemDagRoutes } from './work-item-dag.js';
+import { registerModelCatalogRoutes, type ModelCatalogOptions } from './model-catalog.js';
 
 /** The reason names a kind of problem and is safe to show. The path itself is never echoed. */
 const reasonOf = (error: unknown) => error instanceof RepositoryRootError ? error.reason : 'not_git_root';
@@ -22,6 +23,7 @@ const reasonOf = (error: unknown) => error instanceof RepositoryRootError ? erro
 export function buildApp(options: {
   database?: WorkbenchDatabase; opencode?: OpenCodeOptions;
   hulane?: HulaneOptions & HulaneDiagnosticOptions;
+  modelCatalog?: ModelCatalogOptions;
 } = {}) {
   // A session's event stream is a connection the application's own lifecycle does not track, so ending the
   // application closes the connections itself instead of waiting for a reader that may never hang up.
@@ -157,6 +159,8 @@ export function buildApp(options: {
   registerWorkItemDagRoutes(app, database);
   registerWorkItemRoutes(app, database, hulane);
   registerHulaneRoutes(app, database, options.hulane);
+  // WB-025: read-only model/provider/agent discovery and selection preview. Nothing here writes configuration.
+  registerModelCatalogRoutes(app, database, options.modelCatalog);
   // The approval center after the workflow group it decides on; the job routes' gate decision delegates here.
   registerApprovalRoutes(app, database, approvals);
   registerJobRoutes(app, database, approvals);

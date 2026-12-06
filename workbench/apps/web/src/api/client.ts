@@ -2378,3 +2378,315 @@ function workItemDagPath(workItemId: string, rest = ''): string {
   if (!UUID.test(workItemId)) throw new ApiError('工作项 ID 无效', 400);
   return `/api/work-items/${workItemId}${rest}`;
 }
+
+/* ------------------- WB-025 model / provider / agent catalog ------------------ */
+
+export type ModelCatalogConfigState = 'absent' | 'parsed' | 'malformed' | 'not_object' | 'unreadable' | 'jsonc_only';
+export type ModelCatalogCheckLevel = 'ok' | 'warning' | 'error';
+export interface ModelCatalogCheck {
+  code: string;
+  level: ModelCatalogCheckLevel;
+  message: string;
+}
+export interface ModelCatalogModel {
+  key: string;
+  provider: string;
+  id: string;
+  name: string;
+  source: 'project' | 'builtin';
+  available: boolean;
+}
+export interface ModelCatalogProvider {
+  id: string;
+  name: string;
+  source: 'project';
+  auth: 'configured' | 'not_required' | 'unverified' | 'missing';
+  available: boolean;
+  models: ModelCatalogModel[];
+}
+export interface ModelCatalogAgent {
+  id: string;
+  name: string;
+  source: 'hulane' | 'project' | 'config';
+  mode: string;
+  description: string;
+  model: string | null;
+  installed: boolean;
+  configured: boolean;
+  available: boolean;
+  reason: string | null;
+}
+export interface ModelCatalogSource {
+  id: 'project' | 'auth' | 'hulane' | 'builtin';
+  priority: number;
+  kind: 'config' | 'credentials' | 'agents' | 'defaults';
+  state: string;
+  description: string;
+}
+export interface ModelCatalogView {
+  projectId: string;
+  configVersion: string;
+  config: {
+    state: ModelCatalogConfigState;
+    jsoncPresent: boolean;
+    schema: string | null;
+    defaultModel: string | null;
+    defaultAgent: string | null;
+  };
+  sources: ModelCatalogSource[];
+  providers: ModelCatalogProvider[];
+  models: ModelCatalogModel[];
+  agents: ModelCatalogAgent[];
+  auth: { state: 'absent' | 'parsed' | 'malformed' | 'unreadable'; providers: string[] };
+  compatibility: { verifiedVersion: string; mode: 'read_only'; notice: string };
+  checks: ModelCatalogCheck[];
+}
+export interface ModelSelectionPreview {
+  model: string | null;
+  agent: string | null;
+  configVersion: string;
+  appliesTo: 'new_run';
+  persisted: false;
+  checks: ModelCatalogCheck[];
+}
+
+const CATALOG_STATES: readonly ModelCatalogConfigState[] = [
+  'absent', 'parsed', 'malformed', 'not_object', 'unreadable', 'jsonc_only',
+];
+const SOURCE_IDS: readonly ModelCatalogSource['id'][] = ['project', 'auth', 'hulane', 'builtin'];
+const SOURCE_KINDS: readonly ModelCatalogSource['kind'][] = ['config', 'credentials', 'agents', 'defaults'];
+const MODEL_KEY = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const AGENT_ID = /^[\w:-]{1,64}$/;
+const CATALOG_SHA256 = /^[0-9a-f]{64}$/;
+
+function decodeCatalogCheck(value: unknown): ModelCatalogCheck {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid catalog check');
+  const row = value as Record<string, unknown>;
+  if (typeof row.code !== 'string' || !row.code ||
+      !['ok', 'warning', 'error'].includes(row.level as string) ||
+      typeof row.message !== 'string') {
+    throw new Error('Invalid catalog check');
+  }
+  return { code: row.code, level: row.level as ModelCatalogCheckLevel, message: row.message };
+}
+
+function decodeCatalogModel(value: unknown): ModelCatalogModel {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid catalog model');
+  const row = value as Record<string, unknown>;
+  if (typeof row.key !== 'string' || !MODEL_KEY.test(row.key) ||
+      typeof row.provider !== 'string' || typeof row.id !== 'string' ||
+      typeof row.name !== 'string' || !row.name ||
+      !['project', 'builtin'].includes(row.source as string) ||
+      typeof row.available !== 'boolean') {
+    throw new Error('Invalid catalog model');
+  }
+  return {
+    key: row.key, provider: row.provider, id: row.id, name: row.name,
+    source: row.source as ModelCatalogModel['source'], available: row.available,
+  };
+}
+
+function decodeCatalogProvider(value: unknown): ModelCatalogProvider {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid catalog provider');
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || !row.id || typeof row.name !== 'string' || !row.name ||
+      row.source !== 'project' ||
+      !['configured', 'not_required', 'unverified', 'missing'].includes(row.auth as string) ||
+      typeof row.available !== 'boolean' || !Array.isArray(row.models)) {
+    throw new Error('Invalid catalog provider');
+  }
+  const models = row.models.map(decodeCatalogModel);
+  if (models.some(model => model.provider !== row.id)) throw new Error('Invalid catalog provider');
+  return {
+    id: row.id, name: row.name, source: 'project',
+    auth: row.auth as ModelCatalogProvider['auth'], available: row.available, models,
+  };
+}
+
+function decodeCatalogAgent(value: unknown): ModelCatalogAgent {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid catalog agent');
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || !AGENT_ID.test(row.id) ||
+      typeof row.name !== 'string' || !row.name ||
+      !['hulane', 'project', 'config'].includes(row.source as string) ||
+      typeof row.mode !== 'string' || typeof row.description !== 'string' ||
+      !(row.model === null || typeof row.model === 'string') ||
+      typeof row.installed !== 'boolean' || typeof row.configured !== 'boolean' ||
+      typeof row.available !== 'boolean' ||
+      !(row.reason === null || typeof row.reason === 'string')) {
+    throw new Error('Invalid catalog agent');
+  }
+  return {
+    id: row.id, name: row.name, source: row.source as ModelCatalogAgent['source'],
+    mode: row.mode, description: row.description, model: row.model as string | null,
+    installed: row.installed, configured: row.configured, available: row.available,
+    reason: row.reason as string | null,
+  };
+}
+
+function decodeCatalogSource(value: unknown): ModelCatalogSource {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid catalog source');
+  const row = value as Record<string, unknown>;
+  if (!SOURCE_IDS.includes(row.id as ModelCatalogSource['id']) ||
+      typeof row.priority !== 'number' || !Number.isSafeInteger(row.priority) ||
+      !SOURCE_KINDS.includes(row.kind as ModelCatalogSource['kind']) ||
+      typeof row.state !== 'string' || !row.state ||
+      typeof row.description !== 'string' || !row.description) {
+    throw new Error('Invalid catalog source');
+  }
+  return {
+    id: row.id as ModelCatalogSource['id'], priority: row.priority,
+    kind: row.kind as ModelCatalogSource['kind'], state: row.state, description: row.description,
+  };
+}
+
+/** Strict catalog decode: the settings page never renders unvalidated provider or agent data. */
+export function decodeModelCatalog(value: unknown): ModelCatalogView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid catalog');
+  const row = value as Record<string, unknown>;
+  if (typeof row.projectId !== 'string' || !UUID.test(row.projectId) ||
+      typeof row.configVersion !== 'string' || !CATALOG_SHA256.test(row.configVersion) ||
+      !row.config || typeof row.config !== 'object' || Array.isArray(row.config) ||
+      !Array.isArray(row.sources) || !Array.isArray(row.providers) || !Array.isArray(row.models) ||
+      !Array.isArray(row.agents) || !row.auth || typeof row.auth !== 'object' || Array.isArray(row.auth) ||
+      !row.compatibility || typeof row.compatibility !== 'object' || Array.isArray(row.compatibility) ||
+      !Array.isArray(row.checks)) {
+    throw new Error('Invalid catalog');
+  }
+  const config = row.config as Record<string, unknown>;
+  if (!CATALOG_STATES.includes(config.state as ModelCatalogConfigState) ||
+      typeof config.jsoncPresent !== 'boolean' ||
+      !(config.schema === null || typeof config.schema === 'string') ||
+      !(config.defaultModel === null || (typeof config.defaultModel === 'string' && MODEL_KEY.test(config.defaultModel))) ||
+      !(config.defaultAgent === null || (typeof config.defaultAgent === 'string' && AGENT_ID.test(config.defaultAgent)))) {
+    throw new Error('Invalid catalog');
+  }
+  const auth = row.auth as Record<string, unknown>;
+  if (!['absent', 'parsed', 'malformed', 'unreadable'].includes(auth.state as string) ||
+      !Array.isArray(auth.providers) || auth.providers.some(id => typeof id !== 'string')) {
+    throw new Error('Invalid catalog');
+  }
+  const compatibility = row.compatibility as Record<string, unknown>;
+  if (typeof compatibility.verifiedVersion !== 'string' || !compatibility.verifiedVersion ||
+      compatibility.mode !== 'read_only' || typeof compatibility.notice !== 'string') {
+    throw new Error('Invalid catalog');
+  }
+  const sources = row.sources.map(decodeCatalogSource);
+  const providers = row.providers.map(decodeCatalogProvider);
+  const models = row.models.map(decodeCatalogModel);
+  const agents = row.agents.map(decodeCatalogAgent);
+  const modelKeys = new Set<string>();
+  for (const model of models) {
+    if (modelKeys.has(model.key)) throw new Error('Invalid catalog');
+    modelKeys.add(model.key);
+  }
+  const providerIds = new Set<string>();
+  for (const provider of providers) {
+    if (providerIds.has(provider.id)) throw new Error('Invalid catalog');
+    providerIds.add(provider.id);
+  }
+  const agentIds = new Set<string>();
+  for (const agent of agents) {
+    if (agentIds.has(agent.id)) throw new Error('Invalid catalog');
+    agentIds.add(agent.id);
+  }
+  return {
+    projectId: row.projectId,
+    configVersion: row.configVersion,
+    config: {
+      state: config.state as ModelCatalogConfigState,
+      jsoncPresent: config.jsoncPresent,
+      schema: config.schema as string | null,
+      defaultModel: config.defaultModel as string | null,
+      defaultAgent: config.defaultAgent as string | null,
+    },
+    sources,
+    providers,
+    models,
+    agents,
+    auth: { state: auth.state as ModelCatalogView['auth']['state'], providers: auth.providers as string[] },
+    compatibility: {
+      verifiedVersion: compatibility.verifiedVersion,
+      mode: 'read_only',
+      notice: compatibility.notice,
+    },
+    checks: row.checks.map(decodeCatalogCheck),
+  };
+}
+
+function catalogPath(projectId: string, rest = ''): string {
+  if (!UUID.test(projectId)) throw new ApiError('项目 ID 无效', 400);
+  return `/api/projects/${projectId}/configuration${rest}`;
+}
+
+export function getModelCatalog(projectId: string, signal?: AbortSignal): Promise<ModelCatalogView> {
+  return requestJson(catalogPath(projectId, '/catalog'), value => {
+    if (!value || typeof value !== 'object' || Array.isArray(value) ||
+        !(value as { catalog?: unknown }).catalog) {
+      throw new Error('Invalid catalog answer');
+    }
+    return decodeModelCatalog((value as { catalog: unknown }).catalog);
+  }, signal);
+}
+
+const SELECTION_REASONS: Record<string, string> = {
+  invalid_request: '选择请求无效',
+  invalid_model: '模型格式无效，应为 provider/model',
+  invalid_agent: 'Agent 名格式无效',
+  unknown_model: '模型不在已发现的列表中',
+  model_unavailable: '模型所属 Provider 缺少可用凭据',
+  unknown_agent: 'Agent 不在已发现的列表中',
+  agent_unavailable: 'Agent 未安装或不可用',
+};
+
+function decodeSelectionPreview(value: unknown): ModelSelectionPreview {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid selection preview');
+  const row = value as Record<string, unknown>;
+  if (!(row.model === null || (typeof row.model === 'string' && MODEL_KEY.test(row.model))) ||
+      !(row.agent === null || (typeof row.agent === 'string' && AGENT_ID.test(row.agent))) ||
+      typeof row.configVersion !== 'string' || !CATALOG_SHA256.test(row.configVersion) ||
+      row.appliesTo !== 'new_run' || row.persisted !== false || !Array.isArray(row.checks)) {
+    throw new Error('Invalid selection preview');
+  }
+  return {
+    model: row.model as string | null, agent: row.agent as string | null,
+    configVersion: row.configVersion, appliesTo: 'new_run', persisted: false,
+    checks: row.checks.map(decodeCatalogCheck),
+  };
+}
+
+/** Preview a model/agent selection. Nothing is saved; a refusal is an ApiError with the API's reason. */
+export async function previewModelSelection(
+  projectId: string, input: { model?: string; agent?: string }, signal?: AbortSignal,
+): Promise<ModelSelectionPreview> {
+  const path = catalogPath(projectId, '/preview');
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method: 'POST', signal, cache: 'no-store',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new ApiError('无法连接本地 API，请确认服务已启动');
+  }
+  if (!response.ok) {
+    let reason = '';
+    try {
+      const payload = (await response.json()) as { reason?: unknown } | null;
+      if (typeof payload?.reason === 'string') reason = payload.reason;
+    } catch { /* the failure is the status */ }
+    throw new ApiError(SELECTION_REASONS[reason] ?? `API 请求失败：HTTP ${response.status}`, response.status);
+  }
+  let payload: unknown;
+  try { payload = await response.json(); }
+  catch { throw new ApiError('API 返回无效 JSON', response.status); }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
+      !(payload as { preview?: unknown }).preview) {
+    throw new ApiError('API 返回的数据结构不正确', response.status);
+  }
+  try { return decodeSelectionPreview((payload as { preview: unknown }).preview); }
+  catch { throw new ApiError('API 返回的数据结构不正确', response.status); }
+}
+
