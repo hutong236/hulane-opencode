@@ -616,6 +616,65 @@ CREATE TABLE work_item_dependency_events (
 CREATE INDEX ix_work_item_dependency_events_item ON work_item_dependency_events(work_item_id, created_at);
 `,
   },
+  {
+    version: 15,
+    name: 'work_item_workspaces',
+    // WB-017: the workspace mapping of an execution work item — which repository root, which git worktree,
+    // which branch, which base/head, which OpenCode session. The workbench never invents the naming and never
+    // writes Hulane's own state: the branch (`hulane/<id>`) and the path (`<control dir>/worktrees/<id>`) are
+    // recorded verbatim from what the `hulane_worktree_create` capability returned, and the rows exist so every
+    // prepare, check, bind and removal is auditable against reality. RESTRICT, not CASCADE: a project or work
+    // item that still has workspace rows is not deletable, so a deleted row can never orphan a worktree on disk.
+    // At most one active (non-removed) workspace per work item; a removed row is history and never blocks a
+    // retry. `dirty` and `last_checked_at` say what the last honest check saw — checks fail closed, the
+    // workbench never silently repairs a workspace. Purely additive: no ALTER, no rebuild, no backfill.
+    sql: `
+CREATE TABLE work_item_workspaces (
+  id TEXT PRIMARY KEY NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+  work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE RESTRICT,
+  hulane_work_item_id TEXT NOT NULL
+    CHECK(hulane_work_item_id GLOB 'REQ-*' OR hulane_work_item_id GLOB 'BUG-*'),
+  repo_root TEXT NOT NULL,
+  worktree_path TEXT,
+  branch TEXT,
+  base_sha TEXT CHECK(base_sha IS NULL OR length(base_sha) = 40),
+  head_sha TEXT CHECK(head_sha IS NULL OR length(head_sha) = 40),
+  opencode_session_id TEXT CHECK(opencode_session_id IS NULL OR length(opencode_session_id) BETWEEN 4 AND 128),
+  state TEXT NOT NULL DEFAULT 'preparing'
+    CHECK(state IN ('preparing','ready','in_use','needs_attention','removed')),
+  dirty INTEGER NOT NULL DEFAULT 0 CHECK(dirty IN (0,1)),
+  last_checked_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  CHECK(length(id) = 36),
+  -- A workspace the system would execute in (ready / in_use) has Hulane's own naming recorded verbatim.
+  CHECK(state NOT IN ('ready','in_use') OR (worktree_path IS NOT NULL AND branch IS NOT NULL
+    AND base_sha IS NOT NULL AND head_sha IS NOT NULL))
+);
+
+-- At most one active workspace per execution work item: removed rows are history and never block a retry.
+CREATE UNIQUE INDEX ux_work_item_workspaces_active ON work_item_workspaces(work_item_id) WHERE state != 'removed';
+-- A worktree path names one live workspace at a time; a removed row's path is a historical record only.
+CREATE UNIQUE INDEX ux_work_item_workspaces_path ON work_item_workspaces(worktree_path)
+  WHERE worktree_path IS NOT NULL AND state != 'removed';
+CREATE INDEX ix_work_item_workspaces_project ON work_item_workspaces(project_id, state);
+
+CREATE TABLE work_item_workspace_events (
+  id TEXT PRIMARY KEY NOT NULL,
+  workspace_id TEXT NOT NULL REFERENCES work_item_workspaces(id) ON DELETE CASCADE,
+  actor TEXT NOT NULL CHECK(length(actor) BETWEEN 1 AND 100),
+  action TEXT NOT NULL CHECK(action IN
+    ('prepare_started','prepared','check_passed','check_failed','bound','released','marked_dirty',
+     'cleanup_requested','cleanup_refused','removed','rejected')),
+  detail_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(detail_json)),
+  created_at TEXT NOT NULL,
+  CHECK(length(id) = 36)
+);
+
+CREATE INDEX ix_work_item_workspace_events_workspace ON work_item_workspace_events(workspace_id, created_at);
+`,
+  },
 ] as const;
 
 export const EXPECTED_TABLES = [
@@ -628,6 +687,7 @@ export const EXPECTED_TABLES = [
   'requirement_work_item_links', 'external_work_item_refs', 'requirement_link_events',
   'jobs', 'job_attempts',
   'work_item_dependencies', 'work_item_dependency_events',
+  'work_item_workspaces', 'work_item_workspace_events',
 ] as const;
 
 export function verifySchema(db: Sqlite.Database): void {

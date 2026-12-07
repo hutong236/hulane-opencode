@@ -1,10 +1,11 @@
 import {
-  ExecutionEventRepository, JobConflictError, WorkbenchDatabase, type JobRecord,
+  ExecutionEventRepository, JobConflictError, WorkbenchDatabase, type JobRecord, type WorkspaceRecord,
 } from '@hulane/workbench-database';
 import {
   READONLY_AGENT_ID, OpenCodeError, readOnlyProblems, startManagedOpenCode,
   type OpenCodeMessage, type OpenCodeMessagePart, type RunningOpenCodeServer,
 } from '@hulane/workbench-opencode-adapter';
+import { WorkspaceManager, type WorkspaceCheckProblem } from './workspace-manager.js';
 import type { JobHandler } from './runtime.js';
 
 /** How long a prompt may take to be answered when the job says nothing. A workflow step's default scale. */
@@ -33,7 +34,21 @@ interface RunPayload {
   instruction: string;
   title?: string;
   timeoutMs: number;
+  /** Optional WB-017 binding: the `work_item_workspaces` row id the attempt must execute in. */
+  workspaceId?: string;
 }
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The three binding refusals the acceptance names, each its own human-readable sentence. */
+const REJECTION_REASON: Record<WorkspaceCheckProblem, string> = {
+  symlink_escape: '工作区 realpath 越出项目仓库根（符号链接逃逸）',
+  repo_root: '工作区解析为项目仓库根目录，绑定会话拒绝从仓库根启动',
+  branch_mismatch: '工作区分支与映射行不一致',
+  toplevel_mismatch: 'worktree toplevel 与映射行路径不一致',
+  workspace_locked: '工作区存在未完成的 Git 操作标记或锁',
+  not_prepared: '工作区尚未完成准备',
+};
 
 const alive = (pid: number): boolean => {
   try { process.kill(pid, 0); return true; } catch { return false; }
@@ -67,7 +82,12 @@ function readPayload(job: JobRecord): RunPayload | string {
       timeoutMs < 1_000 || timeoutMs > 1_800_000) {
     return 'opencode.run: timeoutMs 是 1000–1800000 之间的整数毫秒';
   }
-  return { instruction, ...(title === undefined ? {} : { title }), timeoutMs };
+  const workspaceId = job.payload.workspaceId;
+  if (workspaceId !== undefined && (typeof workspaceId !== 'string' || !UUID.test(workspaceId))) {
+    return 'opencode.run: workspaceId 是工作区映射行的 UUID';
+  }
+  return { instruction, ...(title === undefined ? {} : { title }), timeoutMs,
+    ...(workspaceId === undefined ? {} : { workspaceId }) };
 }
 
 /**
@@ -126,11 +146,56 @@ export function createOpenCodeRunHandler(
       };
     }
 
+    // The optional workspace binding (WB-017) is re-verified before anything is started: the mapping row must
+    // belong to this project and be bindable, and reality must match it — canonical realpath inside the
+    // repository root, never the root itself, toplevel and branch as mapped. Any miss refuses the attempt
+    // with its own human-readable sentence and an execution event, and no prompt is ever sent.
+    let workspace: WorkspaceRecord | null = null;
+    let directory = project.repo_root;
+    if (payload.workspaceId !== undefined) {
+      const row = database.workspaces.find(payload.workspaceId);
+      const refuse = (error: string, detail: Record<string, unknown> = {}): {
+        outcome: 'failed'; error: string; retry: boolean;
+      } => {
+        emit('workspace_rejected', { workspace_id: payload.workspaceId, ...detail });
+        return { outcome: 'failed', error, retry: false };
+      };
+      if (row === null || row.project_id !== job.project_id) {
+        return refuse(`opencode.run: 工作区绑定无效：映射行 ${payload.workspaceId} 不存在或不属于本项目`,
+          { reason: 'workspace_not_found' });
+      }
+      if (row.state === 'preparing') {
+        return refuse(`opencode.run: 工作区 ${row.id} 仍在准备中，不能绑定执行`, { reason: 'preparing' });
+      }
+      if (row.state === 'removed') {
+        return refuse(`opencode.run: 工作区 ${row.id} 已移除，不能绑定执行`, { reason: 'removed' });
+      }
+      if (row.state === 'needs_attention') {
+        return refuse(`opencode.run: 工作区 ${row.id} 处于 needs_attention，先解决检查问题再绑定`,
+          { reason: 'needs_attention' });
+      }
+      const check = new WorkspaceManager(database).check(row.id, 'opencode-run');
+      if (!check.ok || check.canonicalWorktreePath === null) {
+        const primary = check.classes.find(problemClass => problemClass in REJECTION_REASON);
+        const reason = primary === undefined
+          ? `工作区检查未通过：${check.problems.join('；')}`
+          : REJECTION_REASON[primary];
+        return refuse(`opencode.run: ${reason}，绑定被拒绝（${check.problems.join('；')}）`,
+          { classes: check.classes, problems: check.problems });
+      }
+      workspace = check.row;
+      directory = check.canonicalWorktreePath;
+      emit('workspace_verified', {
+        workspace_id: workspace.id, worktree_path: workspace.worktree_path, branch: workspace.branch,
+        reason: '工作区绑定核验通过：canonical、非仓库根、分支与映射一致',
+      });
+    }
+
     let server: RunningOpenCodeServer;
     const startBegan = Date.now();
     try {
       server = await startManagedOpenCode({
-        directory: project.repo_root,
+        directory,
         ...(options.command === undefined ? {} : { command: options.command }),
         startTimeoutMs,
       });
@@ -189,6 +254,16 @@ export function createOpenCodeRunHandler(
         }
         throw error;
       }
+      // The bound workspace records the session too: the row moves to in_use and the mapping and the job now
+      // name the same session (the adapter proved the session lives in the worktree directory at creation).
+      if (workspace !== null) {
+        workspace = new WorkspaceManager(database).bindSession(workspace.id, session.id);
+        emit('workspace_bound', {
+          workspace_id: workspace.id, session_id: session.id,
+          worktree_path: workspace.worktree_path, branch: workspace.branch,
+          reason: '会话已绑定到已核验的工作区（映射行 in_use）',
+        });
+      }
       emit('session_started', {
         project_id: project.id, session_id: session.id, agent: switched.agent ?? READONLY_AGENT_ID,
         reason: '会话已建立并切换到已核验的只读 Agent',
@@ -244,7 +319,14 @@ export function createOpenCodeRunHandler(
       });
       return {
         outcome: 'succeeded',
-        result: { sessionId: session.id, answer: text, durationMs: Date.now() - started },
+        result: {
+          sessionId: session.id, answer: text, durationMs: Date.now() - started,
+          ...(workspace === null ? {} : {
+            workspace: {
+              id: workspace.id, worktreePath: workspace.worktree_path, branch: workspace.branch,
+            },
+          }),
+        },
       };
     } catch (error) {
       if (error instanceof JobConflictError) {

@@ -43,6 +43,12 @@ export type {
   WorkItemDependencyInput, WorkItemDagNode, WorkItemDagEdge,
   WorkItemDependencyEventRecord, WorkItemDagGraph,
 } from './work-item-dag.js';
+export {
+  WorkspaceRepository, WorkspaceConflictError, WorkspaceStateError, WORKSPACE_STATES,
+} from './workspaces.js';
+export type {
+  WorkspaceRecord, WorkspaceState, WorkspaceEventAction, WorkspaceEventRecord, WorkspaceReleaseOutcome,
+} from './workspaces.js';
 export { JobRepository, JobConflictError } from './jobs.js';
 export type { JobRecord, JobState, JobAttemptRecord } from './jobs.js';
 export { ExecutionEventRepository } from './execution-events.js';

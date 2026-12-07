@@ -14,6 +14,8 @@ import { registerSubtaskRoutes } from './subtasks.js';
 import { registerProjectSignalRoutes } from './project-signals.js';
 import { registerRequirementRoutes } from './requirements.js';
 import { registerWorkItemDagRoutes } from './work-item-dag.js';
+import { registerWorkspaceRoutes } from './workspaces.js';
+import { EnvironmentManager, registerEnvironmentRoutes, type EnvironmentOptions } from './environments.js';
 import { registerModelCatalogRoutes, type ModelCatalogOptions } from './model-catalog.js';
 
 /** The reason names a kind of problem and is safe to show. The path itself is never echoed. */
@@ -24,6 +26,7 @@ export function buildApp(options: {
   database?: WorkbenchDatabase; opencode?: OpenCodeOptions;
   hulane?: HulaneOptions & HulaneDiagnosticOptions;
   modelCatalog?: ModelCatalogOptions;
+  environments?: EnvironmentOptions;
 } = {}) {
   // A session's event stream is a connection the application's own lifecycle does not track, so ending the
   // application closes the connections itself instead of waiting for a reader that may never hang up.
@@ -152,11 +155,15 @@ export function buildApp(options: {
     }
   });
   registerRequirementRoutes(app, database);
+  // The controlled compose environments of WB-022, scoped to a registered project and one commit SHA.
+  registerEnvironmentRoutes(app, database, new EnvironmentManager(options.environments));
   registerProjectSignalRoutes(app, database);
   registerImpactRoutes(app, database, () => opencode);
   registerSubtaskRoutes(app, database);
   // The cross-project task DAG of WB-016, after the groups that create the work items its edges join.
   registerWorkItemDagRoutes(app, database);
+  // The workspace status surface of WB-017, after the DAG that shares its work items.
+  registerWorkspaceRoutes(app, database);
   registerWorkItemRoutes(app, database, hulane);
   registerHulaneRoutes(app, database, options.hulane);
   // WB-025: read-only model/provider/agent discovery and selection preview. Nothing here writes configuration.

@@ -3,6 +3,7 @@ import { WorkerRuntime } from './runtime.js';
 import { createOpenCodeRunHandler } from './opencode-run.js';
 import { createWorkflowAdvanceHandler } from './workflow-advance.js';
 import { createApprovalExpireHandler, enqueueApprovalExpire, DEFAULT_REAP_INTERVAL_MS } from './approval-expire.js';
+import { WorkspaceManager, createWorktreeDelegate } from './workspace-manager.js';
 
 export { WorkerRuntime } from './runtime.js';
 export type { JobHandler, WorkerRuntimeOptions } from './runtime.js';
@@ -12,6 +13,10 @@ export { createWorkflowAdvanceHandler, enqueueWorkflowAdvance, delegateInstructi
 export type { AdvanceDelegate, WorkflowAdvanceOptions } from './workflow-advance.js';
 export { createApprovalExpireHandler, enqueueApprovalExpire, DEFAULT_REAP_INTERVAL_MS } from './approval-expire.js';
 export type { ApprovalExpireOptions } from './approval-expire.js';
+export { WorkspaceManager, createWorktreeDelegate, workspaceCwdOf, canonicalPath, inside } from './workspace-manager.js';
+export type {
+  WorkspaceManagerOptions, WorkspaceCheckResult, WorkspaceCheckProblem, StepWorkspaceCwd,
+} from './workspace-manager.js';
 
 /**
  * The standalone Worker process of WB-012. It shares the Workbench's SQLite database (WORKBENCH_DATA_DIR) with
@@ -38,7 +43,21 @@ async function main(): Promise<void> {
     // registered unconditionally: a worker without them claims jobs only to fail them.
     const shared = process.env.WORKBENCH_DATA_DIR ?? defaultDataDirectory();
     const database = new WorkbenchDatabase({ dataDirectory: shared });
-      runtime.handle('workflow.advance', createWorkflowAdvanceHandler(database));
+      // Opt-in test seam (the API's WORKBENCH_HULANE_COMMAND precedent): point the workspace manager's
+      // hulane-control clients at a stand-in server. Unset in production, they spawn the repository's own
+      // hulane server as always.
+      const hulaneCommand = process.env.WORKBENCH_HULANE_COMMAND?.trim();
+      const workspaceOptions = hulaneCommand === undefined || hulaneCommand === ''
+        ? {}
+        : { hulaneCommand: hulaneCommand.split(/\s+/) };
+      // The workflow engine's advance handler: the queue walks ready steps of frozen runs. The `opencode.run`
+      // handler of WB-012 CP3a drives a real OpenCode session per attempt, in the project's registered root —
+      // or, when the job carries a workspace binding (WB-017), in that checked worktree. The worktree step's
+      // injected executor (WB-017) prepares workspaces through the Hulane worktree capability; injection keeps
+      // its priority, and a worker that leaves it out keeps the recorded settlement.
+      runtime.handle('workflow.advance', createWorkflowAdvanceHandler(database, {
+        delegates: { worktree: createWorktreeDelegate(database, workspaceOptions) },
+      }));
       // The event store the attempt narrates into is the same table the page's streams read (WB-014).
       runtime.handle('opencode.run', createOpenCodeRunHandler(database, { events: database.executionEvents }));
       // The approval center's reaper (WB-015): rounds of expired-window harvests, rescheduled by each round.

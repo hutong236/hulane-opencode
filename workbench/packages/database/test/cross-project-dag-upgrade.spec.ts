@@ -42,17 +42,18 @@ test('a version-13 database gains the DAG tables on the next start: its scaffold
     old.prepare(`INSERT INTO work_items(id,project_id,requirement_version_id,external_key,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?)`)
       .run(ID.itemB, ID.projectB, ID.version, 'subtask-b', 'queued', NOW, NOW);
   } finally { old.close(); }
-  // The next start of the Workbench: the constructor applies the missing migration and verifies the schema.
+  // The next start of the Workbench: the constructor applies the missing migrations and verifies the schema.
   const database = new WorkbenchDatabase({ dataDirectory: dir });
   try {
-    // Migration 14, exactly once, and the file's own version says 14.
+    // Migrations 14 and 15, exactly once each, and the file's own version says 15.
     const applied = database.connection.prepare(
       'SELECT version, name FROM schema_migrations ORDER BY version').all() as Array<{ version: number; name: string }>;
     assert.deepEqual(applied.map(row => [row.version, row.name]), [
       ...Array.from({ length: 13 }, (_, index) => [index + 1, BASE_MIGRATIONS[index].name]),
       [14, 'cross_project_task_dag'],
+      [15, 'work_item_workspaces'],
     ]);
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 14);
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 15);
     assert.equal(applyMigrations(database.connection), BASE_MIGRATIONS.length);
     // The scaffold rows the database already carried are byte-identical: migration 14 added tables only.
     const items = database.connection.prepare(
