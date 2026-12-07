@@ -14,6 +14,7 @@ import { registerSubtaskRoutes } from './subtasks.js';
 import { registerProjectSignalRoutes } from './project-signals.js';
 import { registerRequirementRoutes } from './requirements.js';
 import { registerWorkItemDagRoutes } from './work-item-dag.js';
+import { registerWorkspaceRoutes } from './workspaces.js';
 import { EnvironmentManager, registerEnvironmentRoutes, type EnvironmentOptions } from './environments.js';
 
 /** The reason names a kind of problem and is safe to show. The path itself is never echoed. */
@@ -159,6 +160,8 @@ export function buildApp(options: {
   registerSubtaskRoutes(app, database);
   // The cross-project task DAG of WB-016, after the groups that create the work items its edges join.
   registerWorkItemDagRoutes(app, database);
+  // The workspace status surface of WB-017, after the DAG that shares its work items.
+  registerWorkspaceRoutes(app, database);
   registerWorkItemRoutes(app, database, hulane);
   registerHulaneRoutes(app, database, options.hulane);
   // The approval center after the workflow group it decides on; the job routes' gate decision delegates here.

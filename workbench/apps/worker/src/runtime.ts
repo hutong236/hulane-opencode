@@ -1,5 +1,6 @@
-import { WorkbenchDatabase, type JobRecord } from '@hulane/workbench-database';
+import { WorkbenchDatabase, type JobRecord, type WorkspaceReleaseOutcome } from '@hulane/workbench-database';
 import { enqueueWorkflowAdvance } from './workflow-advance.js';
+import { WorkspaceManager } from './workspace-manager.js';
 
 /** What a handler does with one claimed job. The runtime holds the lease; the handler only works. */
 export type JobHandler = (job: JobRecord, signal: AbortSignal) => Promise<{
@@ -157,11 +158,12 @@ export class WorkerRuntime {
       const answer = await handler(this.database().jobs.find(job.id) ?? job, controller.signal);
       if (leaseLost) return; // the job is no longer ours; whatever we did, the new owner re-verifies
       if (answer.outcome === 'succeeded') {
-        this.database().jobs.complete(job.id, this.workerId, answer.result);
+        const settled = this.database().jobs.complete(job.id, this.workerId, answer.result);
         this.emitJobEvent(job, 'job_succeeded', {
           project_id: job.project_id, attempt: job.attempt_count,
           duration_ms: Date.now() - started, reason: '作业执行成功',
         });
+        this.releaseWorkspaceBinding(settled);
         this.advanceWorkflowOf(job);
       } else if (answer.outcome === 'failed') {
         const settled = this.database().jobs.fail(job.id, this.workerId, answer.error);
@@ -170,6 +172,7 @@ export class WorkerRuntime {
           duration_ms: Date.now() - started, error: answer.error,
           reason: settled.state === 'pending' ? '作业失败，将按预算退避重试' : '作业失败，尝试预算已用尽',
         });
+        this.releaseWorkspaceBinding(settled);
         // Only a spent attempt budget chains the workflow onward; a backed-off retry is a middle state the
         // next attempt may still undo.
         if (settled.state === 'failed') this.advanceWorkflowOf(job);
@@ -190,11 +193,46 @@ export class WorkerRuntime {
         error: message.slice(0, 2000),
         reason: settled.state === 'pending' ? '作业失败，将按预算退避重试' : '作业失败，尝试预算已用尽',
       });
+      this.releaseWorkspaceBinding(settled);
       // A crashed attempt that lands terminal is a terminal state like any other: the workflow chain reads
       // it in the settlement scan.
       if (settled.state === 'failed') this.advanceWorkflowOf(job);
     } finally {
       clearInterval(beat);
+    }
+  }
+
+  /**
+   * Releases the workspace session binding a settled attempt made (WB-017 rework B1, decisions D7). The
+   * binding is per attempt — the handler's `finally` already aborted the session and stopped the server — so
+   * at the settlement the mapping row must let the workspace go, or no finished workspace could ever be
+   * cleaned up again. This runs only here, after a settlement the lease CAS just won: a lost lease returns
+   * before any settlement, and a crash skips it altogether, so a recovered job's row stays in_use and
+   * queryable — cleanup keeps refusing it (fail-closed) until a person decides. A gate pause skips the
+   * release too: the attempt is paused, not over. A failure to release is never a failure of the settled
+   * job: it is reported on standard error, and the workspace audit's `released` event either landed or did
+   * not — the next attempt's re-verification and the cleanup guard still see the world as it is.
+   */
+  private releaseWorkspaceBinding(settled: JobRecord): void {
+    const workspaceId = settled.payload.workspaceId;
+    if (typeof workspaceId !== 'string') return;
+    const outcome: WorkspaceReleaseOutcome | null = settled.state === 'succeeded' ? 'succeeded'
+      : settled.state === 'failed' ? 'failed'
+      : settled.state === 'cancelled' ? 'cancelled'
+      : settled.state === 'pending' ? 'retry_pending'
+      : null; // waiting_approval: the attempt pauses at a gate with its claim held
+    if (outcome === null) return;
+    try {
+      new WorkspaceManager(this.database()).releaseSession(workspaceId, {
+        sessionId: settled.opencode_session_id, jobId: settled.id, outcome, actor: 'worker-runtime',
+      });
+      this.emitJobEvent(settled, 'workspace_released', {
+        workspace_id: workspaceId, session_id: settled.opencode_session_id, outcome,
+        reason: '尝试已结算，会话绑定已释放（用毕即停；审计事实保留在作业行与事件流）',
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`worker: 工作区 ${workspaceId} 的绑定释放未完成（作业照常继续）：${message}\n`);
     }
   }
 

@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { DELEGATE_STEP_KINDS, WorkbenchDatabase, type JobRecord, type WorkflowStepRecord } from '@hulane/workbench-database';
+import { workspaceCwdOf } from './workspace-manager.js';
 import type { JobHandler } from './runtime.js';
 
 /** The kinds a run may delegate to a real `opencode.run` job — the schema's own list, shared verbatim. */
@@ -66,14 +67,15 @@ export function enqueueWorkflowAdvance(database: WorkbenchDatabase, runId: strin
 
 /**
  * The `workflow.advance` handler of WB-013: walks a run's ready steps until the DAG blocks. code/test run the
- * frozen template's command as a direct argv (no shell — protected actions never degrade to one); a gate pauses
- * the whole advance job at `waiting_approval` until the person's decision enqueues the next advance; a
- * condition decides deterministically from a prior step's stored output; a delegate-kind step carrying an
- * instruction (REQ-9 / WB-012 CP3b) is enqueued as a real `opencode.run` job and the walk ends for the round —
- * the delegate job's own completion enqueues the settling advance. Before the walk, every delegate-kind step
- * left running by an earlier round is settled from its job: succeeded completes it, spent states fail the run,
- * and a job still in flight ends this round with a waiting note (never `waiting_approval` — that state belongs
- * to a person's gate and would wedge the approval suspension).
+ * frozen template's command as a direct argv (no shell — protected actions never degrade to one), in the work
+ * item's checked workspace worktree when it has a ready one, else in the project's repository root (WB-017);
+ * a gate pauses the whole advance job at `waiting_approval` until the person's decision enqueues the next
+ * advance; a condition decides deterministically from a prior step's stored output; a delegate-kind step
+ * carrying an instruction (REQ-9 / WB-012 CP3b) is enqueued as a real `opencode.run` job and the walk ends for
+ * the round — the delegate job's own completion enqueues the settling advance. Before the walk, every
+ * delegate-kind step left running by an earlier round is settled from its job: succeeded completes it, spent
+ * states fail the run, and a job still in flight ends this round with a waiting note (never
+ * `waiting_approval` — that state belongs to a person's gate and would wedge the approval suspension).
  */
 export function createWorkflowAdvanceHandler(
   database: WorkbenchDatabase,
@@ -94,6 +96,18 @@ export function createWorkflowAdvanceHandler(
       return { outcome: 'succeeded', result: { note: `run 已是 ${detail.run.status}，无事可做` } };
     }
     const repoRoot = projectRepoRoot(database, detail.run.work_item_id);
+    // The work item's ready workspace decides where code/test run (WB-017): its checked worktree when the
+    // mapping exists and the world matches it, the repository root otherwise. Resolved once per advance and
+    // remembered, so a mapped-but-unusable workspace narrates its fallback once, not per step.
+    let stepCwd: { cwd: string; problems: string[] } | undefined;
+    let fallbackNarrated = false;
+    const cwdForCodeTest = (): { cwd: string; problems: string[] } => {
+      if (stepCwd === undefined) {
+        const resolved = workspaceCwdOf(database, detail.run.work_item_id, repoRoot);
+        stepCwd = { cwd: resolved.cwd, problems: resolved.problems };
+      }
+      return stepCwd;
+    };
 
     // The settlement scan (REQ-9): steps of a delegate kind left running by an earlier round settle from the
     // job their delegation enqueued, keyed deterministically. Idempotent by construction — a replayed advance
@@ -188,8 +202,17 @@ export function createWorkflowAdvanceHandler(
         case 'test': {
           const command = String((step.payload as { command?: unknown }).command ?? '');
           const timeoutMs = step.timeout_ms ?? 300_000;
+          const { cwd, problems } = cwdForCodeTest();
+          if (problems.length > 0 && !fallbackNarrated) {
+            // A mapped workspace that failed its check already sits at needs_attention; the step still runs
+            // in the repository root the frozen template always meant, and the fallback is narrated once.
+            fallbackNarrated = true;
+            database.workflows.appendEvent(runId, step.id, 'engine', 'workspace_fallback', {
+              workspace_id: null, cwd: repoRoot, problems: problems.slice(0, 5),
+            }, new Date().toISOString());
+          }
           try {
-            const outcome = await runCommand(command, repoRoot, timeoutMs, signal);
+            const outcome = await runCommand(command, cwd, timeoutMs, signal);
             if (outcome.exitCode !== 0) {
               database.workflows.failStep(runId, key, `${command} 退出码 ${outcome.exitCode}：${tail(outcome.stderr || outcome.stdout)}`);
               return { outcome: 'failed', error: `步骤 ${key} 的命令失败`, retry: true };

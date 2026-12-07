@@ -19,6 +19,7 @@ import { OpenCodeSessionRepository } from './opencode-sessions.js';
 import { ProjectRepository } from './projects.js';
 import { RequirementDiffRepository } from './requirement-diffs.js';
 import { RequirementRepository } from './requirements.js';
+import { WorkspaceRepository } from './workspaces.js';
 
 export interface DatabaseOptions {
   dataDirectory?: string;
@@ -70,6 +71,7 @@ export class WorkbenchDatabase {
   readonly jobs: JobRepository;
   readonly executionEvents: ExecutionEventRepository;
   readonly workflows: WorkflowRepository;
+  readonly workspaces: WorkspaceRepository;
 
   constructor(options: DatabaseOptions = {}) {
     const directory = ensureSafeDirectory(options.dataDirectory || defaultDataDirectory());
@@ -102,6 +104,7 @@ export class WorkbenchDatabase {
     this.jobs = new JobRepository(this.connection, this.projects);
     this.executionEvents = new ExecutionEventRepository(this.connection);
     this.workflows = new WorkflowRepository(this.connection);
+    this.workspaces = new WorkspaceRepository(this.connection);
   }
 
   transaction<T>(callback: () => T): T {

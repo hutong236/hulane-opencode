@@ -147,7 +147,7 @@ test("dogfood specs in this repository pass their own validator", () => {
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  assert.deepEqual(capabilities, ["hulane-execution-discipline", "hulane-release-workflow", "hulane-spec-layer", "hulane-work-item-lifecycle", "workbench-approval-center", "workbench-cross-project-dag", "workbench-execution-event-stream", "workbench-hulane-diagnostics", "workbench-job-queue-runtime", "workbench-opencode-executor", "workbench-requirement-subtasks", "workbench-work-item-sync", "workbench-workflow-engine"]);
+  assert.deepEqual(capabilities, ["hulane-execution-discipline", "hulane-release-workflow", "hulane-spec-layer", "hulane-work-item-lifecycle", "workbench-approval-center", "workbench-cross-project-dag", "workbench-execution-event-stream", "workbench-hulane-diagnostics", "workbench-job-queue-runtime", "workbench-opencode-executor", "workbench-requirement-subtasks", "workbench-work-item-sync", "workbench-workflow-engine", "workbench-workspace-manager"]);
   const requirementCounts = {};
   for (const capability of capabilities) {
     const spec = validateSpecFile(
@@ -181,6 +181,11 @@ test("dogfood specs in this repository pass their own validator", () => {
   // REQ-11(WB-016)跨项目任务 DAG:五个需求、十个场景(存在性与禁自引用/加边即环校验留审计/
   //   查询拓扑序无本地路径/坏图如实不伪报/删除保护+队列语义不变,按实读代码校准)
   assert.equal(requirementCounts["workbench-cross-project-dag"], 5);
+  // REQ-13(WB-017)多项目工作区隔离:新能力四个需求、六个场景(映射可审计经 Hulane 创建 2/
+  //   检查 fail-closed 2/清理守门 1/状态 API 无凭据 1,按实读代码校准);
+  //   REQ-13 给 opencode-executor 首需求 +2 场景(绑定启动/无绑定不变),给 workflow-engine
+  //   「推进经作业队列驱动」+2 场景(工作区内执行/无工作区回退),两能力需求数不变
+  assert.equal(requirementCounts["workbench-workspace-manager"], 4);
 
   // 扫描全部决策史归档 delta:新增归档自动纳入校验
   const archiveRoot = path.join(repositoryRoot, "openspec", "changes", "archive");
@@ -188,7 +193,7 @@ test("dogfood specs in this repository pass their own validator", () => {
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  assert.deepEqual(archivedIds, ["REQ-1", "REQ-11", "REQ-12", "REQ-13", "REQ-14", "REQ-15", "REQ-3", "REQ-4", "REQ-5", "REQ-6", "REQ-7", "REQ-8", "REQ-9"]);
+  assert.deepEqual(archivedIds, ["REQ-1", "REQ-11", "REQ-12", "REQ-13", "REQ-14", "REQ-15", "REQ-16", "REQ-3", "REQ-4", "REQ-5", "REQ-6", "REQ-7", "REQ-8", "REQ-9"]);
   // REQ-7 的 delta 是首个 MODIFIED 归档:两个能力各一个 MODIFIED 组;
   // REQ-11 的 delta:新能力四个 ADDED + 两个能力各展期一个 MODIFIED 条目;
   // REQ-1 的 delta 是追溯性补规格:两个 workbench 能力合并为一个 ADDED 组;
@@ -202,7 +207,10 @@ test("dogfood specs in this repository pass their own validator", () => {
   //   (工单 REQ-9 与目录号解耦:既有 REQ-9 被执行纪律守卫占用,落位 archive max+1=14,见其 decisions.md D1)
   // REQ-15 的 delta:WB-016 跨项目任务 DAG,新能力一个 ADDED 组(工单 REQ-11 与目录号解耦:
   //   既有 REQ-11 被离线韧性单占用,落位 archive max+1=15,见其 decisions.md D1)
-  const expectedGroups = { "REQ-1": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-12": ["ADDED"], "REQ-13": ["ADDED"], "REQ-14": ["ADDED", "MODIFIED"], "REQ-15": ["ADDED"], "REQ-3": ["ADDED"], "REQ-4": ["ADDED"], "REQ-5": ["ADDED"], "REQ-6": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-8": ["ADDED", "MODIFIED"], "REQ-9": ["ADDED"] };
+  // REQ-16 的 delta:WB-017 多项目工作区隔离,一个 ADDED 组 + 两个 MODIFIED 组
+  //   (工单 REQ-13 与目录号解耦:既有 REQ-13 被 GUI 验收修复批占用,落位 archive max+1=16,
+  //   见其 decisions.md D1)
+  const expectedGroups = { "REQ-1": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-12": ["ADDED"], "REQ-13": ["ADDED"], "REQ-14": ["ADDED", "MODIFIED"], "REQ-15": ["ADDED"], "REQ-16": ["ADDED", "MODIFIED"], "REQ-3": ["ADDED"], "REQ-4": ["ADDED"], "REQ-5": ["ADDED"], "REQ-6": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-8": ["ADDED", "MODIFIED"], "REQ-9": ["ADDED"] };
   for (const id of archivedIds) {
     const delta = validateSpecFile(
       `openspec/changes/archive/${id}/${DELTA_SPEC_FILE}`,
@@ -320,4 +328,23 @@ test("dogfood specs in this repository pass their own validator", () => {
   assert.deepEqual(req14.groups.flatMap((group) => group.group), ["ADDED", "MODIFIED"]);
   assert.deepEqual(req14.groups[0].requirements, ["委托步骤经 opencode.run 真实执行并回填结算"]);
   assert.deepEqual(req14.groups[1].requirements, ["步骤推进留序审计", "推进经作业队列驱动"]);
+  // REQ-16 的 delta:WB-017 多项目工作区隔离,一个 ADDED 组(4 需求、场景共六个 2+2+1+1)
+  //   + 一个 MODIFIED 组(opencode-executor 与 workflow-engine 各 1 需求、各展期 2 场景;
+  //   校验器把相邻 MODIFIED 组并为一个组,REQ-14 先例)
+  //   (工单 REQ-13 与目录号解耦,见其 decisions.md D1)
+  const req16 = validateSpecFile(
+    `openspec/changes/archive/REQ-16/${DELTA_SPEC_FILE}`,
+    fs.readFileSync(path.join(archiveRoot, "REQ-16", DELTA_SPEC_FILE), "utf8"),
+  );
+  assert.deepEqual(req16.groups.flatMap((group) => group.group), ["ADDED", "MODIFIED"]);
+  assert.deepEqual(req16.groups[0].requirements, [
+    "执行工作项工作区映射可审计且经 Hulane 受控能力创建",
+    "工作区检查 fail-closed",
+    "清理守门保留有价值的未提交变更",
+    "工作区状态 API 不泄露凭据",
+  ]);
+  assert.deepEqual(req16.groups[1].requirements, [
+    "真实执行作业由独立 Worker 驱动真实 OpenCode 会话",
+    "推进经作业队列驱动",
+  ]);
 });
