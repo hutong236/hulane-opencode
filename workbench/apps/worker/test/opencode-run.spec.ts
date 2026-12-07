@@ -366,7 +366,7 @@ test('an enqueued opencode.run job runs the whole chain and leaves the schema at
         const migrations = (f.database.connection.prepare(
           'SELECT COUNT(*) AS count FROM schema_migrations',
         ).get() as { count: number }).count;
-        assert.equal(migrations, 14);
+        assert.equal(migrations, 15);
         assert.deepEqual(f.runningFakes(), []);
       } finally { await runtime.stop(); }
     } finally { f.dispose(); }
