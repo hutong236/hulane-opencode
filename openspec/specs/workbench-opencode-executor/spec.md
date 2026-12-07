@@ -18,7 +18,11 @@ repo_root 启动受管 OpenCode 服务(二进制来自 Worker 自身环境,绝�
 instruction(1–20000 字符;title 至多 500;timeoutMs 缺省 120000、界 1000–1800000)作为提示词发送,并
 轮询至 idle 之后的 assistant 回答;作业 result 记录 sessionId、回答文本与时长,会话由带租约守卫的
 markSession 写入 `jobs.opencode_session_id` 并记入 `opencode_sessions`;尝试结束(无论成败)须中止会话
-并停止该次启动的服务。
+并停止该次启动的服务。当作业或其运行绑定到已批准工作区时(WB-017,payload 可选工作区绑定字段),系统
+SHALL 在该工作区映射行的 worktree 路径启动受管服务并在启动前重验 canonical realpath 与分支匹配;解析
+结果为项目仓库根目录或与映射行不符时 MUST 拒绝启动(符号链接逃逸/解析为仓库根/分支不匹配三类各自
+人可读拒绝并留执行事件,不发送任何提示词);绑定成立时映射行记录该会话(行转 in_use)并随 result 回带
+工作区锚点;无工作区绑定的作业 SHALL 保持项目 repo_root 的既有行为不变。
 
 #### Scenario: 作业执行成功落会话与结果
 
@@ -29,6 +33,16 @@ markSession 写入 `jobs.opencode_session_id` 并记入 `opencode_sessions`;尝�
 
 - WHEN 受管服务或其会话未能证明运行已验证的只读 Agent
 - THEN 作业以人可读原因失败,不创建会话或不发送任何提示词,该次服务不留后台进程
+
+#### Scenario: 绑定工作区的作业从批准 Worktree 启动
+
+- WHEN 携带工作区绑定的 opencode.run 作业被领取且检查通过
+- THEN 受管服务以 worktree 路径启动,会话目录等于该路径,映射行记录 session,原 repo_root 无任何写入
+
+#### Scenario: 无工作区绑定的作业行为不变
+
+- WHEN 作业与其运行均未绑定工作区
+- THEN 行为与修订前完全一致(repo_root 启动、只读核验、用毕即停)
 
 ### Requirement: 执行服务由 Worker 自持且密码不留痕
 
