@@ -10,6 +10,7 @@ import { Requirements } from './components/Requirements';
 import { RunMonitorPanel } from './components/RunMonitorPanel';
 import { WorkflowRunsPanel } from './components/WorkflowRunsPanel';
 import { ApprovalCenterPanel } from './components/ApprovalCenterPanel';
+import { ModelCatalogPanel } from './components/ModelCatalogPanel';
 import { ConfirmAction } from './components/UiPrimitives';
 import { sections, getSection, isSection, defaultSection, type Section } from './routes';
 
@@ -110,7 +111,8 @@ function WorkbenchShell() {
             : section.path === '/runs' ? <RunMonitorPanel />
             : section.path === '/workflows' ? <WorkflowRunsPanel />
             : section.path === '/approvals' ? <ApprovalCenterPanel />
-            : section.path === '/settings' ? <Card title="本地外观设置">
+            : section.path === '/settings' ? <Space direction="vertical" size="large" style={{ width: '100%' }}>
+            <Card title="本地外观设置">
             <Form form={settingsForm} layout="vertical" initialValues={{ dark }} onFinish={(values: { dark: boolean }) => {
               setDark(values.dark);
               void messageApi.success('外观已保存到当前浏览器');
@@ -126,9 +128,11 @@ function WorkbenchShell() {
               </Space>
             </Form>
             <Paragraph className="app-settings-hint" type="secondary">
-              模型、Agent、Skill 和 MCP 管理尚未开放（WB-025、WB-026）。
+              模型与 Agent 目前只读发现与选择预校验；保存覆盖、Skill 和 MCP 管理尚未开放（WB-025、WB-026）。
             </Paragraph>
-          </Card> : <Card title={<Space><span>{section.label}</span><Tag>待开放 · {section.issue}</Tag></Space>}>
+          </Card>
+          <ModelCatalogPanel />
+          </Space> : <Card title={<Space><span>{section.label}</span><Tag>待开放 · {section.issue}</Tag></Space>}>
             <Empty description="当前尚无可展示的真实业务数据；此模块未实现" />
             <div className="placeholder-actions"><Button disabled>新增记录（待开放）</Button></div>
           </Card>}
