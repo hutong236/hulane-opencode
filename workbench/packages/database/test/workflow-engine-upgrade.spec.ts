@@ -55,8 +55,8 @@ test('a version-10 database gains the engine columns on the next start: its scaf
   // The next start of the Workbench: the constructor applies the missing migration and verifies the schema.
   const database = new WorkbenchDatabase({ dataDirectory: dir });
   try {
-    // The engine's migration, the event-stream rebuild, the approval center and the cross-project DAG land,
-    // exactly once each, and the file's version says 14.
+    // The engine's migration, the event-stream rebuild, the approval center, the cross-project DAG and the
+    // workspace mapping land, exactly once each, and the file's version says 15.
     const applied = database.connection.prepare(
       'SELECT version, name FROM schema_migrations ORDER BY version').all() as Array<{ version: number; name: string }>;
     assert.deepEqual(applied.map(row => [row.version, row.name]), [
@@ -65,9 +65,10 @@ test('a version-10 database gains the engine columns on the next start: its scaf
       [12, 'execution_event_streams'],
       [13, 'approval_center'],
       [14, 'cross_project_task_dag'],
+      [15, 'work_item_workspaces'],
     ]);
-    // Migrations 13 and 14 land with it: 1–12 keep their bytes, the file's version says 14.
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 14);
+    // Migrations 13–15 land with it: 1–12 keep their bytes, the file's version says 15.
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 15);
     assert.equal(applyMigrations(database.connection), BASE_MIGRATIONS.length);
     // The run gains its frozen-definition columns; the steps gain the DAG, the timeout, the output and the skip reason.
     const runColumns = columnsOf(database.connection, 'workflow_runs').map(column => column.name);

@@ -16,25 +16,36 @@
  *   FAKE_HULANE_VERIFY_MODE=no_permission   hulane_transition answers the missing-permission error
  *   FAKE_HULANE_VERIFY_MODE=revision_drift  hulane_transition verifies against revision+1 (proof drift)
  *   FAKE_HULANE_FAIL_TRANSITION=<msg>       hulane_transition answers isError with the given message text
+ *
+ * REQ-13 added the worktree capability the workspace manager drives (real git worktrees under <cwd>/.hulane,
+ * the same naming the real worktree.mjs uses):
+ *   FAKE_HULANE_FAIL_WORKTREE=1  hulane_worktree_create answers isError with the given message text
  */
 import process from 'node:process';
 import readline from 'node:readline';
-import { writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
 
 const env = process.env;
 const items = new Map();
 let seq = 0;
 const now = () => new Date().toISOString();
 const AUTH_EVENTS = new Set(['approve_requirement', 'approve_merge', 'approve_tag', 'approve_skip']);
+// `ID:status:revision` — comma-separate several seeds (a store that already holds a store's worth of tickets,
+// the way the workbench workspace tests point three projects at one fake).
 if (env.FAKE_HULANE_SEED) {
-  const [id, status, revision] = env.FAKE_HULANE_SEED.split(':');
-  const number = 55;
-  items.set(id, {
-    id, title: '预置工单', status, risk_level: 'low', delivery_required: false, skip_allowed: false,
-    human_approval: 'approved', issue_pending: false, issue_number: number,
-    github_issue_url: `https://github.com/example/repo/issues/${number}`,
-    revision: Number(revision), created_at: now(), updated_at: now(),
-  });
+  for (const seed of env.FAKE_HULANE_SEED.split(',')) {
+    const [id, status, revision] = seed.split(':');
+    const number = 55;
+    items.set(id, {
+      id, title: '预置工单', status, risk_level: 'low', delivery_required: false, skip_allowed: false,
+      human_approval: 'approved', issue_pending: false, issue_number: number,
+      github_issue_url: `https://github.com/example/repo/issues/${number}`,
+      revision: Number(revision), created_at: now(), updated_at: now(),
+    });
+  }
+  persistStore();
 }
 
 function send(message) {
@@ -191,6 +202,47 @@ function transition(args) {
   throw new Error(`Unsupported transition event: ${args.event}`);
 }
 
+/**
+ * The worktree capability the real `hulane_worktree_create` offers, on real git: the branch is
+ * `hulane/<id lowercase>`, the path `<cwd>/.hulane/worktrees/<id>`, the precondition a ready item, and the
+ * answer records exactly what was created — as the real tool.mjs does before its ready→planning transition.
+ */
+function createWorktree(args) {
+  if (env.FAKE_HULANE_FAIL_WORKTREE) throw new Error(env.FAKE_HULANE_FAIL_WORKTREE);
+  const item = items.get(args.id);
+  if (item === undefined) throw new Error(`${args.id}: no such work item`);
+  if (item.status !== 'ready') throw new Error('Worktree creation requires ready state');
+  const root = process.cwd();
+  const branch = `hulane/${String(args.id).toLowerCase()}`;
+  const path = resolve(root, '.hulane', 'worktrees', String(args.id));
+  if (existsSync(path)) throw new Error(`Worktree path already exists: ${path}`);
+  const base = String(args.base ?? 'HEAD');
+  mkdirSync(resolve(root, '.hulane', 'worktrees'), { recursive: true });
+  const add = spawnSync('git', ['worktree', 'add', '-b', branch, path, base], { cwd: root, encoding: 'utf8' });
+  if (add.status !== 0) {
+    throw new Error(`git worktree add failed: ${String(add.stderr || add.stdout || '').trim()}`);
+  }
+  const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: path, encoding: 'utf8' });
+  if (head.status !== 0) throw new Error('git rev-parse HEAD failed in the new worktree');
+  // The real tool applies start_planning right after creating the worktree; the fake mirrors that honestly.
+  item.status = 'planning';
+  item.branch = branch;
+  item.worktree_path = path;
+  item.revision += 1;
+  item.updated_at = now();
+  item.history = [...(item.history ?? []), {
+    revision: item.revision, event: 'start_planning', from: 'ready', to: 'planning',
+    actor: args.actor, evidence: args.evidence, at: now(),
+  }];
+  persistStore();
+  return {
+    worktree: { id: args.id, branch, path, base, head: head.stdout.trim() },
+    item,
+    projection_file: '/fake/projection.md',
+    github: { skipped: true },
+  };
+}
+
 const tools = {
   hulane_open_work_item: {
     required: ['title', 'type', 'risk_level', 'delivery_required', 'skip_allowed', 'planner_summary', 'acceptance_criteria'],
@@ -199,6 +251,7 @@ const tools = {
   hulane_flush: { required: ['id', 'actor', 'evidence'], run: flush },
   hulane_status: { required: [], run: status },
   hulane_transition: { required: ['id', 'event', 'actor', 'evidence'], run: transition },
+  hulane_worktree_create: { required: ['id', 'actor', 'evidence', 'base'], run: createWorktree },
 };
 
 for (const [name, tool] of Object.entries(tools)) {

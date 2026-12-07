@@ -140,15 +140,18 @@ Workflow 推进 SHALL 经持久作业队列由独立 Worker 执行:每次推进�
 作业(携带 workflow_run_id,幂等键含随机量,失败由队列预算退避重试),API 与页面 MUST NOT
 成为推进的所有者;推进处理器按就绪序推进步骤直至 DAG 阻塞或单轮推进预算用尽:门禁步骤使整
 个推进作业挂起为 waiting_approval(人工批准的 API 负责入队下一次推进),条件步骤按先前步骤
-的存量输出确定性判定,code/test 步骤以直接 argv(不经 shell)在运行所属项目仓库内执行并以
-超时与中止信号保护,带合法 instruction 的委托型步骤(intake/design/review)以确定性幂等键入队
-真实 `opencode.run` 作业并于本轮推进以成功注记结束、其作业由队列真实执行,对运行中或退避中的
-委托作业,推进 SHALL 以等待注记成功结束而不触碰步骤(绝不置为 waiting_approval),作业终结为
-failed/cancelled/
-needs_attention 时步骤以作业错误透传(截 2000)失败、运行终结 failed 且本轮推进不再重试,作业
-缺失时按同一键补入队自愈,无指令的协作类步骤(worktree/pr_evidence 等)保持既有 recorded 结算,
-注入执行器优先级最高、无执行器的类型 MUST 失败并留人可读原因;终结状态(succeeded/failed/
-cancelled)的运行对推进 MUST 为无事可做的成功重放。
+的存量输出确定性判定,code/test 步骤以直接 argv(不经 shell)执行,执行目录 SHALL 为该运行工
+作项的已批准工作区 worktree(存在且检查通过时,WB-017),否则保持项目仓库根,超时与中止信号
+语义不变,工作区检查未过而回退仓库根时留 workspace_fallback 审计,带合法 instruction 的委托型
+步骤(intake/design/review)以确定性幂等键入队真实 `opencode.run` 作业并于本轮推进以成功注记
+结束、其作业由队列真实执行,对运行中或退避中的委托作业,推进 SHALL 以等待注记成功结束而不触
+碰步骤(绝不置为 waiting_approval),作业终结为 failed/cancelled/needs_attention 时步骤以作业
+错误透传(截 2000)失败、运行终结 failed 且本轮推进不再重试,作业缺失时按同一键补入队自愈,
+无指令的协作类步骤(pr_evidence 等)保持既有 recorded 结算,worktree 步骤 SHALL 经注入执行器
+驱动工作区准备(注入优先级不变;无执行器、或冻结载荷未指名合法 Hulane 工单时——内建模板的
+worktree 阶段正是此类冻结步骤——保持既有 recorded 结算)、注入执行器优先级最高、
+无执行器的类型 MUST 失败并留人可读原因;终结状态(succeeded/failed/cancelled)的运行对推进
+MUST 为无事可做的成功重放。
 
 #### Scenario: 推进以作业形式入队
 
@@ -169,6 +172,16 @@ cancelled)的运行对推进 MUST 为无事可做的成功重放。
 
 - WHEN 推进遇到不带 instruction 的协作类步骤(含 worktree 与 pr_evidence)
 - THEN 步骤按现状以载荷记录结算为 succeeded,不入队任何 opencode.run 作业
+
+#### Scenario: code/test 在批准工作区内执行
+
+- WHEN 运行的工作项已有 ready 工作区且 code/test 步骤被执行
+- THEN 命令以 worktree 路径为 cwd 直跑 argv,工作区外无写入
+
+#### Scenario: 无工作区的既有运行仍在仓库根执行
+
+- WHEN 冻结运行的工作项没有工作区行
+- THEN code/test 仍在项目 repo_root 执行,结果与修订前一致
 
 ### Requirement: 委托步骤经 opencode.run 真实执行并回填结算
 
