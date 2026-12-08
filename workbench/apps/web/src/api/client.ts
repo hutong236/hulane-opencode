@@ -3384,3 +3384,253 @@ export async function getRequirementEvidence(
   }
   return requestJson(path, decodeEvidenceAnswer, signal);
 }
+
+/* ----------------------- WB-023 integration test runs ---------------------- */
+
+/** The run states of the integration test runner, in the panel's own words (tag mapping lives in the panel). */
+export type IntegrationRunStatus = 'running' | 'succeeded' | 'failed' | 'error';
+export type IntegrationCaseStatus = 'passed' | 'failed' | 'skipped';
+
+/** One declared case of the frozen suite snapshot; the title renders the per-case table. */
+export interface IntegrationSuiteCaseView {
+  id: string;
+  title: string;
+  service: string;
+  timeoutMs: number;
+}
+
+export interface IntegrationRunView {
+  id: string;
+  suite_id: string;
+  suite_version: number;
+  suite: { cases: IntegrationSuiteCaseView[]; [field: string]: unknown };
+  suite_sha256: string;
+  code_commit_sha: string;
+  contract_sha256: string | null;
+  transport: string;
+  services: Record<string, unknown>;
+  status: IntegrationRunStatus;
+  total: number;
+  passed: number;
+  failed: number;
+  skipped: number;
+  started_at: string;
+  finished_at: string | null;
+  report_dir: string | null;
+  report_json_sha256: string | null;
+  report_junit_sha256: string | null;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface IntegrationCaseView {
+  run_id: string;
+  case_id: string;
+  service: string;
+  status: IntegrationCaseStatus;
+  error: string | null;
+  detail: Record<string, unknown> | null;
+  duration_ms: number | null;
+  started_at: string | null;
+}
+
+export interface IntegrationRunDetail {
+  run: IntegrationRunView;
+  cases: IntegrationCaseView[];
+}
+
+export const INTEGRATION_RUN_STATUSES: readonly IntegrationRunStatus[] =
+  ['running', 'succeeded', 'failed', 'error'];
+export const INTEGRATION_CASE_STATUSES: readonly IntegrationCaseStatus[] = ['passed', 'failed', 'skipped'];
+export const INJECTION_MODES_VIEW: readonly string[] = ['none', 'strip-environment', 'corrupt-schema'];
+
+const SHA64_SHAPE = /^[0-9a-f]{64}$/;
+const SHA40_SHAPE = /^[0-9a-f]{40}$/;
+const integrationMalformed = (): ApiError => new ApiError('API 返回的数据结构不正确');
+
+function decodeSuiteCase(value: unknown): IntegrationSuiteCaseView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw integrationMalformed();
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || !row.id.trim() || typeof row.title !== 'string' ||
+      typeof row.service !== 'string' || !row.service.trim() ||
+      !Number.isSafeInteger(row.timeoutMs) || (row.timeoutMs as number) <= 0) {
+    throw integrationMalformed();
+  }
+  return { id: row.id, title: row.title, service: row.service, timeoutMs: row.timeoutMs as number };
+}
+
+function decodeIntegrationRun(value: unknown): IntegrationRunView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw integrationMalformed();
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || !UUID_SHAPE.test(row.id) ||
+      typeof row.suite_id !== 'string' || !row.suite_id.trim() ||
+      !Number.isSafeInteger(row.suite_version) || (row.suite_version as number) < 1 ||
+      !INTEGRATION_RUN_STATUSES.includes(row.status as IntegrationRunStatus) ||
+      typeof row.suite_sha256 !== 'string' || !SHA64_SHAPE.test(row.suite_sha256) ||
+      typeof row.code_commit_sha !== 'string' || !SHA40_SHAPE.test(row.code_commit_sha) ||
+      !(row.contract_sha256 === null ||
+        (typeof row.contract_sha256 === 'string' && SHA64_SHAPE.test(row.contract_sha256))) ||
+      (row.transport !== 'in-process' && row.transport !== 'compose') ||
+      !row.services || typeof row.services !== 'object' || Array.isArray(row.services) ||
+      typeof row.started_at !== 'string' || !row.started_at.trim() ||
+      typeof row.created_at !== 'string' || !row.created_at.trim() ||
+      typeof row.updated_at !== 'string' || !row.updated_at.trim() ||
+      !(row.finished_at === null || (typeof row.finished_at === 'string' && row.finished_at.trim())) ||
+      !(row.error === null || (typeof row.error === 'string' && row.error.trim())) ||
+      !(row.report_dir === null || (typeof row.report_dir === 'string' && row.report_dir.startsWith('/'))) ||
+      !(row.report_json_sha256 === null ||
+        (typeof row.report_json_sha256 === 'string' && SHA64_SHAPE.test(row.report_json_sha256))) ||
+      !(row.report_junit_sha256 === null ||
+        (typeof row.report_junit_sha256 === 'string' && SHA64_SHAPE.test(row.report_junit_sha256)))) {
+    throw integrationMalformed();
+  }
+  for (const counter of ['total', 'passed', 'failed', 'skipped'] as const) {
+    if (!Number.isSafeInteger(row[counter]) || (row[counter] as number) < 0) throw integrationMalformed();
+  }
+  const suite = row.suite;
+  if (!suite || typeof suite !== 'object' || Array.isArray(suite) || !Array.isArray((suite as {
+    cases?: unknown;
+  }).cases)) {
+    throw integrationMalformed();
+  }
+  return {
+    id: row.id, suite_id: row.suite_id, suite_version: row.suite_version as number,
+    suite: { ...(suite as Record<string, unknown>), cases: ((suite as { cases: unknown[] }).cases)
+      .map(decodeSuiteCase) },
+    suite_sha256: row.suite_sha256, code_commit_sha: row.code_commit_sha,
+    contract_sha256: row.contract_sha256 as string | null,
+    transport: row.transport, services: row.services as Record<string, unknown>,
+    status: row.status as IntegrationRunStatus,
+    total: row.total as number, passed: row.passed as number, failed: row.failed as number,
+    skipped: row.skipped as number,
+    started_at: row.started_at, finished_at: row.finished_at as string | null,
+    report_dir: row.report_dir as string | null,
+    report_json_sha256: row.report_json_sha256 as string | null,
+    report_junit_sha256: row.report_junit_sha256 as string | null,
+    error: row.error as string | null, created_at: row.created_at, updated_at: row.updated_at,
+  };
+}
+
+/** The run list contract is strict like every other one: the newest run first, ids unique. */
+export function decodeIntegrationRunList(value: unknown): IntegrationRunView[] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw integrationMalformed();
+  const data = value as Record<string, unknown>;
+  if (!Array.isArray(data.runs)) throw integrationMalformed();
+  const ids = new Set<string>();
+  return data.runs.map((item: unknown) => {
+    const run = decodeIntegrationRun(item);
+    if (ids.has(run.id)) throw integrationMalformed();
+    ids.add(run.id);
+    return run;
+  });
+}
+
+function decodeIntegrationCase(value: unknown, runId: string, seen: Set<string>): IntegrationCaseView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw integrationMalformed();
+  const row = value as Record<string, unknown>;
+  if (typeof row.run_id !== 'string' || row.run_id !== runId ||
+      typeof row.case_id !== 'string' || !row.case_id.trim() || seen.has(row.case_id) ||
+      typeof row.service !== 'string' || !row.service.trim() ||
+      !INTEGRATION_CASE_STATUSES.includes(row.status as IntegrationCaseStatus) ||
+      !(row.error === null || (typeof row.error === 'string' && row.error.trim())) ||
+      !(row.detail === null || (row.detail !== undefined && typeof row.detail === 'object' &&
+        !Array.isArray(row.detail))) ||
+      !(row.duration_ms === null || (Number.isSafeInteger(row.duration_ms) && (row.duration_ms as number) >= 0)) ||
+      !(row.started_at === null || (typeof row.started_at === 'string' && row.started_at.trim()))) {
+    throw integrationMalformed();
+  }
+  if (row.status === 'failed' && row.error === null) throw integrationMalformed();
+  seen.add(row.case_id);
+  return {
+    run_id: row.run_id, case_id: row.case_id, service: row.service,
+    status: row.status as IntegrationCaseStatus, error: row.error as string | null,
+    detail: (row.detail ?? null) as Record<string, unknown> | null,
+    duration_ms: row.duration_ms as number | null, started_at: row.started_at as string | null,
+  };
+}
+
+/** The run detail contract: the run and its case rows, the cases each belonging to the run, once each. */
+export function decodeIntegrationRunDetail(value: unknown): IntegrationRunDetail {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw integrationMalformed();
+  const row = value as Record<string, unknown>;
+  const run = decodeIntegrationRun(row.run);
+  if (!Array.isArray(row.cases)) throw integrationMalformed();
+  const seen = new Set<string>();
+  return { run, cases: row.cases.map((item: unknown) => decodeIntegrationCase(item, run.id, seen)) };
+}
+
+/** The runs of every suite, newest first. */
+export function getIntegrationTestRuns(signal?: AbortSignal): Promise<IntegrationRunView[]> {
+  return requestJson('/api/test-runs', decodeIntegrationRunList, signal);
+}
+
+/** One run with its per-case rows. A malformed identifier never leaves the page. */
+export async function getIntegrationTestRun(id: string, signal?: AbortSignal): Promise<IntegrationRunDetail> {
+  if (!UUID_SHAPE.test(id)) throw new ApiError('运行 ID 无效', 400);
+  try {
+    return await requestJson(`/api/test-runs/${id}`, decodeIntegrationRunDetail, signal);
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) throw new ApiError('这个运行不存在', 404);
+    throw error;
+  }
+}
+
+/** Starts a suite run. A 409 means another run of the same suite is still going. */
+export async function startIntegrationTestRun(
+  input: { suiteId?: string; injection?: string } = {}, signal?: AbortSignal,
+): Promise<IntegrationRunView> {
+  if (input.suiteId !== undefined && (typeof input.suiteId !== 'string' || !input.suiteId.trim())) {
+    throw new ApiError('套件标识无效', 400);
+  }
+  if (input.injection !== undefined && !INJECTION_MODES_VIEW.includes(input.injection)) {
+    throw new ApiError('注入模式无效', 400);
+  }
+  let response: Response;
+  try {
+    response = await fetch('/api/test-runs', {
+      method: 'POST', signal, cache: 'no-store',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...(input.suiteId === undefined ? {} : { suiteId: input.suiteId }),
+        ...(input.injection === undefined || input.injection === 'none' ? {} : { injection: input.injection }),
+      }),
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new ApiError('无法连接本地 API，请确认服务已启动');
+  }
+  if (response.status === 409) throw new ApiError('已有执行中的套件运行', 409);
+  if (response.status === 400) throw new ApiError('套件或注入模式无效', 400);
+  if (!response.ok) throw new ApiError(`API 请求失败：HTTP ${response.status}`, response.status);
+  try { return decodeIntegrationRun(await response.json()); }
+  catch (error) {
+    if (error instanceof ApiError) throw error;
+    throw integrationMalformed();
+  }
+}
+
+/** A report URL for an anchor download. The id is validated here, never interpolated blind. */
+export function integrationReportUrl(id: string, file: 'junit.xml' | 'report.json'): string {
+  if (!UUID_SHAPE.test(id)) throw new ApiError('运行 ID 无效', 400);
+  return `/api/test-runs/${id}/report/${file}`;
+}
+
+/**
+ * The twelve-cell micro bar: one cell per suite case in suite order — passed, failed and skipped cells first
+ * (they have happened), then the not-yet-executed remainder while the run is still going.
+ */
+export function integrationSegments(run: IntegrationRunView): Array<'passed' | 'failed' | 'skipped' | 'pending'> {
+  const segments: Array<'passed' | 'failed' | 'skipped' | 'pending'> = [];
+  for (let i = 0; i < run.passed; i += 1) segments.push('passed');
+  for (let i = 0; i < run.failed; i += 1) segments.push('failed');
+  for (let i = 0; i < run.skipped; i += 1) segments.push('skipped');
+  const total = Math.max(run.suite.cases.length, run.total);
+  while (segments.length < total) segments.push('pending');
+  return segments.slice(0, Math.max(total, segments.length));
+}
+
+/** The most recent failed (or errored) run id — the detail row the panel opens by default. */
+export function pickDefaultExpanded(runs: IntegrationRunView[]): string | null {
+  return runs.find(run => run.status === 'failed' || run.status === 'error')?.id ?? null;
+}

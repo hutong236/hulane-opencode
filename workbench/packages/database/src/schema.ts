@@ -772,6 +772,67 @@ CREATE TABLE recovery_operations (
 CREATE INDEX ix_recovery_operations_status_project ON recovery_operations(status, project_id);
 `,
   },
+  {
+    version: 18,
+    name: 'test_runs',
+    // WB-023: the integration test runner's durable results. One `test_runs` row per suite run, frozen at start:
+    // the immutable suite snapshot (`suite_json` + its sha256), the workbench code commit SHA, the contract
+    // sha256 and the per-service schema versions pin the exact code version every result can be traced to. The
+    // runner executes in-process (D3); `transport` reserves the compose mode without behavior attached. At most
+    // one running row per suite (partial UNIQUE index) — a second start is a 409, never a silent second run. The
+    // per-case rows keep the service attribution and the failure reason; a failed case must name its error.
+    // Purely additive: no ALTER, no rebuild, no backfill.
+    sql: `
+CREATE TABLE test_runs (
+  id TEXT PRIMARY KEY NOT NULL,
+  suite_id TEXT NOT NULL,
+  suite_version INTEGER NOT NULL CHECK(suite_version >= 1),
+  suite_json TEXT NOT NULL CHECK(json_valid(suite_json)),
+  suite_sha256 TEXT NOT NULL CHECK(length(suite_sha256) = 64),
+  code_commit_sha TEXT NOT NULL CHECK(length(code_commit_sha) = 40),
+  contract_sha256 TEXT CHECK(contract_sha256 IS NULL OR length(contract_sha256) = 64),
+  transport TEXT NOT NULL CHECK(transport IN ('in-process','compose')),
+  environment_id TEXT,
+  services_json TEXT NOT NULL CHECK(json_valid(services_json)),
+  status TEXT NOT NULL DEFAULT 'running' CHECK(status IN ('running','succeeded','failed','error')),
+  total INTEGER NOT NULL DEFAULT 0 CHECK(total >= 0),
+  passed INTEGER NOT NULL DEFAULT 0 CHECK(passed >= 0),
+  failed INTEGER NOT NULL DEFAULT 0 CHECK(failed >= 0),
+  skipped INTEGER NOT NULL DEFAULT 0 CHECK(skipped >= 0),
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  report_dir TEXT,
+  report_json_sha256 TEXT CHECK(report_json_sha256 IS NULL OR length(report_json_sha256) = 64),
+  report_junit_sha256 TEXT CHECK(report_junit_sha256 IS NULL OR length(report_junit_sha256) = 64),
+  error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  CHECK(length(id) = 36),
+  -- A running row has not finished; a finished row carries its finish time.
+  CHECK((status = 'running') = (finished_at IS NULL))
+);
+
+-- At most one running run per suite: the runner refuses a second start with a 409 instead of racing.
+CREATE UNIQUE INDEX ux_test_runs_active ON test_runs(suite_id) WHERE status = 'running';
+CREATE INDEX ix_test_runs_started ON test_runs(suite_id, started_at);
+
+CREATE TABLE test_run_cases (
+  run_id TEXT NOT NULL REFERENCES test_runs(id) ON DELETE CASCADE,
+  case_id TEXT NOT NULL,
+  service TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('passed','failed','skipped')),
+  error TEXT,
+  detail_json TEXT CHECK(detail_json IS NULL OR json_valid(detail_json)),
+  duration_ms INTEGER CHECK(duration_ms IS NULL OR duration_ms >= 0),
+  started_at TEXT,
+  UNIQUE(run_id, case_id),
+  -- A failed case must name why; a passed or skipped one carries no error.
+  CHECK((status = 'failed') = (error IS NOT NULL))
+);
+
+CREATE INDEX ix_test_run_cases_run ON test_run_cases(run_id, case_id);
+`,
+  },
 ] as const;
 
 export const EXPECTED_TABLES = [
@@ -787,6 +848,7 @@ export const EXPECTED_TABLES = [
   'work_item_workspaces', 'work_item_workspace_events',
   'scheduler_tasks', 'scheduler_task_events',
   'recovery_operations',
+  'test_runs', 'test_run_cases',
 ] as const;
 
 export function verifySchema(db: Sqlite.Database): void {

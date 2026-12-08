@@ -1,8 +1,8 @@
 {
   "id": "REQ-001",
   "title": "环境感知的资产、自动化与监控闭环",
-  "status": "open",
-  "exampleVersion": 1,
+  "status": "closed",
+  "exampleVersion": 2,
   "environments": [
     "dev",
     "test",
@@ -21,14 +21,6 @@
       "field": "environment",
       "rule": "事件必须记录 environment，查询可按 environment 过滤；未知 environment 返回 400。"
     }
-  },
-  "knownGap": {
-    "summary": "v1 示例有意不包含 environment 字段，三服务之间还没有环境闭环；本契约是下一步实现的验收目标。",
-    "services": [
-      "cmdb",
-      "automation",
-      "monitoring"
-    ]
   },
   "acceptance": [
     {

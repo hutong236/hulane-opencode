@@ -13,6 +13,7 @@ import { RecoveryPanel } from './components/RecoveryPanel';
 import { WorkflowRunsPanel } from './components/WorkflowRunsPanel';
 import { ApprovalCenterPanel } from './components/ApprovalCenterPanel';
 import { ModelCatalogPanel } from './components/ModelCatalogPanel';
+import { IntegrationTestsPanel } from './components/IntegrationTestsPanel';
 import { ConfirmAction } from './components/UiPrimitives';
 import { sections, getSection, isSection, defaultSection, type Section } from './routes';
 
@@ -121,6 +122,9 @@ function WorkbenchShell() {
             </Space>
             : section.path === '/workflows' ? <WorkflowRunsPanel />
             : section.path === '/approvals' ? <ApprovalCenterPanel />
+            // The integration test center of WB-023 replaces the placeholder card of the registered
+            // /integration route — no new route, the page skeleton above stays untouched.
+            : section.path === '/integration' ? <IntegrationTestsPanel />
             : section.path === '/settings' ? <Space direction="vertical" size="large" style={{ width: '100%' }}>
             <Card title="本地外观设置">
             <Form form={settingsForm} layout="vertical" initialValues={{ dark }} onFinish={(values: { dark: boolean }) => {
@@ -142,10 +146,7 @@ function WorkbenchShell() {
             </Paragraph>
           </Card>
           <ModelCatalogPanel />
-          </Space> : <Card title={<Space><span>{section.label}</span><Tag>待开放 · {section.issue}</Tag></Space>}>
-            <Empty description="当前尚无可展示的真实业务数据；此模块未实现" />
-            <div className="placeholder-actions"><Button disabled>新增记录（待开放）</Button></div>
-          </Card>}
+          </Space> : null}
         </Content>
       </Layout>
       <Drawer title="工作台导航" placement="left" open={mobileOpen}

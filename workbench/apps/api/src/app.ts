@@ -20,6 +20,7 @@ import { registerRecoveryRoutes } from './recovery.js';
 import { EvidenceService, registerEvidenceRoutes, type EvidenceOptions } from './evidence.js';
 import { EnvironmentManager, registerEnvironmentRoutes, type EnvironmentOptions } from './environments.js';
 import { registerModelCatalogRoutes, type ModelCatalogOptions } from './model-catalog.js';
+import { registerTestRunRoutes, type IntegrationTestOptions } from './test-runs.js';
 
 /** The reason names a kind of problem and is safe to show. The path itself is never echoed. */
 const reasonOf = (error: unknown) => error instanceof RepositoryRootError ? error.reason : 'not_git_root';
@@ -31,6 +32,7 @@ export function buildApp(options: {
   modelCatalog?: ModelCatalogOptions;
   environments?: EnvironmentOptions;
   evidence?: EvidenceOptions;
+  integrationTests?: IntegrationTestOptions;
 } = {}) {
   // A session's event stream is a connection the application's own lifecycle does not track, so ending the
   // application closes the connections itself instead of waiting for a reader that may never hang up.
@@ -184,6 +186,8 @@ export function buildApp(options: {
   registerRecoveryRoutes(app, database);
   // The read-only code evidence of WB-020, after the workspaces whose rows it reads and the runs it links to.
   registerEvidenceRoutes(app, database, evidence);
+  // The cross-service integration test runner of WB-023: its runs start, list and report here.
+  registerTestRunRoutes(app, database, options.integrationTests);
   registerWorkItemRoutes(app, database, hulane);
   registerHulaneRoutes(app, database, options.hulane);
   // WB-025: read-only model/provider/agent discovery and selection preview. Nothing here writes configuration.

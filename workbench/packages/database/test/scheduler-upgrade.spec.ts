@@ -40,8 +40,8 @@ test('a version-15 database gains the scheduler tables on the next start: its ro
   try {
     const applied = database.connection.prepare(
       'SELECT version, name FROM schema_migrations ORDER BY version').all() as Array<{ version: number; name: string }>;
-    assert.deepEqual(applied.at(-1), { version: 17, name: 'crash_recovery' });
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 17);
+    assert.deepEqual(applied.at(-1), { version: 18, name: 'test_runs' });
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 18);
     assert.equal(applyMigrations(database.connection), BASE_MIGRATIONS.length);
     // The scaffold rows the database already carried are byte-identical: migration 16 added tables only.
     const items = database.connection.prepare('SELECT id, status FROM work_items').all() as
