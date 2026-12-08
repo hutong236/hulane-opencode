@@ -51,6 +51,13 @@ export type {
 } from './workspaces.js';
 export { JobRepository, JobConflictError } from './jobs.js';
 export type { JobRecord, JobState, JobAttemptRecord } from './jobs.js';
+export {
+  CrossProjectScheduler, DEFAULT_MAX_RUNNING, MAX_SCHEDULER_RUNNING,
+} from './scheduler.js';
+export type {
+  SchedulerPlan, SchedulerPlanOptions, SchedulerItem, SchedulerItemState, SchedulerBlockReason,
+  SchedulerDecision, SchedulerProjectLock, SchedulerQuota,
+} from './scheduler.js';
 export { ExecutionEventRepository } from './execution-events.js';
 export type {
   ExecutionEventEnvelope, AppendRunEventInput, AppendJobEventInput,

@@ -20,6 +20,7 @@ import { ProjectRepository } from './projects.js';
 import { RequirementDiffRepository } from './requirement-diffs.js';
 import { RequirementRepository } from './requirements.js';
 import { WorkspaceRepository } from './workspaces.js';
+import { CrossProjectScheduler } from './scheduler.js';
 
 export interface DatabaseOptions {
   dataDirectory?: string;
@@ -72,6 +73,7 @@ export class WorkbenchDatabase {
   readonly executionEvents: ExecutionEventRepository;
   readonly workflows: WorkflowRepository;
   readonly workspaces: WorkspaceRepository;
+  readonly scheduler: CrossProjectScheduler;
 
   constructor(options: DatabaseOptions = {}) {
     const directory = ensureSafeDirectory(options.dataDirectory || defaultDataDirectory());
@@ -105,6 +107,7 @@ export class WorkbenchDatabase {
     this.executionEvents = new ExecutionEventRepository(this.connection);
     this.workflows = new WorkflowRepository(this.connection);
     this.workspaces = new WorkspaceRepository(this.connection);
+    this.scheduler = new CrossProjectScheduler(this.connection);
   }
 
   transaction<T>(callback: () => T): T {
