@@ -22,6 +22,7 @@ import { RequirementRepository } from './requirements.js';
 import { WorkspaceRepository } from './workspaces.js';
 import { SchedulerRepository } from './scheduler.js';
 import { RecoveryRepository } from './recovery.js';
+import { TestRunRepository } from './test-runs.js';
 
 export interface DatabaseOptions {
   dataDirectory?: string;
@@ -76,6 +77,7 @@ export class WorkbenchDatabase {
   readonly workspaces: WorkspaceRepository;
   readonly scheduler: SchedulerRepository;
   readonly recovery: RecoveryRepository;
+  readonly testRuns: TestRunRepository;
 
   constructor(options: DatabaseOptions = {}) {
     const directory = ensureSafeDirectory(options.dataDirectory || defaultDataDirectory());
@@ -111,6 +113,7 @@ export class WorkbenchDatabase {
     this.workspaces = new WorkspaceRepository(this.connection);
     this.scheduler = new SchedulerRepository(this.connection, this.jobs);
     this.recovery = new RecoveryRepository(this.connection);
+    this.testRuns = new TestRunRepository(this.connection);
   }
 
   transaction<T>(callback: () => T): T {

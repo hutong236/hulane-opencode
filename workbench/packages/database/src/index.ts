@@ -67,6 +67,14 @@ export type {
 } from './recovery.js';
 export { JobRepository, JobConflictError } from './jobs.js';
 export type { JobRecord, JobState, JobAttemptRecord } from './jobs.js';
+export {
+  TestRunRepository, TestRunConflictError,
+  TEST_RUN_STATUSES, TEST_RUN_TRANSPORTS, TEST_CASE_STATUSES,
+} from './test-runs.js';
+export type {
+  TestRunRecord, TestRunCaseRecord, TestRunStatus, TestRunTransport, TestCaseStatus,
+  CreateTestRunInput, AppendCaseInput, FinishTestRunInput,
+} from './test-runs.js';
 export { ExecutionEventRepository } from './execution-events.js';
 export type {
   ExecutionEventEnvelope, AppendRunEventInput, AppendJobEventInput,
