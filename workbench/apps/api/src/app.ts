@@ -16,6 +16,7 @@ import { registerRequirementRoutes } from './requirements.js';
 import { registerWorkItemDagRoutes } from './work-item-dag.js';
 import { registerWorkspaceRoutes } from './workspaces.js';
 import { registerSchedulerRoutes } from './scheduler.js';
+import { registerRecoveryRoutes } from './recovery.js';
 import { EnvironmentManager, registerEnvironmentRoutes, type EnvironmentOptions } from './environments.js';
 import { registerModelCatalogRoutes, type ModelCatalogOptions } from './model-catalog.js';
 
@@ -167,6 +168,8 @@ export function buildApp(options: {
   registerWorkspaceRoutes(app, database);
   // The cross-project scheduler of WB-018, after the DAG whose edges its dispatches consume.
   registerSchedulerRoutes(app, database);
+  // The crash-recovery surface of WB-019, after the scheduler whose tasks its findings may name.
+  registerRecoveryRoutes(app, database);
   registerWorkItemRoutes(app, database, hulane);
   registerHulaneRoutes(app, database, options.hulane);
   // WB-025: read-only model/provider/agent discovery and selection preview. Nothing here writes configuration.
