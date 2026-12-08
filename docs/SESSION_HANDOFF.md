@@ -1459,3 +1459,12 @@ npm test
 - Files: `workbench/packages/database/src/projects.ts`, `workbench/packages/database/test/workflows.spec.ts`。
 - Validation: database 套件 138/138（新增 1 例）；现场 12/12 项目注销 204。
 - Next: 同分支第二提交——worker 入口无条件注册处理器（默认数据目录，浏览器验收期修复）；随后 CI 与 PR。
+
+### #22/#23 验收复核与 main CI 修复 — recovery 外读界限 unref + scheduler 审计断言(2026-12-08)
+- Step / acceptance: 业主委托验收计划 issue #22(WB-018)与 #23(WB-019)。两单已于 2026-12-08 05:35 由前序会话附验收记录关单;本次逐项对账远端事实:PR #114(merge `a53e0fc4`,head `7cdb227`)与 PR #116(merge `d953c87`,head `47e954a`)均 MERGED;verify 必需检查 run 47965866661/47989864733 均为 Hulane PR Checks success、head SHA 相符;REQ-16 #112、REQ-17 #115 均 CLOSED(COMPLETED);规格 `workbench-cross-project-scheduler`(9R/18S)与 `workbench-crash-recovery`(6R/15S)在 origin/main 树逐字核实。**两单验收成立。** 但复核发现验收记录未披露的缺口:PR #116 自身 check rollup 里 workbench (20)/(22) 合并前已 FAILURE(Ruleset 只强制 verify,不拦),合并后 main 推送运行 47990042974 原样红——worker 套件 `recovery-reconcile.spec.ts` 全文件 `cancelledByParent` 级联。
+- Root cause 1: `recovery.ts` `withExternalBound` 的超时定时器 `unref()` 后,当它是唯一在途句柄(测试注入永不 resolve 的外读)时事件循环被抽干、进程退出,Node 20/22 的 node:test 不保活即取消全部待定测试;Node 24 的 runner 持引用句柄故本地全绿假象。修复:界限定时器不再 unref(有界必须活着开火);心跳的 unref 是故意语义(进程死则心跳停),保留。
+- Root cause 2(修复 1 后在 Node 22 下暴露,此前被级联掩盖): `scheduler.spec.ts` 并发案断言审计轨迹**恰好** `['submitted','dispatched','completed']`,但 settle 轮合法采样到 gate 审批等待(`waiting_approval`)时会落一笔 `execution_bound`(重复采样被 `to === task.state` 短路,至多一笔)。放宽为:剔除 `execution_bound` 后仍须恰好三事件且 `execution_bound` ≤1——"恰好一次派发"的原保证不变。
+- Branch: `fix/recovery-bound-unref`;parent verified `d953c87`(= origin/main,PR #116 合并点)。
+- Files: `workbench/apps/worker/src/recovery.ts`, `workbench/apps/worker/test/scheduler.spec.ts`。
+- Validation: Node 22.13(=CI 矩阵同代,本地 `/usr/local/bin/node`)整套件 95/95 ×3 轮;Node 24.3 整套件 95/95 ×2 轮;`tsc --noEmit`(worker)干净。未本地重跑其余 workspace(由 CI 覆盖,unverified-locally)。
+- Next: PR 出来后盯 workbench (20)/(22) 矩阵与 verify;合并后确认 main 推送运行翻绿。

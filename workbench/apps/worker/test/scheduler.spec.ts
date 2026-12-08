@@ -247,12 +247,17 @@ test('eight tasks across four projects, two runtimes sharing one database file: 
       `every task completed; the drive ended at ${JSON.stringify(result)} with ${JSON.stringify(states)}`);
     assert.equal(result.deadlineHit, false, 'the drive finished inside its own deadline');
     // 不重: each task carries exactly one dispatch trace, one run, one bound job.
+    // A settle round may legitimately catch the gate's approval wait between dispatch and completion: the
+    // task lands waiting_approval with its one `execution_bound` audit (a second sampling short-circuits on
+    // `to === task.state`, so the event is at most one). Whether it lands is pure interleaving — accepted.
     for (const item of items) {
       const task = taskOfItem(f.database, item);
       assert.equal(task.attempt_count, 1, item);
       const actions = eventsOf(f.database, task.id);
       assert.equal(actions.filter(action => action === 'dispatched').length, 1, item);
-      assert.deepEqual(actions, ['submitted', 'dispatched', 'completed'], item);
+      assert.ok(actions.filter(action => action === 'execution_bound').length <= 1, item);
+      assert.deepEqual(actions.filter(action => action !== 'execution_bound'),
+        ['submitted', 'dispatched', 'completed'], item);
       const runs = f.database.connection.prepare(
         'SELECT COUNT(*) AS n FROM workflow_runs WHERE work_item_id = ?').get(item) as { n: number };
       assert.equal(runs.n, 1, `exactly one run for ${item}`);

@@ -199,8 +199,11 @@ function withExternalBound(
   read: Promise<ExternalFactAnswer>, timeoutMs: number, fallbackTool: string,
 ): Promise<ExternalFactAnswer> {
   return new Promise<ExternalFactAnswer>(resolve => {
+    // The bound is deliberately NOT unref'd: it must fire while the round is in flight even when it is the
+    // only scheduled handle (a hanging external read leaves nothing else). An unref'd timer lets the event
+    // loop drain and the process exit with the read still pending — on Node 20/22 test runners that kills
+    // the whole file with `cancelledByParent` instead of recording the timeout the round exists to record.
     const timer = setTimeout(() => resolve({ facts: null, tools: [fallbackTool], timedOut: true }), timeoutMs);
-    timer.unref?.();
     read.then(
       answer => { clearTimeout(timer); resolve(answer); },
       () => { clearTimeout(timer); resolve({ facts: null, tools: [fallbackTool], timedOut: true }); },
