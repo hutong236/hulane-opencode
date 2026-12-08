@@ -675,6 +675,63 @@ CREATE TABLE work_item_workspace_events (
 CREATE INDEX ix_work_item_workspace_events_workspace ON work_item_workspace_events(workspace_id, created_at);
 `,
   },
+  {
+    version: 16,
+    name: 'cross_project_scheduler',
+    // WB-018: the cross-project scheduler's durable state layer. `scheduler_tasks` is the scheduling overlay of
+    // one execution work item — at most one row per work item (UNIQUE), never a second queue: dispatch is a
+    // decision (dependency snapshot satisfied + global quota + per-project write mutex) that binds an existing
+    // workflow run and its queue advance job inside the deciding transaction. The dependency edge set is frozen
+    // at submission (`dag_snapshot_json` + its sha256): runtime graph edits never move an already-submitted
+    // task, and a tampered or cyclic snapshot refuses dispatch with a human-readable reason instead of faking
+    // satisfaction. Eight states carry the truth; a blocked row always names its reason. Two-phase cancellation
+    // rides the job queue's own request/acknowledge semantics (`last_dispatched_at` non-null implies the bound
+    // advance job exists). Purely additive: no ALTER, no rebuild, no backfill.
+    sql: `
+CREATE TABLE scheduler_tasks (
+  id TEXT PRIMARY KEY NOT NULL,
+  work_item_id TEXT NOT NULL UNIQUE REFERENCES work_items(id) ON DELETE RESTRICT,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+  requirement_version_id TEXT NOT NULL REFERENCES requirement_versions(id) ON DELETE RESTRICT,
+  dag_snapshot_json TEXT NOT NULL CHECK(json_valid(dag_snapshot_json)),
+  dag_snapshot_sha256 TEXT NOT NULL CHECK(length(dag_snapshot_sha256) = 64),
+  workflow_run_id TEXT REFERENCES workflow_runs(id) ON DELETE RESTRICT,
+  execution_job_id TEXT REFERENCES jobs(id) ON DELETE RESTRICT,
+  priority INTEGER NOT NULL DEFAULT 0 CHECK(priority BETWEEN -100 AND 100),
+  state TEXT NOT NULL DEFAULT 'runnable' CHECK(state IN (
+    'runnable','blocked','waiting_approval','running','failed','paused','cancelled','completed')),
+  blocked_reason TEXT CHECK(blocked_reason IS NULL OR length(blocked_reason) BETWEEN 1 AND 2000),
+  attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count >= 0),
+  last_dispatched_at TEXT,
+  settled_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  CHECK(length(id) = 36),
+  -- A dispatch instant is only real when its bound execution job exists.
+  CHECK(last_dispatched_at IS NULL OR execution_job_id IS NOT NULL),
+  -- A blocked row always says why; any other state carries no stale reason.
+  CHECK((state = 'blocked') = (blocked_reason IS NOT NULL))
+);
+
+CREATE INDEX ix_scheduler_tasks_round ON scheduler_tasks(state, priority, last_dispatched_at);
+CREATE INDEX ix_scheduler_tasks_project ON scheduler_tasks(project_id, state);
+
+CREATE TABLE scheduler_task_events (
+  id TEXT PRIMARY KEY NOT NULL,
+  task_id TEXT NOT NULL REFERENCES scheduler_tasks(id) ON DELETE CASCADE,
+  actor TEXT NOT NULL CHECK(length(actor) BETWEEN 1 AND 100),
+  action TEXT NOT NULL CHECK(action IN
+    ('submitted','blocked','unblocked','dispatched','execution_bound','failed','downstream_blocked',
+     'paused','resumed','cancelled','retried','completed')),
+  reason TEXT CHECK(reason IS NULL OR length(reason) BETWEEN 1 AND 2000),
+  detail_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(detail_json)),
+  created_at TEXT NOT NULL,
+  CHECK(length(id) = 36)
+);
+
+CREATE INDEX ix_scheduler_task_events_task ON scheduler_task_events(task_id, created_at);
+`,
+  },
 ] as const;
 
 export const EXPECTED_TABLES = [
@@ -688,6 +745,7 @@ export const EXPECTED_TABLES = [
   'jobs', 'job_attempts',
   'work_item_dependencies', 'work_item_dependency_events',
   'work_item_workspaces', 'work_item_workspace_events',
+  'scheduler_tasks', 'scheduler_task_events',
 ] as const;
 
 export function verifySchema(db: Sqlite.Database): void {

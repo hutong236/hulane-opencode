@@ -8,6 +8,7 @@ import { getHealth, type ApiHealth } from './api/client';
 import { ProjectList } from './components/ProjectList';
 import { Requirements } from './components/Requirements';
 import { RunMonitorPanel } from './components/RunMonitorPanel';
+import { SchedulerPanel } from './components/SchedulerPanel';
 import { WorkflowRunsPanel } from './components/WorkflowRunsPanel';
 import { ApprovalCenterPanel } from './components/ApprovalCenterPanel';
 import { ModelCatalogPanel } from './components/ModelCatalogPanel';
@@ -108,7 +109,12 @@ function WorkbenchShell() {
           {health.status === 'error' && <Alert type="error" showIcon message="API 连接失败" className="app-alert"
             description={<div><p>{health.error}</p><Button onClick={health.retry}>重试连接</Button></div>} />}
           {section.path === '/projects' ? <ProjectList /> : section.path === '/requirements' ? <Requirements />
-            : section.path === '/runs' ? <RunMonitorPanel />
+            : section.path === '/runs' ? <Space direction="vertical" size={16} style={{ width: '100%' }}>
+              <RunMonitorPanel />
+              {/* The cross-project scheduler's panel (WB-018) lives on the same monitoring page, below the
+                run monitor — the D4 ruling keeps the navigation and the page skeleton untouched. */}
+              <SchedulerPanel />
+            </Space>
             : section.path === '/workflows' ? <WorkflowRunsPanel />
             : section.path === '/approvals' ? <ApprovalCenterPanel />
             : section.path === '/settings' ? <Space direction="vertical" size="large" style={{ width: '100%' }}>

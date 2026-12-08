@@ -51,11 +51,14 @@ export interface WorkflowAdvanceOptions {
   delegates?: Record<string, AdvanceDelegate>;
 }
 
-export function enqueueWorkflowAdvance(database: WorkbenchDatabase, runId: string, projectId: string): void {
+export function enqueueWorkflowAdvance(
+  database: WorkbenchDatabase, runId: string, projectId: string,
+): { job: JobRecord; created: boolean } {
   // Every advance is its own submission: the queue retries THIS job on failure, and the gate's release
   // enqueues the next one. Same-run advances are serialized by the per-project mutex. The run id rides the
-  // row too, so the approval reaper can find and stop the advance a gate suspension left behind.
-  database.jobs.enqueue({
+  // row too, so the approval reaper can find and stop the advance a gate suspension left behind. The created
+  // job is returned so a caller that binds it (the cross-project scheduler's dispatch) can record the id.
+  return database.jobs.enqueue({
     kind: 'workflow.advance',
     projectId,
     idempotencyKey: `wf-adv-${runId}-${randomUUID()}`,

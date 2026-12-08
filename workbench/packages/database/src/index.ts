@@ -49,6 +49,14 @@ export {
 export type {
   WorkspaceRecord, WorkspaceState, WorkspaceEventAction, WorkspaceEventRecord, WorkspaceReleaseOutcome,
 } from './workspaces.js';
+export {
+  SchedulerRepository, SchedulerStateError, SCHEDULER_TASK_STATES, SCHEDULER_TASK_ACTIONS,
+  MIN_MAX_RUNNING, snapshotOf, parseSnapshot,
+} from './scheduler.js';
+export type {
+  SchedulerTaskRecord, SchedulerTaskState, SchedulerTaskAction, SchedulerTaskEventRecord,
+  DagSnapshot, DispatchBinding, SchedulerDispatch, RoundOutcome,
+} from './scheduler.js';
 export { JobRepository, JobConflictError } from './jobs.js';
 export type { JobRecord, JobState, JobAttemptRecord } from './jobs.js';
 export { ExecutionEventRepository } from './execution-events.js';

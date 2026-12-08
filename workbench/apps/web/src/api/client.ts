@@ -2690,3 +2690,157 @@ export async function previewModelSelection(
   catch { throw new ApiError('API 返回的数据结构不正确', response.status); }
 }
 
+// ---------------------------------------------------------------------------
+// The cross-project scheduler of WB-018. The contract is intentionally strict:
+// only the states the database itself allows decode, and every event detail is
+// the API's own object — the page never invents a task, a state or a reason.
+// ---------------------------------------------------------------------------
+
+export type SchedulerTaskStateView =
+  | 'runnable' | 'blocked' | 'waiting_approval' | 'running'
+  | 'failed' | 'paused' | 'cancelled' | 'completed';
+
+export const SCHEDULER_STATE_FILTERS: readonly SchedulerTaskStateView[] = [
+  'runnable', 'blocked', 'waiting_approval', 'running', 'failed', 'paused', 'cancelled', 'completed',
+];
+
+const SCHEDULER_ACTIONS = [
+  'submitted', 'blocked', 'unblocked', 'dispatched', 'execution_bound', 'failed', 'downstream_blocked',
+  'paused', 'resumed', 'cancelled', 'retried', 'completed',
+];
+
+export interface SchedulerTaskView {
+  id: string;
+  work_item_id: string;
+  project_id: string;
+  project_slug: string;
+  project_name: string;
+  requirement_version_id: string;
+  dag_snapshot_json: string;
+  dag_snapshot_sha256: string;
+  workflow_run_id: string | null;
+  execution_job_id: string | null;
+  priority: number;
+  state: SchedulerTaskStateView;
+  blocked_reason: string | null;
+  attempt_count: number;
+  last_dispatched_at: string | null;
+  settled_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SchedulerEventView {
+  id: string;
+  task_id: string;
+  actor: string;
+  action: string;
+  reason: string | null;
+  detail: Record<string, unknown>;
+  created_at: string;
+}
+
+function decodeSchedulerTask(value: unknown): SchedulerTaskView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid scheduler task');
+  const row = value as Record<string, unknown>;
+  const idFields = ['id', 'work_item_id', 'project_id', 'project_slug', 'project_name',
+    'requirement_version_id', 'dag_snapshot_json', 'dag_snapshot_sha256', 'created_at', 'updated_at'] as const;
+  const optionalFields = ['workflow_run_id', 'execution_job_id', 'blocked_reason',
+    'last_dispatched_at', 'settled_at'] as const;
+  if (idFields.some(key => typeof row[key] !== 'string' || !(row[key] as string).trim()) ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(row.id as string) ||
+      typeof row.dag_snapshot_sha256 !== 'string' || (row.dag_snapshot_sha256 as string).length !== 64 ||
+      !Number.isSafeInteger(row.priority) || Math.abs(row.priority as number) > 100 ||
+      typeof row.attempt_count !== 'number' || (row.attempt_count as number) < 0 ||
+      !SCHEDULER_STATE_FILTERS.includes(row.state as SchedulerTaskStateView) ||
+      optionalFields.some(key => row[key] !== null && typeof row[key] !== 'string')) {
+    throw new Error('Invalid scheduler task');
+  }
+  return { ...row, state: row.state as SchedulerTaskStateView } as unknown as SchedulerTaskView;
+}
+
+export function decodeSchedulerTaskList(value: unknown): SchedulerTaskView[] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new ApiError('API 返回的数据结构不正确');
+  }
+  const data = value as Record<string, unknown>;
+  if (!Array.isArray(data.tasks)) throw new ApiError('API 返回的数据结构不正确');
+  const ids = new Set<string>();
+  return data.tasks.map(item => {
+    const task = decodeSchedulerTask(item);
+    if (ids.has(task.id)) throw new ApiError('API 返回的数据结构不正确');
+    ids.add(task.id);
+    return task;
+  });
+}
+
+function decodeSchedulerEvent(value: unknown): SchedulerEventView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid scheduler event');
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || !row.id.trim() || typeof row.task_id !== 'string' || !row.task_id.trim() ||
+      typeof row.actor !== 'string' || !row.actor.trim() ||
+      typeof row.action !== 'string' || !SCHEDULER_ACTIONS.includes(row.action) ||
+      !(row.reason === null || (typeof row.reason === 'string' && row.reason.trim())) ||
+      !(row.detail && typeof row.detail === 'object' && !Array.isArray(row.detail)) ||
+      typeof row.created_at !== 'string' || !row.created_at.trim()) {
+    throw new Error('Invalid scheduler event');
+  }
+  return row as unknown as SchedulerEventView;
+}
+
+export function decodeSchedulerTaskDetail(value: unknown): {
+  task: SchedulerTaskView; events: SchedulerEventView[];
+} {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new ApiError('API 返回的数据结构不正确');
+  }
+  const data = value as Record<string, unknown>;
+  if (!Array.isArray(data.events)) throw new ApiError('API 返回的数据结构不正确');
+  return {
+    task: decodeSchedulerTask(data.task),
+    events: data.events.map(decodeSchedulerEvent),
+  };
+}
+
+export function listSchedulerTasks(
+  filter: { state?: SchedulerTaskStateView; projectId?: string } = {}, signal?: AbortSignal,
+): Promise<SchedulerTaskView[]> {
+  const params = new URLSearchParams();
+  if (filter.state !== undefined) params.set('state', filter.state);
+  if (filter.projectId !== undefined) params.set('projectId', filter.projectId);
+  const query = params.toString();
+  return requestJson(`/api/scheduler/tasks${query === '' ? '' : `?${query}`}`, decodeSchedulerTaskList, signal);
+}
+
+export function getSchedulerTask(
+  taskId: string, signal?: AbortSignal,
+): Promise<{ task: SchedulerTaskView; events: SchedulerEventView[] }> {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(taskId)) {
+    return Promise.reject(new ApiError('调度任务 ID 无效', 400));
+  }
+  return requestJson(`/api/scheduler/tasks/${taskId}`, decodeSchedulerTaskDetail, signal);
+}
+
+/** Every action the page takes names its actor: the audit records who moved the task. */
+const WEB_ACTOR = 'web';
+
+function schedulerAction(path: string, signal?: AbortSignal): Promise<SchedulerTaskView> {
+  return postJson(path, 'POST', { actor: WEB_ACTOR }, decodeSchedulerTask, signal);
+}
+
+export function cancelSchedulerTask(taskId: string, signal?: AbortSignal): Promise<SchedulerTaskView> {
+  return schedulerAction(`/api/scheduler/tasks/${taskId}/cancel`, signal);
+}
+
+export function pauseSchedulerTask(taskId: string, signal?: AbortSignal): Promise<SchedulerTaskView> {
+  return schedulerAction(`/api/scheduler/tasks/${taskId}/pause`, signal);
+}
+
+export function resumeSchedulerTask(taskId: string, signal?: AbortSignal): Promise<SchedulerTaskView> {
+  return schedulerAction(`/api/scheduler/tasks/${taskId}/resume`, signal);
+}
+
+export function retrySchedulerTask(taskId: string, signal?: AbortSignal): Promise<SchedulerTaskView> {
+  return schedulerAction(`/api/scheduler/tasks/${taskId}/retry`, signal);
+}
+

@@ -41,14 +41,15 @@ test('a version-14 database gains the workspace tables on the next start: its ro
   // The next start of the Workbench: the constructor applies the missing migration and verifies the schema.
   const database = new WorkbenchDatabase({ dataDirectory: dir });
   try {
-    // Migration 15, exactly once, and the file's own version says 15.
+    // Migrations 15 and 16, exactly once each, and the file's own version says 16.
     const applied = database.connection.prepare(
       'SELECT version, name FROM schema_migrations ORDER BY version').all() as Array<{ version: number; name: string }>;
     assert.deepEqual(applied.map(row => [row.version, row.name]), [
       ...Array.from({ length: 14 }, (_, index) => [index + 1, BASE_MIGRATIONS[index].name]),
       [15, 'work_item_workspaces'],
+      [16, 'cross_project_scheduler'],
     ]);
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 15);
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 16);
     assert.equal(applyMigrations(database.connection), BASE_MIGRATIONS.length);
     // The scaffold rows the database already carried are byte-identical: migration 15 added tables only.
     const items = database.connection.prepare('SELECT id, status FROM work_items ORDER BY id').all() as

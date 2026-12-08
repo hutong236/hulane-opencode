@@ -52,8 +52,9 @@ test('a version-13 database gains the DAG tables on the next start: its scaffold
       ...Array.from({ length: 13 }, (_, index) => [index + 1, BASE_MIGRATIONS[index].name]),
       [14, 'cross_project_task_dag'],
       [15, 'work_item_workspaces'],
+      [16, 'cross_project_scheduler'],
     ]);
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 15);
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 16);
     assert.equal(applyMigrations(database.connection), BASE_MIGRATIONS.length);
     // The scaffold rows the database already carried are byte-identical: migration 14 added tables only.
     const items = database.connection.prepare(
