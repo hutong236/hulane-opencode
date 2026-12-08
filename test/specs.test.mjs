@@ -147,7 +147,7 @@ test("dogfood specs in this repository pass their own validator", () => {
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  assert.deepEqual(capabilities, ["hulane-execution-discipline", "hulane-release-workflow", "hulane-spec-layer", "hulane-work-item-lifecycle", "workbench-approval-center", "workbench-code-evidence", "workbench-crash-recovery", "workbench-cross-project-dag", "workbench-cross-project-scheduler", "workbench-execution-event-stream", "workbench-hulane-diagnostics", "workbench-job-queue-runtime", "workbench-opencode-executor", "workbench-requirement-subtasks", "workbench-work-item-sync", "workbench-workflow-engine", "workbench-workspace-manager"]);
+  assert.deepEqual(capabilities, ["hulane-execution-discipline", "hulane-release-workflow", "hulane-spec-layer", "hulane-work-item-lifecycle", "workbench-approval-center", "workbench-code-evidence", "workbench-crash-recovery", "workbench-cross-project-dag", "workbench-cross-project-scheduler", "workbench-execution-event-stream", "workbench-hulane-diagnostics", "workbench-integration-test-runner", "workbench-job-queue-runtime", "workbench-opencode-executor", "workbench-requirement-subtasks", "workbench-work-item-sync", "workbench-workflow-engine", "workbench-workspace-manager"]);
   const requirementCounts = {};
   for (const capability of capabilities) {
     const spec = validateSpecFile(
@@ -200,6 +200,9 @@ test("dogfood specs in this repository pass their own validator", () => {
   // REQ-19(WB-020)代码证据:新能力五个需求、九个场景(只读聚合 2/五态与不一致 2/PR 降级 2/
   //   时效缓存 1/API 契约与 Run 关联 2,按 Gate A delta 正文逐字校准)
   assert.equal(requirementCounts["workbench-code-evidence"], 5);
+  // REQ-20(WB-023)集成测试运行器:新能力四个需求、九个场景(版本化持久化 2/真实 HTTP 与按服务归属失败 5/
+  //   JUnit 与 JSON 报告 1/启动查询与并发防护 1,按 Gate A delta 正文逐字校准)
+  assert.equal(requirementCounts["workbench-integration-test-runner"], 4);
 
   // 扫描全部决策史归档 delta:新增归档自动纳入校验
   const archiveRoot = path.join(repositoryRoot, "openspec", "changes", "archive");
@@ -207,7 +210,7 @@ test("dogfood specs in this repository pass their own validator", () => {
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  assert.deepEqual(archivedIds, ["REQ-1", "REQ-11", "REQ-12", "REQ-13", "REQ-14", "REQ-15", "REQ-16", "REQ-17", "REQ-18", "REQ-19", "REQ-3", "REQ-4", "REQ-5", "REQ-6", "REQ-7", "REQ-8", "REQ-9"]);
+  assert.deepEqual(archivedIds, ["REQ-1", "REQ-11", "REQ-12", "REQ-13", "REQ-14", "REQ-15", "REQ-16", "REQ-17", "REQ-18", "REQ-19", "REQ-20", "REQ-3", "REQ-4", "REQ-5", "REQ-6", "REQ-7", "REQ-8", "REQ-9"]);
   // REQ-7 的 delta 是首个 MODIFIED 归档:两个能力各一个 MODIFIED 组;
   // REQ-11 的 delta:新能力四个 ADDED + 两个能力各展期一个 MODIFIED 条目;
   // REQ-1 的 delta 是追溯性补规格:两个 workbench 能力合并为一个 ADDED 组;
@@ -226,7 +229,7 @@ test("dogfood specs in this repository pass their own validator", () => {
   //   见其 decisions.md D1)
   // REQ-17 的 delta:WB-018 跨项目调度,一个 ADDED 组(9 需求)+ 一个 MODIFIED 组(dag 1 需求)
   //   (工单 REQ-16 与目录号解耦:既有 REQ-16 被 WB-017 占用,落位 archive max+1=17,见其 decisions.md D6)
-  const expectedGroups = { "REQ-1": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-12": ["ADDED"], "REQ-13": ["ADDED"], "REQ-14": ["ADDED", "MODIFIED"], "REQ-15": ["ADDED"], "REQ-16": ["ADDED", "MODIFIED"], "REQ-17": ["ADDED", "MODIFIED"], "REQ-18": ["ADDED", "MODIFIED"], "REQ-19": ["ADDED"], "REQ-3": ["ADDED"], "REQ-4": ["ADDED"], "REQ-5": ["ADDED"], "REQ-6": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-8": ["ADDED", "MODIFIED"], "REQ-9": ["ADDED"] };
+  const expectedGroups = { "REQ-1": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-12": ["ADDED"], "REQ-13": ["ADDED"], "REQ-14": ["ADDED", "MODIFIED"], "REQ-15": ["ADDED"], "REQ-16": ["ADDED", "MODIFIED"], "REQ-17": ["ADDED", "MODIFIED"], "REQ-18": ["ADDED", "MODIFIED"], "REQ-19": ["ADDED"], "REQ-20": ["ADDED"], "REQ-3": ["ADDED"], "REQ-4": ["ADDED"], "REQ-5": ["ADDED"], "REQ-6": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-8": ["ADDED", "MODIFIED"], "REQ-9": ["ADDED"] };
   for (const id of archivedIds) {
     const delta = validateSpecFile(
       `openspec/changes/archive/${id}/${DELTA_SPEC_FILE}`,
@@ -415,5 +418,19 @@ test("dogfood specs in this repository pass their own validator", () => {
     "PR 证据通道 fail-closed 降级",
     "证据时效与缓存失效",
     "证据 API 契约与 Run 关联",
+  ]);
+  // REQ-20 的 delta:WB-023 集成测试运行器,一个 ADDED 组(4 需求、场景共九个 2+5+1+1)
+  //   (工单 REQ-20 与归档目录号恰同属巧合——实查 archive max=REQ-19,落位 max+1=REQ-20,
+  //   工单号与归档号解耦的既有规则照旧,见其 decisions.md D5b)
+  const req20 = validateSpecFile(
+    `openspec/changes/archive/REQ-20/${DELTA_SPEC_FILE}`,
+    fs.readFileSync(path.join(archiveRoot, "REQ-20", DELTA_SPEC_FILE), "utf8"),
+  );
+  assert.deepEqual(req20.groups.flatMap((group) => group.group), ["ADDED"]);
+  assert.deepEqual(req20.groups[0].requirements, [
+    "集成测试运行器 SHALL 版本化持久化套件定义与运行结果",
+    "集成测试运行器 SHALL 以真实 HTTP 验证 REQ-001 跨服务链路并按服务归属失败",
+    "集成测试运行 SHALL 生成 JUnit 与 JSON 报告并可经 API 获取",
+    "集成测试运行 API SHALL 支持启动、查询与并发防护",
   ]);
 });
