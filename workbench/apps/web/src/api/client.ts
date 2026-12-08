@@ -3066,3 +3066,321 @@ export async function resumeRecoveredRun(
     return { runId: row.run_id, status: row.status, applied: row.applied as string[] };
   }, signal);
 }
+
+/* -------------------------- WB-020 code evidence --------------------------- */
+
+/**
+ * The read-only code evidence of WB-020: per work item the worktree's real Git facts and the ticket's PR
+ * facts. The contract is strict like every other one — an answer that does not prove its shape is refused
+ * before anything renders, and a PR answer that says "unknown" is never turned into "no PR" here.
+ */
+
+export type EvidenceDeliveryStatus =
+  | 'unprepared' | 'unavailable' | 'uncommitted' | 'committed' | 'pushed' | 'pr_opened' | 'pr_merged';
+export type EvidencePrChannel = 'linked' | 'none' | 'unknown';
+export type EvidenceWorkspaceState = 'preparing' | 'ready' | 'in_use' | 'needs_attention' | 'removed';
+
+export const EVIDENCE_DELIVERY_STATUSES: readonly EvidenceDeliveryStatus[] =
+  ['unprepared', 'unavailable', 'uncommitted', 'committed', 'pushed', 'pr_opened', 'pr_merged'];
+export const EVIDENCE_PR_CHANNELS: readonly EvidencePrChannel[] = ['linked', 'none', 'unknown'];
+export const EVIDENCE_WORKSPACE_STATES: readonly EvidenceWorkspaceState[] =
+  ['preparing', 'ready', 'in_use', 'needs_attention', 'removed'];
+export const EVIDENCE_INCONSISTENCY_KINDS: readonly string[] = ['head_mismatch', 'base_rebased'];
+
+export interface EvidenceInconsistencyView {
+  kind: 'head_mismatch' | 'base_rebased';
+  recorded_head_sha: string | null;
+  actual_head_sha: string | null;
+  base_sha: string | null;
+}
+export interface EvidenceFileChangeView {
+  path: string;
+  added: number;
+  deleted: number;
+  binary: boolean;
+}
+export interface EvidenceCommitView {
+  sha: string;
+  short_sha: string;
+  subject: string;
+  author_name: string;
+  committed_at: string;
+}
+export interface EvidenceDiffSummaryView {
+  files_changed: number;
+  insertions: number;
+  deletions: number;
+  fresh_at: string;
+}
+export interface GitWorktreeEvidenceView {
+  worktree_path: string;
+  branch: string | null;
+  base_sha: string | null;
+  actual_head_sha: string | null;
+  dirty: boolean;
+  upstream_branch: string | null;
+  upstream_tip_sha: string | null;
+  base_in_history: boolean | null;
+  remote_url: string | null;
+  diff: EvidenceDiffSummaryView | null;
+  file_changes: EvidenceFileChangeView[];
+  commits: EvidenceCommitView[];
+  fresh_at: Record<string, string>;
+  collected_at: string;
+}
+export interface EvidencePrView {
+  channel: EvidencePrChannel;
+  pr_number: number | null;
+  pr_url: string | null;
+  merged_sha: string | null;
+  merged: boolean;
+  item_status: string | null;
+  checks: string | null;
+  reason: string | null;
+  fresh_at: string | null;
+}
+export interface EvidenceRunView {
+  run_id: string;
+  status: string;
+  created_at: string;
+  events_path: string;
+}
+export interface EvidenceWorkItemRowView {
+  work_item_id: string;
+  project_id: string;
+  project_slug: string;
+  project_name: string;
+  title: string;
+  workspace_id: string | null;
+  workspace_state: EvidenceWorkspaceState | null;
+  delivery_status: EvidenceDeliveryStatus;
+  ci_failed: boolean;
+  recorded_head_sha: string | null;
+  inconsistencies: EvidenceInconsistencyView[];
+  evidence: GitWorktreeEvidenceView | null;
+  evidence_error: string | null;
+  pr: EvidencePrView;
+  runs: EvidenceRunView[];
+}
+export interface EvidenceAnswerView {
+  collected_at: string;
+  work_item: EvidenceWorkItemRowView | null;
+  work_items: EvidenceWorkItemRowView[];
+}
+
+const SHA40 = /^[0-9a-f]{40}$/i;
+const evidenceMalformed = (): ApiError => new ApiError('API 返回的数据结构不正确');
+
+function decodeFreshAt(value: unknown): Record<string, string> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw evidenceMalformed();
+  const stamps: Record<string, string> = {};
+  for (const [key, stamp] of Object.entries(value)) {
+    if (typeof stamp !== 'string' || !stamp.trim()) throw evidenceMalformed();
+    stamps[key] = stamp;
+  }
+  return stamps;
+}
+
+function decodeEvidenceDiff(value: unknown): EvidenceDiffSummaryView | null {
+  if (value === null) return null;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw evidenceMalformed();
+  const row = value as Record<string, unknown>;
+  for (const field of ['files_changed', 'insertions', 'deletions'] as const) {
+    if (!Number.isSafeInteger(row[field]) || (row[field] as number) < 0) throw evidenceMalformed();
+  }
+  if (typeof row.fresh_at !== 'string' || !row.fresh_at.trim()) throw evidenceMalformed();
+  return {
+    files_changed: row.files_changed as number, insertions: row.insertions as number,
+    deletions: row.deletions as number, fresh_at: row.fresh_at,
+  };
+}
+
+function decodeEvidencePr(value: unknown): EvidencePrView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw evidenceMalformed();
+  const row = value as Record<string, unknown>;
+  if (!EVIDENCE_PR_CHANNELS.includes(row.channel as EvidencePrChannel)) throw evidenceMalformed();
+  if (!(row.pr_number === null || (Number.isSafeInteger(row.pr_number) && (row.pr_number as number) >= 1)) ||
+      !(row.pr_url === null || (typeof row.pr_url === 'string' && row.pr_url.trim())) ||
+      !(row.merged_sha === null || (typeof row.merged_sha === 'string' && row.merged_sha.trim())) ||
+      typeof row.merged !== 'boolean' ||
+      !(row.item_status === null || (typeof row.item_status === 'string' && row.item_status.trim())) ||
+      !(row.checks === null || (typeof row.checks === 'string' && row.checks.trim())) ||
+      !(row.reason === null || (typeof row.reason === 'string' && row.reason.trim())) ||
+      !(row.fresh_at === null || (typeof row.fresh_at === 'string' && row.fresh_at.trim()))) {
+    throw evidenceMalformed();
+  }
+  return {
+    channel: row.channel as EvidencePrChannel, pr_number: row.pr_number as number | null,
+    pr_url: row.pr_url as string | null, merged_sha: row.merged_sha as string | null,
+    merged: row.merged as boolean, item_status: row.item_status as string | null,
+    checks: row.checks as string | null, reason: row.reason as string | null,
+    fresh_at: row.fresh_at as string | null,
+  };
+}
+
+function decodeEvidenceRow(value: unknown): EvidenceWorkItemRowView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw evidenceMalformed();
+  const row = value as Record<string, unknown>;
+  for (const field of ['work_item_id', 'project_id'] as const) {
+    if (typeof row[field] !== 'string' || !UUID_SHAPE.test(row[field] as string)) throw evidenceMalformed();
+  }
+  for (const field of ['project_slug', 'project_name', 'title'] as const) {
+    if (typeof row[field] !== 'string') throw evidenceMalformed();
+  }
+  if (!(row.workspace_id === null || (typeof row.workspace_id === 'string' && UUID_SHAPE.test(row.workspace_id)))) {
+    throw evidenceMalformed();
+  }
+  if (!(row.workspace_state === null ||
+      EVIDENCE_WORKSPACE_STATES.includes(row.workspace_state as EvidenceWorkspaceState))) {
+    throw evidenceMalformed();
+  }
+  if (!EVIDENCE_DELIVERY_STATUSES.includes(row.delivery_status as EvidenceDeliveryStatus)) {
+    throw evidenceMalformed();
+  }
+  if (typeof row.ci_failed !== 'boolean') throw evidenceMalformed();
+  if (!(row.recorded_head_sha === null ||
+      (typeof row.recorded_head_sha === 'string' && SHA40.test(row.recorded_head_sha)))) {
+    throw evidenceMalformed();
+  }
+  if (!Array.isArray(row.inconsistencies)) throw evidenceMalformed();
+  const inconsistencies = row.inconsistencies.map((entry: unknown) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw evidenceMalformed();
+    const item = entry as Record<string, unknown>;
+    if (!EVIDENCE_INCONSISTENCY_KINDS.includes(item.kind as string) ||
+        !(item.recorded_head_sha === null ||
+          (typeof item.recorded_head_sha === 'string' && SHA40.test(item.recorded_head_sha))) ||
+        !(item.actual_head_sha === null ||
+          (typeof item.actual_head_sha === 'string' && SHA40.test(item.actual_head_sha))) ||
+        !(item.base_sha === null || (typeof item.base_sha === 'string' && SHA40.test(item.base_sha)))) {
+      throw evidenceMalformed();
+    }
+    return {
+      kind: item.kind as EvidenceInconsistencyView['kind'],
+      recorded_head_sha: item.recorded_head_sha as string | null,
+      actual_head_sha: item.actual_head_sha as string | null,
+      base_sha: item.base_sha as string | null,
+    };
+  });
+  let evidence: GitWorktreeEvidenceView | null = null;
+  if (row.evidence !== null) {
+    const raw = row.evidence;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw evidenceMalformed();
+    const item = raw as Record<string, unknown>;
+    if (typeof item.worktree_path !== 'string' || !item.worktree_path.startsWith('/') ||
+        !(item.branch === null || (typeof item.branch === 'string' && item.branch.trim())) ||
+        !(item.base_sha === null || (typeof item.base_sha === 'string' && SHA40.test(item.base_sha))) ||
+        !(item.actual_head_sha === null ||
+          (typeof item.actual_head_sha === 'string' && SHA40.test(item.actual_head_sha))) ||
+        typeof item.dirty !== 'boolean' ||
+        !(item.upstream_branch === null ||
+          (typeof item.upstream_branch === 'string' && item.upstream_branch.trim())) ||
+        !(item.upstream_tip_sha === null ||
+          (typeof item.upstream_tip_sha === 'string' && SHA40.test(item.upstream_tip_sha))) ||
+        !(item.base_in_history === null || typeof item.base_in_history === 'boolean') ||
+        !(item.remote_url === null || (typeof item.remote_url === 'string' && item.remote_url.trim())) ||
+        typeof item.collected_at !== 'string' || !item.collected_at.trim()) {
+      throw evidenceMalformed();
+    }
+    if (!Array.isArray(item.file_changes)) throw evidenceMalformed();
+    const fileChanges = item.file_changes.map((change: unknown) => {
+      if (!change || typeof change !== 'object' || Array.isArray(change)) throw evidenceMalformed();
+      const changeRow = change as Record<string, unknown>;
+      if (typeof changeRow.path !== 'string' || !changeRow.path ||
+          !Number.isSafeInteger(changeRow.added) || (changeRow.added as number) < 0 ||
+          !Number.isSafeInteger(changeRow.deleted) || (changeRow.deleted as number) < 0 ||
+          typeof changeRow.binary !== 'boolean') {
+        throw evidenceMalformed();
+      }
+      return {
+        path: changeRow.path, added: changeRow.added as number,
+        deleted: changeRow.deleted as number, binary: changeRow.binary as boolean,
+      };
+    });
+    if (!Array.isArray(item.commits)) throw evidenceMalformed();
+    const commits = item.commits.map((commit: unknown) => {
+      if (!commit || typeof commit !== 'object' || Array.isArray(commit)) throw evidenceMalformed();
+      const commitRow = commit as Record<string, unknown>;
+      if (typeof commitRow.sha !== 'string' || !SHA40.test(commitRow.sha) ||
+          typeof commitRow.short_sha !== 'string' || typeof commitRow.subject !== 'string' ||
+          typeof commitRow.author_name !== 'string' ||
+          typeof commitRow.committed_at !== 'string' || !commitRow.committed_at.trim()) {
+        throw evidenceMalformed();
+      }
+      return commitRow as unknown as EvidenceCommitView;
+    });
+    evidence = {
+      worktree_path: item.worktree_path, branch: item.branch as string | null,
+      base_sha: item.base_sha as string | null, actual_head_sha: item.actual_head_sha as string | null,
+      dirty: item.dirty as boolean, upstream_branch: item.upstream_branch as string | null,
+      upstream_tip_sha: item.upstream_tip_sha as string | null,
+      base_in_history: item.base_in_history as boolean | null,
+      remote_url: item.remote_url as string | null,
+      diff: decodeEvidenceDiff(item.diff), file_changes: fileChanges, commits,
+      fresh_at: decodeFreshAt(item.fresh_at), collected_at: item.collected_at,
+    };
+  }
+  if (!Array.isArray(row.runs)) throw evidenceMalformed();
+  const runs = row.runs.map((run: unknown) => {
+    if (!run || typeof run !== 'object' || Array.isArray(run)) throw evidenceMalformed();
+    const runRow = run as Record<string, unknown>;
+    if (typeof runRow.run_id !== 'string' || !UUID_SHAPE.test(runRow.run_id) ||
+        typeof runRow.status !== 'string' || !runRow.status ||
+        typeof runRow.created_at !== 'string' || !runRow.created_at.trim() ||
+        typeof runRow.events_path !== 'string' || !runRow.events_path.startsWith('/api/runs/')) {
+      throw evidenceMalformed();
+    }
+    return runRow as unknown as EvidenceRunView;
+  });
+  if (!(row.evidence_error === null ||
+      (typeof row.evidence_error === 'string' && row.evidence_error.trim()))) {
+    throw evidenceMalformed();
+  }
+  return {
+    work_item_id: row.work_item_id as string, project_id: row.project_id as string,
+    project_slug: row.project_slug as string, project_name: row.project_name as string,
+    title: row.title as string, workspace_id: row.workspace_id as string | null,
+    workspace_state: row.workspace_state as EvidenceWorkspaceState | null,
+    delivery_status: row.delivery_status as EvidenceDeliveryStatus,
+    ci_failed: row.ci_failed as boolean, recorded_head_sha: row.recorded_head_sha as string | null,
+    inconsistencies, evidence,
+    evidence_error: row.evidence_error as string | null,
+    pr: decodeEvidencePr(row.pr), runs,
+  };
+}
+
+export function decodeEvidenceAnswer(value: unknown): EvidenceAnswerView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw evidenceMalformed();
+  const row = value as Record<string, unknown>;
+  if (typeof row.collected_at !== 'string' || !row.collected_at.trim()) throw evidenceMalformed();
+  if (row.work_item !== undefined) {
+    return { collected_at: row.collected_at, work_item: decodeEvidenceRow(row.work_item), work_items: [] };
+  }
+  if (!Array.isArray(row.work_items)) throw evidenceMalformed();
+  const ids = new Set<string>();
+  const rows = row.work_items.map((item: unknown) => {
+    const decoded = decodeEvidenceRow(item);
+    if (ids.has(decoded.work_item_id)) throw evidenceMalformed();
+    ids.add(decoded.work_item_id);
+    return decoded;
+  });
+  return { collected_at: row.collected_at, work_item: null, work_items: rows };
+}
+
+/** One work item's evidence. A malformed identifier never leaves the page. */
+export async function getWorkItemEvidence(workItemId: string, signal?: AbortSignal): Promise<EvidenceAnswerView> {
+  if (!UUID_SHAPE.test(workItemId)) throw new ApiError('工作项 ID 无效', 400);
+  return requestJson(`/api/evidence/work-items/${workItemId}`, decodeEvidenceAnswer, signal);
+}
+
+/** A requirement's evidence across its work items, optionally narrowed to one project. */
+export async function getRequirementEvidence(
+  requirementId: string, options: { projectId?: string } = {}, signal?: AbortSignal,
+): Promise<EvidenceAnswerView> {
+  if (!UUID_SHAPE.test(requirementId)) throw new ApiError('需求 ID 无效', 400);
+  let path = `/api/evidence/requirements/${requirementId}`;
+  if (options.projectId !== undefined) {
+    if (!UUID_SHAPE.test(options.projectId)) throw new ApiError('项目 ID 无效', 400);
+    path += `?projectId=${options.projectId}`;
+  }
+  return requestJson(path, decodeEvidenceAnswer, signal);
+}
