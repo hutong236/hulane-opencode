@@ -33,6 +33,7 @@ test('every shipped migration keeps its published checksum', () => {
     [16, 'cross_project_scheduler', '8f5ab303b8dceeca13ea1f7af3eb680c1f15518f1662e40ecef7224677a00889'],
     [17, 'crash_recovery', '6a305509cf4ca0064854d64f6e71d296ef683f510e737aeccf55ecd153047069'],
     [18, 'test_runs', '877878c8c07444e2bdc1267d3fe59afb2323a11e618915add5b0ac89da28f797'],
+    [19, 'requirement_acceptance', '09b64ad78b71bb3f16a1eabddb9d19dada919c0200015ba29e048038037e43b4'],
   ]);
 });
 
