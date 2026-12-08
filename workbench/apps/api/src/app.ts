@@ -18,6 +18,7 @@ import { registerWorkspaceRoutes } from './workspaces.js';
 import { registerSchedulerRoutes } from './scheduler.js';
 import { registerRecoveryRoutes } from './recovery.js';
 import { EvidenceService, registerEvidenceRoutes, type EvidenceOptions } from './evidence.js';
+import { AcceptanceService, registerAcceptanceRoutes, type AcceptanceOptions } from './acceptance.js';
 import { EnvironmentManager, registerEnvironmentRoutes, type EnvironmentOptions } from './environments.js';
 import { registerModelCatalogRoutes, type ModelCatalogOptions } from './model-catalog.js';
 import { registerTestRunRoutes, type IntegrationTestOptions } from './test-runs.js';
@@ -32,6 +33,7 @@ export function buildApp(options: {
   modelCatalog?: ModelCatalogOptions;
   environments?: EnvironmentOptions;
   evidence?: EvidenceOptions;
+  acceptance?: AcceptanceOptions;
   integrationTests?: IntegrationTestOptions;
 } = {}) {
   // A session's event stream is a connection the application's own lifecycle does not track, so ending the
@@ -186,6 +188,11 @@ export function buildApp(options: {
   registerRecoveryRoutes(app, database);
   // The read-only code evidence of WB-020, after the workspaces whose rows it reads and the runs it links to.
   registerEvidenceRoutes(app, database, evidence);
+  // The requirement-level acceptance domain of WB-024: it reuses the evidence service's own read-only client
+  // pool (one close lifecycle), collects outside every transaction and re-verifies the hard invariants
+  // inside the decision's own one — its writes stop at its three acceptance tables.
+  registerAcceptanceRoutes(app, database,
+    new AcceptanceService(database, evidence, options.acceptance));
   // The cross-service integration test runner of WB-023: its runs start, list and report here.
   registerTestRunRoutes(app, database, options.integrationTests);
   registerWorkItemRoutes(app, database, hulane);
