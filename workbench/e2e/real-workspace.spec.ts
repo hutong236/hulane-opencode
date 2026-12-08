@@ -233,12 +233,12 @@ test('a run prepares its workspace through Hulane and its code step executes ins
   // The project's own checkout stands untouched: main, clean (the control directory is ignored).
   expect(git(p.root, 'branch', '--show-current')).toBe('main');
   expect(git(p.root, 'status', '--porcelain')).toBe('');
-  // The database reached migration 16 on this real stack (16 = WB-018 跨项目调度,纯增量随本启动落位).
+  // The database reached migration 17 on this real stack (17 = WB-019 崩溃恢复,纯增量随本启动落位).
   const { default: Sqlite } = await import('better-sqlite3');
   const db = new (Sqlite as any)(join(dataDirectory!, 'workbench.sqlite'));
   const version = Number(db.pragma('user_version', { simple: true }));
   db.close();
-  expect(version).toBe(16);
+  expect(version).toBe(17);
 });
 
 test('a bound opencode.run job runs its session in the worktree and records it into the mapping', async () => {

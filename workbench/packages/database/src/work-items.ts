@@ -262,6 +262,61 @@ export class WorkItemRepository {
   }
 
   /**
+   * The crash-recovery repair of one lost flush record (WB-019 AC3): the read-only verification has already
+   * proved the remote Issue exists (a `hulane_status` answer naming this ticket's bound issue fields), so only
+   * the local mirror catches up — pending_local → synced, the ref gains the issue and the external revision,
+   * and the audit event lands in the same transaction. Nothing is created here: this replays exactly the
+   * bookkeeping write the crash lost, never a flush. The CAS on the link's own revision makes a concurrent
+   * writer a conflict, never a blind overwrite.
+   */
+  repairFlushMirror(
+    workItemId: string, expectedRevision: number,
+    input: { githubIssueUrl: string; githubIssueNumber: number; externalStatus?: string;
+      externalRevision: number; actor: string },
+  ): WorkItemWithRef {
+    if (typeof input.actor !== 'string' || !input.actor.trim() || input.actor.length > 100) {
+      throw new Error('Invalid actor');
+    }
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) {
+      throw new Error('expectedRevision must be a positive integer');
+    }
+    if (!Number.isSafeInteger(input.githubIssueNumber) || input.githubIssueNumber < 1) {
+      throw new Error('A GitHub issue number is a positive integer');
+    }
+    if (typeof input.githubIssueUrl !== 'string' || !input.githubIssueUrl.startsWith('https://github.com/') ||
+        input.githubIssueUrl.length > 300) {
+      throw new Error('A GitHub issue url is an https://github.com/ url of at most 300 characters');
+    }
+    if (!Number.isSafeInteger(input.externalRevision) || input.externalRevision < 0) {
+      throw new Error('The external revision is a non-negative integer');
+    }
+    const now = new Date().toISOString();
+    const changed = this.db.transaction((): boolean => {
+      const result = this.db.prepare(`
+        UPDATE requirement_work_item_links SET status = 'synced', revision = revision + 1, updated_at = ?
+        WHERE id = ? AND revision = ? AND status = 'pending_local'
+      `).run(now, workItemId, expectedRevision);
+      if (result.changes !== 1) return false;
+      this.db.prepare(`
+        UPDATE external_work_item_refs SET
+          github_issue_url = ?, github_issue_number = ?, issue_pending = 0, external_status = ?,
+          external_revision = ?, last_synced_at = ?, updated_at = ?
+        WHERE work_item_id = ?
+      `).run(input.githubIssueUrl, input.githubIssueNumber, input.externalStatus ?? '',
+        input.externalRevision, now, now, workItemId);
+      this.db.prepare(`
+        INSERT INTO requirement_link_events(id, work_item_id, actor, action, detail_json, created_at)
+        VALUES (?, ?, ?, 'flush_synced', ?, ?)
+      `).run(randomUUID(), workItemId, input.actor,
+        JSON.stringify({ issue: input.githubIssueNumber, external_revision: input.externalRevision,
+          recovered_by: input.actor }), now);
+      return true;
+    }).immediate();
+    if (!changed) throw new WorkItemConflictError();
+    return this.find(workItemId)!;
+  }
+
+  /**
    * A read-only verification against the external side. When the external revision moved since the last read, the
    * link becomes a conflict and stays one until a person resolves it — the mirror never claims success on its own.
    */

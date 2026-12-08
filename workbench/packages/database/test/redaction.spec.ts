@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { redactPayload, TRUNCATION_MARKER } from '../src/redaction.ts';
+import { redactPayload, redactText, TRUNCATION_MARKER } from '../src/redaction.ts';
 
 test('the denylist redacts nested keys in every spelling, and keeps numbers and booleans', () => {
   const redacted = redactPayload({
@@ -68,4 +68,28 @@ test('a payload past 16 KiB becomes a valid-JSON stub that keeps the truncation 
 test('plain values are returned as given; nothing leaks into a wrong shape', () => {
   assert.deepEqual(redactPayload({}), {});
   assert.deepEqual(redactPayload({ name: 'job', attempt: 2, ok: false }), { name: 'job', attempt: 2, ok: false });
+});
+
+test('redactText replaces local paths with [local-path] and caps the survivor — URLs and plain words survive', () => {
+  // Absolute POSIX paths (the stderr shape a crashed tool leaves) go wholesale.
+  assert.equal(redactText("ENOENT: no such file, open '/tmp/hulane-secret-xyz/repo/build.log'"),
+    "ENOENT: no such file, open '[local-path]'");
+  assert.equal(redactText('spawn /Users/alice/machines/node ENOENT'), 'spawn [local-path] ENOENT');
+  assert.equal(redactText('at /var/folders/xy/node_modules/index.js:1:2'), 'at [local-path]:1:2');
+  assert.equal(redactText('cwd=/tmp/private-worktree OK'), 'cwd=[local-path] OK');
+  // Home-relative and Windows drive paths too.
+  assert.equal(redactText('~/worktrees/REQ-17/src/index.ts missing'), '[local-path] missing');
+  assert.equal(redactText('C:\\Users\\alice\\repo\\file.log locked'), '[local-path] locked');
+  assert.equal(redactText(String.raw`\\server\share\dir\nope`), '[local-path]');
+  // A https URL is not machine identity: its path segments never match the boundary.
+  const url = 'flush failed: https://github.com/example/repo/issues/55 unreachable';
+  assert.equal(redactText(url), url);
+  // Ordinary words, flags and relative fragments stay as they were.
+  assert.equal(redactText('node --version exit 0 in src/index.ts'), 'node --version exit 0 in src/index.ts');
+  // The survivor is capped after redaction, so a path at the cut cannot sneak through.
+  const long = `boom ${'/tmp/one/two/three/four/'.repeat(40)}end`;
+  const capped = redactText(long, 120);
+  assert.equal(capped.length, 120 + TRUNCATION_MARKER.length);
+  assert.ok(capped.endsWith(TRUNCATION_MARKER));
+  assert.ok(!capped.includes('/tmp/one/two/three/four/end'));
 });

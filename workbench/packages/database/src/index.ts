@@ -57,13 +57,21 @@ export type {
   SchedulerTaskRecord, SchedulerTaskState, SchedulerTaskAction, SchedulerTaskEventRecord,
   DagSnapshot, DispatchBinding, SchedulerDispatch, RoundOutcome,
 } from './scheduler.js';
+export {
+  RecoveryRepository, RecoveryConflictError, classifyCrashResidue,
+  RECOVERY_SCOPES, RECOVERY_CLASSIFICATIONS, RECOVERY_STATUSES, RECOVERY_RESOLUTIONS,
+} from './recovery.js';
+export type {
+  RecoveryScope, RecoveryClassification, RecoveryStatus, RecoveryResolution,
+  RecoveryOperationRecord, RecoveryHistoryEntry, CreateFindingInput, CrashResidues,
+} from './recovery.js';
 export { JobRepository, JobConflictError } from './jobs.js';
 export type { JobRecord, JobState, JobAttemptRecord } from './jobs.js';
 export { ExecutionEventRepository } from './execution-events.js';
 export type {
   ExecutionEventEnvelope, AppendRunEventInput, AppendJobEventInput,
 } from './execution-events.js';
-export { redactPayload, TRUNCATION_MARKER } from './redaction.js';
+export { redactPayload, redactText, TRUNCATION_MARKER, REDACTED_PATH } from './redaction.js';
 export type { RedactOptions } from './redaction.js';
 export {
   WorkflowRepository, WorkflowDefinitionInvalidError, WorkflowStepConflictError, ApprovalScopeDriftError,

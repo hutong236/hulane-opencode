@@ -86,3 +86,35 @@ export function redactPayload(payload: Record<string, unknown>, options: RedactO
     preview: `${text.slice(0, PREVIEW_CHARS)}${TRUNCATION_MARKER}`,
   };
 }
+
+/** The placeholder a redacted local path leaves behind (WB-019: the audit never carries a local path). */
+export const REDACTED_PATH = '[local-path]';
+
+/**
+ * Free-form error text (a job's stderr, a tool's failure line) is not a payload of known keys, so the
+ * denylist above cannot see inside it. Local machine identity lives in absolute paths — POSIX (two or more
+ * segments), home (`~/…`) and Windows drive paths — and those are replaced wholesale with `[local-path]`;
+ * a `https://…` URL survives (its path segments are preceded by `/` or word characters, never a boundary),
+ * and relative fragments without a machine root are left alone. The survivor is capped like every other
+ * audit field.
+ */
+const LOCAL_PATH_PATTERN = new RegExp(
+  [
+    // POSIX absolute path: leading slash, at least two segments, stops at whitespace/quote/colon.
+    '(?<![\\w:/\\\\@.-])\\/(?:[\\w@.-]+\\/)+[\\w@.-]+',
+    '|',
+    // Windows drive path: C:\\dir\\name (trailing segment optional when the text ends on a separator);
+    // UNC share: \\\\server\\share\\dir\\name (every continuing segment rides along).
+    '(?<![\\w:])(?:[A-Za-z]:\\\\(?:[\\w@.-]+\\\\)+[\\w@.-]*|\\\\\\\\[\\w@.-]+(?:\\\\[\\w@.-]+)+)',
+    '|',
+    // Home-relative path: ~/dir/name.
+    '(?<![\\w:/.@-])~\\/(?:[\\w@.-]+\\/)+[\\w@.-]+',
+  ].join(''),
+  'g',
+);
+
+/** Redacts local paths out of one free-form text and caps its length (the job error's audit shape). */
+export function redactText(text: string, maxChars = 400): string {
+  const redacted = text.replace(LOCAL_PATH_PATTERN, REDACTED_PATH);
+  return redacted.length > maxChars ? `${redacted.slice(0, maxChars)}${TRUNCATION_MARKER}` : redacted;
+}

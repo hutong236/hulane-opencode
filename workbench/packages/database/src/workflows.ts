@@ -308,7 +308,8 @@ export class WorkflowRepository {
     const step = this.step(runId, stepKey);
     if (step.status !== 'pending') throw new WorkflowStepConflictError('Only a pending step can start');
     const run = this.findRun(runId)!;
-    if (['succeeded', 'failed', 'cancelled'].includes(run.status)) {
+    if (['succeeded', 'failed', 'cancelled', 'needs_attention'].includes(run.status)) {
+      // needs_attention is the recovery channel's park: no step starts in a parked run (WB-019).
       throw new WorkflowStepConflictError(`The run is ${run.status}; no step starts in it`);
     }
     const ready = this.readySteps(runId);
@@ -665,17 +666,97 @@ export class WorkflowRepository {
     return this.step(runId, stepKey);
   }
 
-  /** A run succeeded when every step is succeeded or skipped. */
+  /**
+   * A run succeeded when every step is succeeded or skipped — and the run itself is still live. The status
+   * guard is the park×advance race's answer (WB-019): an in-flight advance can settle the last running step
+   * after the recovery channel parked the run, but a parked (or failed/cancelled/waiting_approval) run is
+   * never flipped to succeeded from here — the park stands until a person disposes of it, and only the
+   * recovery resume (which settles a fully-settled run in the same transaction) ends a parked run.
+   */
   private settleRunIfComplete(runId: string, now: string): void {
     const open = this.db.prepare(`
       SELECT COUNT(*) AS n FROM workflow_steps WHERE run_id = ? AND status NOT IN ('succeeded','skipped')
     `).get(runId) as { n: number };
-    if (open.n === 0) {
-      this.db.prepare(`
-        UPDATE workflow_runs SET status = 'succeeded', finished_at = ? WHERE id = ?
-      `).run(now, runId);
-      this.appendEvent(runId, null, 'engine', 'run_succeeded', {}, now);
-    }
+    if (open.n !== 0) return;
+    const settled = this.db.prepare(`
+      UPDATE workflow_runs SET status = 'succeeded', finished_at = ?
+      WHERE id = ? AND status IN ('pending','running')
+    `).run(now, runId).changes === 1;
+    if (settled) this.appendEvent(runId, null, 'engine', 'run_succeeded', {}, now);
+  }
+
+  /**
+   * The recovery channel's park (WB-019): a running run whose danger finding exists moves to
+   * `needs_attention` with the audit event carrying the finding's id. Only a running run parks — a parked
+   * run replays untouched, anything else is a conflict — and the guard reads the open finding inside the same
+   * transaction, so a finding closed a moment earlier cannot park a run on its way out. A run at
+   * needs_attention makes the next advance a no-op success (the engine reads it below), and the recovery
+   * worker two-phase-cancels the advance jobs still in flight for it.
+   */
+  parkRunForRecovery(runId: string, findingId: string, actor: string): WorkflowRunRecord {
+    if (typeof actor !== 'string' || !actor.trim() || actor.length > 100) throw new Error('Invalid actor');
+    if (typeof findingId !== 'string' || !findingId.trim()) throw new Error('A finding id is required');
+    const now = new Date().toISOString();
+    const changed = this.db.transaction((): boolean => {
+      const run = this.db.prepare('SELECT status FROM workflow_runs WHERE id = ?').get(runId) as
+        { status: string } | undefined;
+      if (run === undefined) throw new Error('Workflow run not found');
+      if (run.status === 'needs_attention') return false; // already parked: a replay, not a second park
+      if (run.status !== 'running') {
+        throw new WorkflowStepConflictError(`只有 running 的运行可停入 needs_attention（当前 ${run.status}）`);
+      }
+      const openFinding = this.db.prepare(`
+        SELECT 1 FROM recovery_operations WHERE status = 'open' AND run_id = ? LIMIT 1
+      `).get(runId);
+      if (openFinding === undefined) {
+        throw new WorkflowStepConflictError('没有引用本运行的打开恢复发现，不允许停入 needs_attention');
+      }
+      const parked = this.db.prepare(`
+        UPDATE workflow_runs SET status = 'needs_attention' WHERE id = ? AND status = 'running'
+      `).run(runId).changes === 1;
+      if (!parked) return false;
+      this.appendEvent(runId, null, 'recovery', 'run_parked_for_recovery',
+        { finding: findingId, actor }, now);
+      return true;
+    }).immediate();
+    void changed;
+    return this.findRun(runId)!;
+  }
+
+  /**
+   * The recovery channel's resume: after the human dispositions closed every open finding that referenced the
+   * run, it returns to `running` and the next advance walks the DAG from where the crash stopped it. A run
+   * with an open finding — or one not parked at all — is a conflict: resume is the last step of a disposal,
+   * never a way around an unresolved danger. A run the park×advance race already left fully settled resumes
+   * straight to `succeeded` in the same transaction (the engine's own settle semantics; the settle guard keeps
+   * the park intact until exactly this moment) — no advance is needed for a run with nothing left to do.
+   */
+  resumeRunAfterRecovery(runId: string, actor: string): WorkflowRunRecord {
+    if (typeof actor !== 'string' || !actor.trim() || actor.length > 100) throw new Error('Invalid actor');
+    const now = new Date().toISOString();
+    const changed = this.db.transaction((): boolean => {
+      const run = this.db.prepare('SELECT status FROM workflow_runs WHERE id = ?').get(runId) as
+        { status: string } | undefined;
+      if (run === undefined) throw new Error('Workflow run not found');
+      if (run.status !== 'needs_attention') {
+        throw new WorkflowStepConflictError(`只有 needs_attention 的运行可恢复（当前 ${run.status}）`);
+      }
+      const openFinding = this.db.prepare(`
+        SELECT 1 FROM recovery_operations WHERE status = 'open' AND run_id = ? LIMIT 1
+      `).get(runId);
+      if (openFinding !== undefined) {
+        throw new WorkflowStepConflictError('仍有打开的恢复发现引用本运行，先完成人工处置再恢复');
+      }
+      const resumed = this.db.prepare(`
+        UPDATE workflow_runs SET status = 'running' WHERE id = ? AND status = 'needs_attention'
+      `).run(runId).changes === 1;
+      if (!resumed) return false;
+      this.appendEvent(runId, null, 'recovery', 'run_resumed_after_recovery', { actor }, now);
+      this.settleRunIfComplete(runId, now);
+      return true;
+    }).immediate();
+    void changed;
+    return this.findRun(runId)!;
   }
 
   /** One step of a run, by its key. */
