@@ -1,0 +1,57 @@
+## ADDED Requirements
+
+### Requirement: 验收决策每需求版本唯一且不可改
+系统 SHALL 将验收决策存储为独立于 requirements 状态机的审计层:每个需求版本至多一条
+accepted/rejected 决策记录,行上 SHALL 携带 requirement_version_id 与该版本内容 sha256;
+决策一经落库 MUST NOT 被修改或删除,重复决策 MUST 以冲突失败。
+
+#### Scenario: 同版本二次决策被拒
+- WHEN 对已有 accepted 决策的需求版本再次提交 accept 或 reject
+- THEN 请求以 409 失败,决策记录不变
+
+#### Scenario: 决策绑定版本哈希
+- WHEN 读取任一验收决策
+- THEN 能同时得到 requirement_version_id 与该版本的 content_sha256
+
+### Requirement: 验收受服务端硬性不变量强制
+验收 accept SHALL 由服务端在同一事务内逐项校验:该版本全部子任务已排队且其执行工作项
+completed、关联运行无未决/被拒审批、每套件最新已结束集成测试运行 succeeded 且其代码
+commit SHA 与当前工作台 HEAD 一致、全部代码证据交付状态为 pr_merged 且无证据不一致;
+任一不满足 MUST 以带逐项原因的冲突失败,前端状态 MUST NOT 能绕过服务端校验。
+
+#### Scenario: 未合并 PR 阻止验收
+- WHEN 某项目工作区交付状态为 pr_opened(PR 已开未合并)时提交 accept
+- THEN 服务端以 409 拒绝并注明该项目未合并,决策不落库
+
+#### Scenario: 过期测试 SHA 阻止验收
+- WHEN 最新 succeeded 运行的 code_commit_sha 与当前 workbench HEAD 不一致时提交 accept
+- THEN 服务端以 409 拒绝并注明版本过期
+
+#### Scenario: 失败 Gate 阻止验收
+- WHEN 需求关联运行存在 decision=requested 的审批行时提交 accept
+- THEN 服务端以 409 拒绝并注明未决审批
+
+#### Scenario: 无测试证据阻止验收
+- WHEN 某套件无任何已结束的测试运行时提交 accept
+- THEN 服务端以 409 拒绝并注明证据缺失
+
+### Requirement: 验收报告版本化且可审计
+系统 SHALL 在决策时生成需求级 JSON 报告快照(含各项目证据、测试用例明细、审批与子任务
+汇总、逐项不变量结论)并落库,报告行 SHALL 携带 sha256 且 MUST NOT 可更新或删除;
+Web SHALL 提供可打印报告视图并支持按项目与测试用例钻取。
+
+#### Scenario: 三项目证据各归其位可钻取
+- WHEN REQ-001 三项目均有工作项证据与测试用例行
+- THEN 报告按项目分组给出交付状态与 per-case 明细,可按服务和用例展开
+
+#### Scenario: 报告快照防篡改
+- WHEN 读取任一历史报告
+- THEN 其内容 sha256 与存储一致,报告内容不可被改写
+
+### Requirement: 驳回产生可追踪返工记录
+驳回 SHALL 记录独立于验收决策的原因与 actor;返工 SHALL 以审计事件关联被驳版本,并在
+基于该版本创建新草稿版本后将新版本 id 回链,新版本的验收 SHALL 从零开始且可追溯到原版本。
+
+#### Scenario: 返工可追到原版本
+- WHEN 对被驳版本执行返工并创建新草稿版本
+- THEN 返工事件同时记录被驳 version_sha256 与新版本 id,新版本首份报告可引用该链路
