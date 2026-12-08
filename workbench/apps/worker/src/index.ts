@@ -3,6 +3,10 @@ import { WorkerRuntime } from './runtime.js';
 import { createOpenCodeRunHandler } from './opencode-run.js';
 import { createWorkflowAdvanceHandler } from './workflow-advance.js';
 import { createApprovalExpireHandler, enqueueApprovalExpire, DEFAULT_REAP_INTERVAL_MS } from './approval-expire.js';
+import {
+  createSchedulerRoundHandler, enqueueSchedulerRound, schedulerEnvOptions,
+  DEFAULT_MAX_RUNNING, DEFAULT_ROUND_INTERVAL_MS,
+} from './scheduler.js';
 import { WorkspaceManager, createWorktreeDelegate } from './workspace-manager.js';
 
 export { WorkerRuntime } from './runtime.js';
@@ -13,6 +17,11 @@ export { createWorkflowAdvanceHandler, enqueueWorkflowAdvance, delegateInstructi
 export type { AdvanceDelegate, WorkflowAdvanceOptions } from './workflow-advance.js';
 export { createApprovalExpireHandler, enqueueApprovalExpire, DEFAULT_REAP_INTERVAL_MS } from './approval-expire.js';
 export type { ApprovalExpireOptions } from './approval-expire.js';
+export {
+  createSchedulerRoundHandler, enqueueSchedulerRound, schedulerEnvOptions,
+  DEFAULT_MAX_RUNNING, DEFAULT_ROUND_INTERVAL_MS,
+} from './scheduler.js';
+export type { SchedulerRoundOptions } from './scheduler.js';
 export { WorkspaceManager, createWorktreeDelegate, workspaceCwdOf, canonicalPath, inside } from './workspace-manager.js';
 export type {
   WorkspaceManagerOptions, WorkspaceCheckResult, WorkspaceCheckProblem, StepWorkspaceCwd,
@@ -64,6 +73,11 @@ async function main(): Promise<void> {
       const reapIntervalMs = numberFromEnv('WORKBENCH_APPROVAL_REAP_MS', DEFAULT_REAP_INTERVAL_MS);
       runtime.handle('approval.expire', createApprovalExpireHandler(database, { intervalMs: reapIntervalMs }));
       enqueueApprovalExpire(database, { intervalMs: reapIntervalMs });
+      // The cross-project scheduler's polling loop (WB-018): rounds of settle-then-dispatch decisions,
+      // rescheduled by each round. The quota and the round gap ride the D5 environment knobs.
+      const schedulerOptions = schedulerEnvOptions();
+      runtime.handle('scheduler.round', createSchedulerRoundHandler(database, schedulerOptions));
+      enqueueSchedulerRound(database, schedulerOptions);
   }
 
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
