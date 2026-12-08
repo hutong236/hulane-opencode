@@ -732,6 +732,46 @@ CREATE TABLE scheduler_task_events (
 CREATE INDEX ix_scheduler_task_events_task ON scheduler_task_events(task_id, created_at);
 `,
   },
+  {
+    version: 17,
+    name: 'crash_recovery',
+    // WB-019: the recovery channel's operation log. One `recovery_operations` row per recovery finding — the
+    // frozen local facts, the (read-only) external facts, the classification the frozen payload alone decides,
+    // and the disposal history appended in place. At most one open finding per target is enforced inside the
+    // repository's BEGIN IMMEDIATE transaction, not by a UNIQUE index: the target columns are individually
+    // nullable (a step target is a run id + step key, a job target a job id, …), and SQLite unique indexes do
+    // not deduplicate across NULLs. `revision` is the CAS a human disposition must match — a lost race is a
+    // conflict, never a silent overwrite. Purely additive: no ALTER, no rebuild, no backfill.
+    sql: `
+CREATE TABLE recovery_operations (
+  id TEXT PRIMARY KEY NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+  scope TEXT NOT NULL CHECK(scope IN
+    ('job','workflow_run','workflow_step','scheduler_task','workspace','work_item_link')),
+  run_id TEXT REFERENCES workflow_runs(id) ON DELETE RESTRICT,
+  step_key TEXT CHECK(step_key IS NULL OR length(step_key) BETWEEN 1 AND 64),
+  job_id TEXT REFERENCES jobs(id) ON DELETE SET NULL,
+  task_id TEXT REFERENCES scheduler_tasks(id) ON DELETE SET NULL,
+  workspace_id TEXT REFERENCES work_item_workspaces(id) ON DELETE SET NULL,
+  work_item_link_id TEXT,
+  finding_json TEXT NOT NULL CHECK(json_valid(finding_json)),
+  classification TEXT NOT NULL CHECK(classification IN
+    ('deterministic_replay','reconciled','needs_attention')),
+  status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','resolved','dismissed')),
+  resolution TEXT CHECK(resolution IS NULL OR resolution IN
+    ('retried','skipped','confirmed_external','repaired_local')),
+  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision >= 1),
+  actor TEXT NOT NULL CHECK(length(actor) BETWEEN 1 AND 100),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  CHECK(length(id) = 36),
+  -- A resolved row names the decision it was resolved with; open and dismissed rows carry none.
+  CHECK((status = 'resolved') = (resolution IS NOT NULL))
+);
+
+CREATE INDEX ix_recovery_operations_status_project ON recovery_operations(status, project_id);
+`,
+  },
 ] as const;
 
 export const EXPECTED_TABLES = [
@@ -746,6 +786,7 @@ export const EXPECTED_TABLES = [
   'work_item_dependencies', 'work_item_dependency_events',
   'work_item_workspaces', 'work_item_workspace_events',
   'scheduler_tasks', 'scheduler_task_events',
+  'recovery_operations',
 ] as const;
 
 export function verifySchema(db: Sqlite.Database): void {
