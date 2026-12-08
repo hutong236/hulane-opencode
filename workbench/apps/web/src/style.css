@@ -22,3 +22,29 @@ body { margin: 0; }
   .app-content { padding: 18px 16px; }
   .app-header { padding: 0 16px; }
 }
+
+/* Integration test center (WB-023): the failure emphasis and the case micro bar. The two reds are the
+   panel's own tokens — light values from the antd red ramp, dark values from the darkAlgorithm ramp —
+   flipped by the shell's existing .theme-dark class, never restyled inside the component. */
+:root {
+  --integration-run-fail-bg: #ffccc7;
+  --integration-run-fail-edge: #ff4d4f;
+  --integration-case-fail-bg: #fff1f0;
+}
+.theme-dark {
+  --integration-run-fail-bg: #2a1616;
+  --integration-run-fail-edge: #e84749;
+  --integration-case-fail-bg: #2a1616;
+}
+.integration-run-fail > td { background: var(--integration-run-fail-bg); }
+.integration-run-fail > td:first-child { box-shadow: inset 3px 0 0 var(--integration-run-fail-edge); }
+.integration-run-fail > td.ant-table-cell-row-hover { background: var(--integration-run-fail-bg) !important; }
+.integration-case-fail > td { background: var(--integration-case-fail-bg); }
+.integration-case-fail > td:first-child { box-shadow: inset 2px 0 0 var(--integration-run-fail-edge); }
+.integration-case-fail > td.ant-table-cell-row-hover { background: var(--integration-case-fail-bg) !important; }
+.integration-seg { display: inline-flex; gap: 2px; align-items: center; }
+.integration-seg i { width: 5px; height: 10px; border-radius: 1.5px; display: block; }
+@keyframes integration-pending { 0%, 100% { opacity: .55; } 50% { opacity: .18; } }
+.integration-seg i.pending { animation: integration-pending 1.4s ease-in-out infinite; }
+.integration-suite-strip { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-bottom: 14px; }
+.integration-state-body { min-height: 320px; display: flex; flex-direction: column; justify-content: center; }
