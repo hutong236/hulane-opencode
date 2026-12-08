@@ -54,7 +54,9 @@ Workflow 运行与步骤 SHALL 仅沿合法状态迁移:步骤仅 pending 可启
 绪)、仅 running 可完成/失败、pending 或 running 可跳过、仅 running 的门禁可请求审批、仅
 waiting_approval 可被决策;步骤失败使运行终结为 failed(后继保持 pending 不越失败继续),
 全部步骤 succeeded 或 skipped 时运行结算为 succeeded;每次迁移以状态守卫 CAS 写入,竞争者
-MUST 收到冲突错误而非盲目覆盖。
+MUST 收到冲突错误而非盲目覆盖。运行 SHALL 可由恢复通道(workbench-crash-recovery)从
+running 迁移到 needs_attention——仅当存在打开的恢复发现且带审计事件;needs_attention
+运行对推进 MUST 为无事可做的成功重放;人工处置完成后运行 SHALL 可回到 running 续走。
 
 #### Scenario: 非法状态迁移被拒绝
 
@@ -70,6 +72,21 @@ MUST 收到冲突错误而非盲目覆盖。
 
 - WHEN 运行的每个步骤均为 succeeded 或 skipped
 - THEN 运行结算为 succeeded 并留 run_succeeded 审计
+
+#### Scenario: 崩溃残留运行停 needs_attention
+
+- WHEN 恢复通道停入一个危险发现
+- THEN 运行从 running 迁移到 needs_attention,留审计事件与发现引用
+
+#### Scenario: needs_attention 运行推进为无事可做
+
+- WHEN 对 needs_attention 运行触发推进
+- THEN 推进成功返回且不改变任何步骤或运行状态
+
+#### Scenario: 人工处置后运行恢复
+
+- WHEN 人工对危险发现作出处置(如跳过该崩溃残留步骤)
+- THEN 运行回到 running,下一次推进按 DAG 续走
 
 ### Requirement: 步骤推进依 DAG 就绪序
 

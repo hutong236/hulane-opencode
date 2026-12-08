@@ -147,7 +147,7 @@ test("dogfood specs in this repository pass their own validator", () => {
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  assert.deepEqual(capabilities, ["hulane-execution-discipline", "hulane-release-workflow", "hulane-spec-layer", "hulane-work-item-lifecycle", "workbench-approval-center", "workbench-cross-project-dag", "workbench-cross-project-scheduler", "workbench-execution-event-stream", "workbench-hulane-diagnostics", "workbench-job-queue-runtime", "workbench-opencode-executor", "workbench-requirement-subtasks", "workbench-work-item-sync", "workbench-workflow-engine", "workbench-workspace-manager"]);
+  assert.deepEqual(capabilities, ["hulane-execution-discipline", "hulane-release-workflow", "hulane-spec-layer", "hulane-work-item-lifecycle", "workbench-approval-center", "workbench-crash-recovery", "workbench-cross-project-dag", "workbench-cross-project-scheduler", "workbench-execution-event-stream", "workbench-hulane-diagnostics", "workbench-job-queue-runtime", "workbench-opencode-executor", "workbench-requirement-subtasks", "workbench-work-item-sync", "workbench-workflow-engine", "workbench-workspace-manager"]);
   const requirementCounts = {};
   for (const capability of capabilities) {
     const spec = validateSpecFile(
@@ -191,6 +191,12 @@ test("dogfood specs in this repository pass their own validator", () => {
   //   REQ-13 给 opencode-executor 首需求 +2 场景(绑定启动/无绑定不变),给 workflow-engine
   //   「推进经作业队列驱动」+2 场景(工作区内执行/无工作区回退),两能力需求数不变
   assert.equal(requirementCounts["workbench-workspace-manager"], 4);
+  // REQ-17(WB-019)崩溃恢复:新能力六个需求、十五个场景(只读对账 2/分工边界 3/确定性重放与危险分级 3/
+  //   操作日志与 CAS 2/人工处置受控幂等 3/轮询自链有界 2,按 Gate A delta 正文逐字校准——包首"13S"
+  //   计数与正文 15 场景不符,以正文为准,见 REQ-18 decisions.md D7);
+  //   workbench-workflow-engine「运行与步骤状态机受控迁移」MODIFIED(正文替换+恢复通道三场景新增,
+  //   delta 未提及的既有三场景保留,该需求场景 3→6,需求数 9 不变)
+  assert.equal(requirementCounts["workbench-crash-recovery"], 6);
 
   // 扫描全部决策史归档 delta:新增归档自动纳入校验
   const archiveRoot = path.join(repositoryRoot, "openspec", "changes", "archive");
@@ -198,7 +204,7 @@ test("dogfood specs in this repository pass their own validator", () => {
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  assert.deepEqual(archivedIds, ["REQ-1", "REQ-11", "REQ-12", "REQ-13", "REQ-14", "REQ-15", "REQ-16", "REQ-17", "REQ-3", "REQ-4", "REQ-5", "REQ-6", "REQ-7", "REQ-8", "REQ-9"]);
+  assert.deepEqual(archivedIds, ["REQ-1", "REQ-11", "REQ-12", "REQ-13", "REQ-14", "REQ-15", "REQ-16", "REQ-17", "REQ-18", "REQ-3", "REQ-4", "REQ-5", "REQ-6", "REQ-7", "REQ-8", "REQ-9"]);
   // REQ-7 的 delta 是首个 MODIFIED 归档:两个能力各一个 MODIFIED 组;
   // REQ-11 的 delta:新能力四个 ADDED + 两个能力各展期一个 MODIFIED 条目;
   // REQ-1 的 delta 是追溯性补规格:两个 workbench 能力合并为一个 ADDED 组;
@@ -217,7 +223,7 @@ test("dogfood specs in this repository pass their own validator", () => {
   //   见其 decisions.md D1)
   // REQ-17 的 delta:WB-018 跨项目调度,一个 ADDED 组(9 需求)+ 一个 MODIFIED 组(dag 1 需求)
   //   (工单 REQ-16 与目录号解耦:既有 REQ-16 被 WB-017 占用,落位 archive max+1=17,见其 decisions.md D6)
-  const expectedGroups = { "REQ-1": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-12": ["ADDED"], "REQ-13": ["ADDED"], "REQ-14": ["ADDED", "MODIFIED"], "REQ-15": ["ADDED"], "REQ-16": ["ADDED", "MODIFIED"], "REQ-17": ["ADDED", "MODIFIED"], "REQ-3": ["ADDED"], "REQ-4": ["ADDED"], "REQ-5": ["ADDED"], "REQ-6": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-8": ["ADDED", "MODIFIED"], "REQ-9": ["ADDED"] };
+  const expectedGroups = { "REQ-1": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-12": ["ADDED"], "REQ-13": ["ADDED"], "REQ-14": ["ADDED", "MODIFIED"], "REQ-15": ["ADDED"], "REQ-16": ["ADDED", "MODIFIED"], "REQ-17": ["ADDED", "MODIFIED"], "REQ-18": ["ADDED", "MODIFIED"], "REQ-3": ["ADDED"], "REQ-4": ["ADDED"], "REQ-5": ["ADDED"], "REQ-6": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-8": ["ADDED", "MODIFIED"], "REQ-9": ["ADDED"] };
   for (const id of archivedIds) {
     const delta = validateSpecFile(
       `openspec/changes/archive/${id}/${DELTA_SPEC_FILE}`,
@@ -374,4 +380,22 @@ test("dogfood specs in this repository pass their own validator", () => {
     "运行态视图如实展示调度状态",
   ]);
   assert.deepEqual(req17.groups[1].requirements, ["被依赖工作项受删除保护且队列语义不变"]);
+  // REQ-18 的 delta:WB-019 崩溃恢复,一个 ADDED 组(恢复能力 6 需求、场景共十五个 2+3+3+2+3+2)
+  //   + 一个 MODIFIED 组(workflow-engine 状态机需求 1 个;主规格合并时按规则保留 delta 未提及的
+  //   既有三场景,见其 decisions.md D7)
+  //   (工单 REQ-17 与目录号解耦:既有 REQ-17 被 WB-018 占用,落位 archive max+1=18,见其 decisions.md D6)
+  const req18 = validateSpecFile(
+    `openspec/changes/archive/REQ-18/${DELTA_SPEC_FILE}`,
+    fs.readFileSync(path.join(archiveRoot, "REQ-18", DELTA_SPEC_FILE), "utf8"),
+  );
+  assert.deepEqual(req18.groups.flatMap((group) => group.group), ["ADDED", "MODIFIED"]);
+  assert.deepEqual(req18.groups[0].requirements, [
+    "恢复对账只读外部事实",
+    "与既有租约恢复和调度器恢复的分工边界",
+    "崩溃残留步骤确定性重放与危险分级",
+    "操作日志与 CAS",
+    "人工重试与跳过受控且幂等",
+    "对账轮询自链且有界",
+  ]);
+  assert.deepEqual(req18.groups[1].requirements, ["运行与步骤状态机受控迁移"]);
 });
