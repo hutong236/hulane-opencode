@@ -25,6 +25,12 @@
  * tools/call appends the tool's name to the JSON-lines file the variable names, so a test can prove a code
  * path made zero creating calls:
  *   FAKE_HULANE_CALL_LOG=<path>  append one {"tool":...} object per tools/call to this JSONL file
+ *
+ * WB-020 (REQ-19) added a read-only field overlay the code-evidence channel drives: a JSON object keyed by
+ * ticket id whose fields ride on that ticket's `hulane_status` answer — the PR facts the real state.json
+ * carries (pr_number, pr_checks, merged_sha, github_pr_url) that the seed line has no room for. Applied
+ * after the refresh mutation, so even the refresh-forced status can be overridden:
+ *   FAKE_HULANE_STATUS_FIELDS={"REQ-970":{"pr_number":12,"pr_checks":"failed"}}
  */
 import process from 'node:process';
 import readline from 'node:readline';
@@ -134,6 +140,19 @@ function persistStore() {
   }
 }
 
+/** The WB-020 read-only overlay: the seeded test's per-ticket PR facts, applied last on a status answer.
+ * Scoped to `refresh_from_github` reads — the code-evidence channel is the only caller that refreshes, so a
+ * workspace manager's readiness check of the same ticket still sees the seeded status, not the overlay. */
+function overlayStatusFields(item, args) {
+  if (!env.FAKE_HULANE_STATUS_FIELDS || args.refresh_from_github !== true) return item;
+  try {
+    const parsed = JSON.parse(env.FAKE_HULANE_STATUS_FIELDS);
+    const fields = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed[item.id] : undefined;
+    if (fields && typeof fields === 'object' && !Array.isArray(fields)) return { ...item, ...fields };
+  } catch { /* an unparsable overlay is ignored: the answer stays the stored item */ }
+  return item;
+}
+
 function status(args) {
   if (args.id === undefined || args.id === null || args.id === '') {
     // The whole store, the way the real server's readStore answers: the approval center's queue source.
@@ -147,7 +166,7 @@ function status(args) {
     item.status = 'review';
     item.updated_at = now();
   }
-  return { item, facts: null };
+  return { item: overlayStatusFields(item, args), facts: null };
 }
 
 /** The proof text hulane's human-approval check requires for one item's current revision. */

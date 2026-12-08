@@ -17,6 +17,7 @@ import { registerWorkItemDagRoutes } from './work-item-dag.js';
 import { registerWorkspaceRoutes } from './workspaces.js';
 import { registerSchedulerRoutes } from './scheduler.js';
 import { registerRecoveryRoutes } from './recovery.js';
+import { EvidenceService, registerEvidenceRoutes, type EvidenceOptions } from './evidence.js';
 import { EnvironmentManager, registerEnvironmentRoutes, type EnvironmentOptions } from './environments.js';
 import { registerModelCatalogRoutes, type ModelCatalogOptions } from './model-catalog.js';
 
@@ -29,6 +30,7 @@ export function buildApp(options: {
   hulane?: HulaneOptions & HulaneDiagnosticOptions;
   modelCatalog?: ModelCatalogOptions;
   environments?: EnvironmentOptions;
+  evidence?: EvidenceOptions;
 } = {}) {
   // A session's event stream is a connection the application's own lifecycle does not track, so ending the
   // application closes the connections itself instead of waiting for a reader that may never hang up.
@@ -42,7 +44,17 @@ export function buildApp(options: {
   // The approval center's controlled channel (REQ-7): the only writer the approvals table has. It shares the
   // hulane options — the same per-project MCP command the sync service builds its clients from.
   const approvals = new ApprovalCenterService(database, options.hulane);
+  // The read-only evidence aggregation of WB-020: its own client pool, on the same MCP command seam. It
+  // writes nothing anywhere — no commit, no merge, no push, no check, no audit row (the D2 ruling).
+  const evidence = new EvidenceService(database, {
+    ...(options.evidence?.command === undefined
+      ? (options.hulane?.command === undefined ? {} : { command: options.hulane.command })
+      : { command: options.evidence.command }),
+    ...(options.evidence?.startTimeoutMs === undefined ? {} : { startTimeoutMs: options.evidence.startTimeoutMs }),
+    ...(options.evidence?.callTimeoutMs === undefined ? {} : { callTimeoutMs: options.evidence.callTimeoutMs }),
+  });
   app.addHook('onClose', async () => {
+    await evidence.close();
     await approvals.close();
     await hulane.close();
     await opencode.close();
@@ -170,6 +182,8 @@ export function buildApp(options: {
   registerSchedulerRoutes(app, database);
   // The crash-recovery surface of WB-019, after the scheduler whose tasks its findings may name.
   registerRecoveryRoutes(app, database);
+  // The read-only code evidence of WB-020, after the workspaces whose rows it reads and the runs it links to.
+  registerEvidenceRoutes(app, database, evidence);
   registerWorkItemRoutes(app, database, hulane);
   registerHulaneRoutes(app, database, options.hulane);
   // WB-025: read-only model/provider/agent discovery and selection preview. Nothing here writes configuration.

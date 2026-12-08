@@ -7,6 +7,7 @@ import { ImpactPanel } from './ImpactPanel';
 import { SubtasksPanel } from './SubtasksPanel';
 import { WorkItemsPanel } from './WorkItemsPanel';
 import { RequirementDiffView } from './RequirementDiffView';
+import { EvidencePanel } from './EvidencePanel';
 import { SafeMarkdown } from './SafeMarkdown';
 import {
   ALLOWED_TRANSITIONS, ApiError, compareRequirementVersions, createRequirement, getRequirement, getRequirementDiff,
@@ -352,6 +353,9 @@ export function Requirements() {
             </ol>
           </Descriptions.Item>
         </Descriptions>
+        {/* The cross-project code evidence of WB-020 folds in below the details (the mount ruling: one
+          requirement page carries every project's real code change; no new route, no new dependency). */}
+        <EvidencePanel requirement={detail} />
       </>}
     </Modal>
 
