@@ -20,10 +20,15 @@
  * REQ-13 added the worktree capability the workspace manager drives (real git worktrees under <cwd>/.hulane,
  * the same naming the real worktree.mjs uses):
  *   FAKE_HULANE_FAIL_WORKTREE=1  hulane_worktree_create answers isError with the given message text
+ *
+ * REQ-17 added the call ledger the recovery channel's read-only guarantee is asserted against: every
+ * tools/call appends the tool's name to the JSON-lines file the variable names, so a test can prove a code
+ * path made zero creating calls:
+ *   FAKE_HULANE_CALL_LOG=<path>  append one {"tool":...} object per tools/call to this JSONL file
  */
 import process from 'node:process';
 import readline from 'node:readline';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
@@ -32,14 +37,16 @@ const items = new Map();
 let seq = 0;
 const now = () => new Date().toISOString();
 const AUTH_EVENTS = new Set(['approve_requirement', 'approve_merge', 'approve_tag', 'approve_skip']);
-// `ID:status:revision` — comma-separate several seeds (a store that already holds a store's worth of tickets,
-// the way the workbench workspace tests point three projects at one fake).
+// `ID:status:revision[:title]` — comma-separate several seeds (a store that already holds a store's worth of
+// tickets, the way the workbench workspace tests point three projects at one fake). The optional 4th segment
+// overrides the preset title — REQ-17 AC3's flush-mirror repair proves the ticket's title against the
+// requirement version, and the injected answer must be able to carry it.
 if (env.FAKE_HULANE_SEED) {
   for (const seed of env.FAKE_HULANE_SEED.split(',')) {
-    const [id, status, revision] = seed.split(':');
+    const [id, status, revision, title] = seed.split(':');
     const number = 55;
     items.set(id, {
-      id, title: '预置工单', status, risk_level: 'low', delivery_required: false, skip_allowed: false,
+      id, title: title ?? '预置工单', status, risk_level: 'low', delivery_required: false, skip_allowed: false,
       human_approval: 'approved', issue_pending: false, issue_number: number,
       github_issue_url: `https://github.com/example/repo/issues/${number}`,
       revision: Number(revision), created_at: now(), updated_at: now(),
@@ -280,6 +287,11 @@ async function handle(message) {
     const args = message.params?.arguments ?? {};
     for (const field of tool.required) {
       if (args[field] === undefined) return failure(message.id, -32602, `Invalid tool input: ${field} is required`);
+    }
+    if (env.FAKE_HULANE_CALL_LOG) {
+      // Best effort: the ledger is evidence for tests, never a dependency of the answers.
+      try { appendFileSync(env.FAKE_HULANE_CALL_LOG, `${JSON.stringify({ tool: message.params.name, at: now() })}\n`); }
+      catch { /* the call still answers */ }
     }
     try {
       const value = await tool.run(args);

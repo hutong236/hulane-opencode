@@ -7,6 +7,10 @@ import {
   createSchedulerRoundHandler, enqueueSchedulerRound, schedulerEnvOptions,
   DEFAULT_MAX_RUNNING, DEFAULT_ROUND_INTERVAL_MS,
 } from './scheduler.js';
+import {
+  createRecoveryReconcileHandler, enqueueRecoveryRound, recoveryEnvOptions,
+  DEFAULT_RECOVERY_MAX_CANDIDATES, DEFAULT_RECOVERY_ROUND_INTERVAL_MS,
+} from './recovery.js';
 import { WorkspaceManager, createWorktreeDelegate } from './workspace-manager.js';
 
 export { WorkerRuntime } from './runtime.js';
@@ -22,6 +26,14 @@ export {
   DEFAULT_MAX_RUNNING, DEFAULT_ROUND_INTERVAL_MS,
 } from './scheduler.js';
 export type { SchedulerRoundOptions } from './scheduler.js';
+export {
+  createRecoveryReconcileHandler, enqueueRecoveryRound, recoveryEnvOptions,
+  defaultExternalFactReader, DEFAULT_RECOVERY_MAX_CANDIDATES, DEFAULT_RECOVERY_ROUND_INTERVAL_MS,
+  DEFAULT_EXTERNAL_TIMEOUT_MS,
+} from './recovery.js';
+export type {
+  RecoveryRoundOptions, RecoveryEnvOptions, ExternalFactReader, ExternalFactTarget, ExternalFactAnswer,
+} from './recovery.js';
 export { WorkspaceManager, createWorktreeDelegate, workspaceCwdOf, canonicalPath, inside } from './workspace-manager.js';
 export type {
   WorkspaceManagerOptions, WorkspaceCheckResult, WorkspaceCheckProblem, StepWorkspaceCwd,
@@ -78,6 +90,12 @@ async function main(): Promise<void> {
       const schedulerOptions = schedulerEnvOptions();
       runtime.handle('scheduler.round', createSchedulerRoundHandler(database, schedulerOptions));
       enqueueSchedulerRound(database, schedulerOptions);
+      // The crash recovery channel (WB-019): rounds of read-only reconciliation over the crash residues the
+      // other recovery semantics do not own. The round gap and the candidate cap ride the D3 environment
+      // knobs; the startup enqueue picks a chain a crashed worker left behind.
+      const recoveryOptions = recoveryEnvOptions();
+      runtime.handle('recovery.reconcile', createRecoveryReconcileHandler(database, recoveryOptions));
+      enqueueRecoveryRound(database, recoveryOptions);
   }
 
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {

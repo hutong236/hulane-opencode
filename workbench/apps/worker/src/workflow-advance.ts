@@ -95,7 +95,10 @@ export function createWorkflowAdvanceHandler(
     if (detail === null) {
       return { outcome: 'failed', error: `workflow.advance: run ${runId} 不存在`, retry: false };
     }
-    if (['succeeded', 'failed', 'cancelled'].includes(detail.run.status)) {
+    if (['succeeded', 'failed', 'cancelled', 'needs_attention'].includes(detail.run.status)) {
+      // needs_attention is the recovery channel's park (WB-019): the run sits with an open danger finding
+      // until a person disposes of it, and an advance that reaches it here has nothing to do — the walk
+      // never starts a step in a parked run.
       return { outcome: 'succeeded', result: { note: `run 已是 ${detail.run.status}，无事可做` } };
     }
     const repoRoot = projectRepoRoot(database, detail.run.work_item_id);
