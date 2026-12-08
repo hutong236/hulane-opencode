@@ -75,6 +75,16 @@ export type {
   TestRunRecord, TestRunCaseRecord, TestRunStatus, TestRunTransport, TestCaseStatus,
   CreateTestRunInput, AppendCaseInput, FinishTestRunInput,
 } from './test-runs.js';
+export {
+  AcceptanceRepository, AcceptanceConflictError, AcceptanceInvariantsError,
+  AcceptanceNotFoundError, AcceptanceStateError,
+  ACCEPTANCE_DECISIONS, ACCEPTANCE_EVENT_ACTIONS,
+} from './acceptance.js';
+export type {
+  AcceptanceDecision, AcceptanceEventAction, AcceptanceInvariantResult,
+  AcceptanceDecisionRecord, AcceptanceEventRecord, AcceptanceReportRecord, AcceptanceReportMeta,
+  CreateDecisionInput, ReworkLinkInput,
+} from './acceptance.js';
 export { ExecutionEventRepository } from './execution-events.js';
 export type {
   ExecutionEventEnvelope, AppendRunEventInput, AppendJobEventInput,

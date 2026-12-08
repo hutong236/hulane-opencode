@@ -3634,3 +3634,585 @@ export function integrationSegments(run: IntegrationRunView): Array<'passed' | '
 export function pickDefaultExpanded(runs: IntegrationRunView[]): string | null {
   return runs.find(run => run.status === 'failed' || run.status === 'error')?.id ?? null;
 }
+
+/* --------------------- WB-024 requirement-level acceptance ------------------ */
+
+/** The verdict of one hard invariant; INV-5 rides along with gating=false (report-only, never a gate). */
+export interface AcceptanceInvariantView {
+  id: string;
+  name: string;
+  pass: boolean;
+  gating: boolean;
+  reason: string | null;
+}
+
+export type AcceptanceCaseStatus = 'passed' | 'failed' | 'skipped';
+
+export interface AcceptanceCaseRowView {
+  run_id: string;
+  suite_id: string;
+  case_id: string;
+  service: string;
+  status: AcceptanceCaseStatus;
+  error: string | null;
+  duration_ms: number | null;
+}
+
+export interface AcceptanceProjectBlockView {
+  project_id: string;
+  project_slug: string;
+  project_name: string;
+  delivery_status: EvidenceDeliveryStatus;
+  ci_failed: boolean;
+  inconsistencies: EvidenceInconsistencyView[];
+  work_items: EvidenceWorkItemRowView[];
+  test_cases: AcceptanceCaseRowView[];
+}
+
+/** The versioned aggregate report — the same JSON the decision freezes into the immutable snapshot. */
+export interface AcceptanceReportView {
+  kind: 'requirement_acceptance_report';
+  requirement_id: string;
+  requirement_key: string;
+  title: string;
+  requirement_version_id: string;
+  version: number;
+  version_sha256: string;
+  collected_at: string;
+  head_sha256: string | null;
+  acceptance_coverage: { total: number; covered: number; uncovered: string[] };
+  subtasks: Array<{ id: string; project_slug: string; project_name: string; title: string; status: string }>;
+  projects: AcceptanceProjectBlockView[];
+  suites: Array<{ suite_id: string; run_id: string | null; status: string | null;
+    code_commit_sha: string | null; started_at: string | null }>;
+  approvals: Array<{ id: string; run_id: string; decision: string; actor: string; created_at: string }>;
+  environments: Array<{ suite_id: string; environment_id: string | null; services: Record<string, unknown> }>;
+  invariants: AcceptanceInvariantView[];
+}
+
+export interface AcceptancePreviewView {
+  collected_at: string;
+  report: AcceptanceReportView;
+  report_sha256: string;
+  facts_sha256: string;
+}
+
+export type AcceptanceDecisionState = 'accepted' | 'rejected';
+
+export interface AcceptanceRecordView {
+  id: string;
+  requirement_id: string;
+  requirement_version_id: string;
+  version: number;
+  version_sha256: string;
+  decision: AcceptanceDecisionState;
+  reason: string | null;
+  report_id: string;
+  actor: string;
+  revision: number;
+  created_at: string;
+}
+
+export interface AcceptanceReportMetaView {
+  id: string;
+  requirement_id: string;
+  requirement_version_id: string;
+  version: number;
+  version_sha256: string;
+  report_sha256: string;
+  actor: string;
+  created_at: string;
+}
+
+export interface AcceptanceEventView {
+  id: string;
+  record_id: string;
+  actor: string;
+  action: 'accepted' | 'rejected' | 'rework_requested' | 'rework_linked';
+  detail: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface AcceptanceOverviewView {
+  records: AcceptanceRecordView[];
+  reports: AcceptanceReportMetaView[];
+  events: AcceptanceEventView[];
+}
+
+export interface AcceptanceStoredReportView extends AcceptanceReportMetaView {
+  report: AcceptanceReportView;
+  invariants: AcceptanceInvariantView[];
+}
+
+export interface AcceptanceDecisionAnswerView {
+  record: AcceptanceRecordView;
+  report: AcceptanceStoredReportView;
+  event: AcceptanceEventView;
+}
+
+const ACCEPTANCE_DECISIONS_VIEW: readonly AcceptanceDecisionState[] = ['accepted', 'rejected'];
+const ACCEPTANCE_EVENT_ACTIONS_VIEW: readonly AcceptanceEventView['action'][] =
+  ['accepted', 'rejected', 'rework_requested', 'rework_linked'];
+const CASE_STATUSES_VIEW: readonly AcceptanceCaseStatus[] = ['passed', 'failed', 'skipped'];
+const acceptanceMalformed = (): ApiError => new ApiError('API 返回的数据结构不正确');
+
+function decodeAcceptanceInvariant(value: unknown): AcceptanceInvariantView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw acceptanceMalformed();
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || !row.id.trim() ||
+      typeof row.name !== 'string' || !row.name.trim() ||
+      typeof row.pass !== 'boolean' || typeof row.gating !== 'boolean' ||
+      !(row.reason === null || (typeof row.reason === 'string' && row.reason.trim()))) {
+    throw acceptanceMalformed();
+  }
+  return {
+    id: row.id, name: row.name, pass: row.pass, gating: row.gating,
+    reason: row.reason as string | null,
+  };
+}
+
+function decodeAcceptanceCase(value: unknown): AcceptanceCaseRowView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw acceptanceMalformed();
+  const row = value as Record<string, unknown>;
+  if (typeof row.run_id !== 'string' || !UUID_SHAPE.test(row.run_id) ||
+      typeof row.suite_id !== 'string' || !row.suite_id.trim() ||
+      typeof row.case_id !== 'string' || !row.case_id.trim() ||
+      typeof row.service !== 'string' || !row.service.trim() ||
+      !CASE_STATUSES_VIEW.includes(row.status as AcceptanceCaseStatus) ||
+      !(row.error === null || (typeof row.error === 'string' && row.error.trim())) ||
+      !(row.duration_ms === null || (Number.isSafeInteger(row.duration_ms) && (row.duration_ms as number) >= 0))) {
+    throw acceptanceMalformed();
+  }
+  return {
+    run_id: row.run_id, suite_id: row.suite_id, case_id: row.case_id, service: row.service,
+    status: row.status as AcceptanceCaseStatus, error: row.error as string | null,
+    duration_ms: row.duration_ms as number | null,
+  };
+}
+
+function decodeAcceptanceReport(value: unknown): AcceptanceReportView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw acceptanceMalformed();
+  const row = value as Record<string, unknown>;
+  if (row.kind !== 'requirement_acceptance_report' ||
+      typeof row.requirement_id !== 'string' || !UUID_SHAPE.test(row.requirement_id) ||
+      typeof row.requirement_key !== 'string' || !row.requirement_key.trim() ||
+      typeof row.title !== 'string' || !row.title.trim() ||
+      typeof row.requirement_version_id !== 'string' || !UUID_SHAPE.test(row.requirement_version_id) ||
+      !Number.isSafeInteger(row.version) || (row.version as number) < 1 ||
+      typeof row.version_sha256 !== 'string' || !SHA64_SHAPE.test(row.version_sha256) ||
+      typeof row.collected_at !== 'string' || !row.collected_at.trim() ||
+      !(row.head_sha256 === null || (typeof row.head_sha256 === 'string' && SHA40.test(row.head_sha256))) ||
+      !row.acceptance_coverage || typeof row.acceptance_coverage !== 'object' ||
+      !Array.isArray(row.subtasks) || !Array.isArray(row.projects) ||
+      !Array.isArray(row.suites) || !Array.isArray(row.approvals) ||
+      !Array.isArray(row.environments) || !Array.isArray(row.invariants)) {
+    throw acceptanceMalformed();
+  }
+  const coverage = row.acceptance_coverage as Record<string, unknown>;
+  if (!Number.isSafeInteger(coverage.total) || (coverage.total as number) < 0 ||
+      !Number.isSafeInteger(coverage.covered) || (coverage.covered as number) < 0 ||
+      !Array.isArray(coverage.uncovered)) {
+    throw acceptanceMalformed();
+  }
+  const projects = row.projects.map((project: unknown) => {
+    if (!project || typeof project !== 'object' || Array.isArray(project)) throw acceptanceMalformed();
+    const block = project as Record<string, unknown>;
+    if (typeof block.project_id !== 'string' || !UUID_SHAPE.test(block.project_id) ||
+        typeof block.project_slug !== 'string' || !block.project_slug.trim() ||
+        typeof block.project_name !== 'string' || !block.project_name.trim() ||
+        typeof block.delivery_status !== 'string' || !block.delivery_status.trim() ||
+        typeof block.ci_failed !== 'boolean' ||
+        !Array.isArray(block.inconsistencies) || !Array.isArray(block.work_items) ||
+        !Array.isArray(block.test_cases)) {
+      throw acceptanceMalformed();
+    }
+    return {
+      project_id: block.project_id, project_slug: block.project_slug, project_name: block.project_name,
+      delivery_status: block.delivery_status as EvidenceDeliveryStatus, ci_failed: block.ci_failed,
+      inconsistencies: (block.inconsistencies as unknown[]).map(entry => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw acceptanceMalformed();
+        const mark = entry as Record<string, unknown>;
+        if (mark.kind !== 'head_mismatch' && mark.kind !== 'base_rebased') throw acceptanceMalformed();
+        return {
+          kind: mark.kind as EvidenceInconsistencyView['kind'],
+          recorded_head_sha: (mark.recorded_head_sha ?? null) as string | null,
+          actual_head_sha: (mark.actual_head_sha ?? null) as string | null,
+          base_sha: (mark.base_sha ?? null) as string | null,
+        };
+      }),
+      // The per-work-item evidence rows are exactly the read-only evidence contract of WB-020.
+      work_items: (block.work_items as unknown[]).map(item => decodeEvidenceRow(item)),
+      test_cases: (block.test_cases as unknown[]).map(entry => decodeAcceptanceCase(entry)),
+    };
+  });
+  return {
+    kind: 'requirement_acceptance_report',
+    requirement_id: row.requirement_id,
+    requirement_key: row.requirement_key,
+    title: row.title,
+    requirement_version_id: row.requirement_version_id,
+    version: row.version as number,
+    version_sha256: row.version_sha256,
+    collected_at: row.collected_at,
+    head_sha256: row.head_sha256 as string | null,
+    acceptance_coverage: {
+      total: coverage.total as number, covered: coverage.covered as number,
+      uncovered: (coverage.uncovered as unknown[]).map(id => {
+        if (typeof id !== 'string' || !id.trim()) throw acceptanceMalformed();
+        return id;
+      }),
+    },
+    subtasks: (row.subtasks as unknown[]).map(subtask => {
+      if (!subtask || typeof subtask !== 'object' || Array.isArray(subtask)) throw acceptanceMalformed();
+      const entry = subtask as Record<string, unknown>;
+      if (typeof entry.id !== 'string' || !entry.id.trim() ||
+          typeof entry.project_slug !== 'string' || typeof entry.project_name !== 'string' ||
+          typeof entry.title !== 'string' || !entry.title.trim() ||
+          typeof entry.status !== 'string' || !entry.status.trim()) {
+        throw acceptanceMalformed();
+      }
+      return {
+        id: entry.id, project_slug: entry.project_slug,
+        project_name: entry.project_name, title: entry.title, status: entry.status,
+      };
+    }),
+    projects,
+    suites: (row.suites as unknown[]).map(suite => {
+      if (!suite || typeof suite !== 'object' || Array.isArray(suite)) throw acceptanceMalformed();
+      const entry = suite as Record<string, unknown>;
+      if (typeof entry.suite_id !== 'string' || !entry.suite_id.trim() ||
+          !(entry.run_id === null || (typeof entry.run_id === 'string' && UUID_SHAPE.test(entry.run_id))) ||
+          !(entry.status === null || (typeof entry.status === 'string' && entry.status.trim())) ||
+          !(entry.code_commit_sha === null ||
+            (typeof entry.code_commit_sha === 'string' && SHA40.test(entry.code_commit_sha))) ||
+          !(entry.started_at === null || (typeof entry.started_at === 'string' && entry.started_at.trim()))) {
+        throw acceptanceMalformed();
+      }
+      return {
+        suite_id: entry.suite_id, run_id: entry.run_id as string | null,
+        status: entry.status as string | null, code_commit_sha: entry.code_commit_sha as string | null,
+        started_at: entry.started_at as string | null,
+      };
+    }),
+    approvals: (row.approvals as unknown[]).map(approval => {
+      if (!approval || typeof approval !== 'object' || Array.isArray(approval)) throw acceptanceMalformed();
+      const entry = approval as Record<string, unknown>;
+      if (typeof entry.id !== 'string' || !UUID_SHAPE.test(entry.id) ||
+          typeof entry.run_id !== 'string' || !UUID_SHAPE.test(entry.run_id) ||
+          typeof entry.decision !== 'string' || !entry.decision.trim() ||
+          typeof entry.actor !== 'string' || !entry.actor.trim() ||
+          typeof entry.created_at !== 'string' || !entry.created_at.trim()) {
+        throw acceptanceMalformed();
+      }
+      return {
+        id: entry.id, run_id: entry.run_id, decision: entry.decision,
+        actor: entry.actor, created_at: entry.created_at,
+      };
+    }),
+    environments: (row.environments as unknown[]).map(environment => {
+      if (!environment || typeof environment !== 'object' || Array.isArray(environment)) {
+        throw acceptanceMalformed();
+      }
+      const entry = environment as Record<string, unknown>;
+      if (typeof entry.suite_id !== 'string' || !entry.suite_id.trim() ||
+          !(entry.environment_id === null ||
+            (typeof entry.environment_id === 'string' && entry.environment_id.trim())) ||
+          !entry.services || typeof entry.services !== 'object' || Array.isArray(entry.services)) {
+        throw acceptanceMalformed();
+      }
+      return {
+        suite_id: entry.suite_id, environment_id: entry.environment_id as string | null,
+        services: entry.services as Record<string, unknown>,
+      };
+    }),
+    invariants: (row.invariants as unknown[]).map(entry => decodeAcceptanceInvariant(entry)),
+  };
+}
+
+function decodeAcceptanceRecord(value: unknown): AcceptanceRecordView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw acceptanceMalformed();
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || !UUID_SHAPE.test(row.id) ||
+      typeof row.requirement_id !== 'string' || !UUID_SHAPE.test(row.requirement_id) ||
+      typeof row.requirement_version_id !== 'string' || !UUID_SHAPE.test(row.requirement_version_id) ||
+      !Number.isSafeInteger(row.version) || (row.version as number) < 1 ||
+      typeof row.version_sha256 !== 'string' || !SHA64_SHAPE.test(row.version_sha256) ||
+      !ACCEPTANCE_DECISIONS_VIEW.includes(row.decision as AcceptanceDecisionState) ||
+      !(row.reason === null || (typeof row.reason === 'string' && row.reason.trim())) ||
+      typeof row.report_id !== 'string' || !UUID_SHAPE.test(row.report_id) ||
+      typeof row.actor !== 'string' || !row.actor.trim() ||
+      !Number.isSafeInteger(row.revision) || (row.revision as number) < 1 ||
+      typeof row.created_at !== 'string' || !row.created_at.trim()) {
+    throw acceptanceMalformed();
+  }
+  return {
+    id: row.id, requirement_id: row.requirement_id, requirement_version_id: row.requirement_version_id,
+    version: row.version as number, version_sha256: row.version_sha256,
+    decision: row.decision as AcceptanceDecisionState,
+    reason: row.reason as string | null, report_id: row.report_id, actor: row.actor,
+    revision: row.revision as number, created_at: row.created_at,
+  };
+}
+
+function decodeAcceptanceEvent(value: unknown): AcceptanceEventView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw acceptanceMalformed();
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || !UUID_SHAPE.test(row.id) ||
+      typeof row.record_id !== 'string' || !UUID_SHAPE.test(row.record_id) ||
+      typeof row.actor !== 'string' || !row.actor.trim() ||
+      !ACCEPTANCE_EVENT_ACTIONS_VIEW.includes(row.action as AcceptanceEventView['action']) ||
+      !row.detail || typeof row.detail !== 'object' || Array.isArray(row.detail) ||
+      typeof row.created_at !== 'string' || !row.created_at.trim()) {
+    throw acceptanceMalformed();
+  }
+  return {
+    id: row.id, record_id: row.record_id, actor: row.actor,
+    action: row.action as AcceptanceEventView['action'],
+    detail: row.detail as Record<string, unknown>, created_at: row.created_at,
+  };
+}
+
+/** The overview: terminal decisions, snapshot metadata, and the audit trail, each strict. */
+export function decodeAcceptanceOverview(value: unknown): AcceptanceOverviewView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw acceptanceMalformed();
+  const row = value as Record<string, unknown>;
+  if (!Array.isArray(row.records) || !Array.isArray(row.reports) || !Array.isArray(row.events)) {
+    throw acceptanceMalformed();
+  }
+  const reports = row.reports.map((report: unknown) => {
+    if (!report || typeof report !== 'object' || Array.isArray(report)) throw acceptanceMalformed();
+    const meta = report as Record<string, unknown>;
+    if (typeof meta.id !== 'string' || !UUID_SHAPE.test(meta.id) ||
+        typeof meta.requirement_id !== 'string' || !UUID_SHAPE.test(meta.requirement_id) ||
+        typeof meta.requirement_version_id !== 'string' || !UUID_SHAPE.test(meta.requirement_version_id) ||
+        !Number.isSafeInteger(meta.version) || (meta.version as number) < 1 ||
+        typeof meta.version_sha256 !== 'string' || !SHA64_SHAPE.test(meta.version_sha256) ||
+        typeof meta.report_sha256 !== 'string' || !SHA64_SHAPE.test(meta.report_sha256) ||
+        typeof meta.actor !== 'string' || !meta.actor.trim() ||
+        typeof meta.created_at !== 'string' || !meta.created_at.trim()) {
+      throw acceptanceMalformed();
+    }
+    return {
+      id: meta.id, requirement_id: meta.requirement_id, requirement_version_id: meta.requirement_version_id,
+      version: meta.version as number, version_sha256: meta.version_sha256, report_sha256: meta.report_sha256,
+      actor: meta.actor, created_at: meta.created_at,
+    };
+  });
+  const recordIds = new Set(row.records.map((entry: unknown) => decodeAcceptanceRecord(entry).id));
+  const events = row.events.map((event: unknown) => {
+    const decoded = decodeAcceptanceEvent(event);
+    if (!recordIds.has(decoded.record_id)) throw acceptanceMalformed();
+    return decoded;
+  });
+  return {
+    records: row.records.map((entry: unknown) => decodeAcceptanceRecord(entry)),
+    reports, events,
+  };
+}
+
+export function decodeAcceptancePreview(value: unknown): AcceptancePreviewView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw acceptanceMalformed();
+  const row = value as Record<string, unknown>;
+  if (typeof row.collected_at !== 'string' || !row.collected_at.trim() ||
+      typeof row.report_sha256 !== 'string' || !SHA64_SHAPE.test(row.report_sha256) ||
+      typeof row.facts_sha256 !== 'string' || !SHA64_SHAPE.test(row.facts_sha256)) {
+    throw acceptanceMalformed();
+  }
+  return {
+    collected_at: row.collected_at,
+    report: decodeAcceptanceReport(row.report),
+    report_sha256: row.report_sha256, facts_sha256: row.facts_sha256,
+  };
+}
+
+function decodeAcceptanceStoredReport(value: unknown): AcceptanceStoredReportView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw acceptanceMalformed();
+  const row = value as Record<string, unknown>;
+  const meta = {
+    id: row.id, requirement_id: row.requirement_id, requirement_version_id: row.requirement_version_id,
+    version_sha256: row.version_sha256, report_sha256: row.report_sha256,
+    actor: row.actor, created_at: row.created_at,
+  };
+  const decodedMeta = decodeAcceptanceReportMeta(meta);
+  if (!Array.isArray(row.invariants)) throw acceptanceMalformed();
+  return {
+    ...decodedMeta,
+    report: decodeAcceptanceReport(row.report),
+    invariants: (row.invariants as unknown[]).map(entry => decodeAcceptanceInvariant(entry)),
+  };
+}
+
+function decodeAcceptanceReportMeta(value: unknown): AcceptanceReportMetaView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw acceptanceMalformed();
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || !UUID_SHAPE.test(row.id) ||
+      typeof row.requirement_id !== 'string' || !UUID_SHAPE.test(row.requirement_id) ||
+      typeof row.requirement_version_id !== 'string' || !UUID_SHAPE.test(row.requirement_version_id) ||
+      !Number.isSafeInteger(row.version) || (row.version as number) < 1 ||
+      typeof row.version_sha256 !== 'string' || !SHA64_SHAPE.test(row.version_sha256) ||
+      typeof row.report_sha256 !== 'string' || !SHA64_SHAPE.test(row.report_sha256) ||
+      typeof row.actor !== 'string' || !row.actor.trim() ||
+      typeof row.created_at !== 'string' || !row.created_at.trim()) {
+    throw acceptanceMalformed();
+  }
+  return {
+    id: row.id, requirement_id: row.requirement_id, requirement_version_id: row.requirement_version_id,
+    version: row.version as number, version_sha256: row.version_sha256, report_sha256: row.report_sha256,
+    actor: row.actor, created_at: row.created_at,
+  };
+}
+
+function decodeAcceptanceDecisionAnswer(value: unknown): AcceptanceDecisionAnswerView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw acceptanceMalformed();
+  const row = value as Record<string, unknown>;
+  const record = decodeAcceptanceRecord(row.record);
+  const stored = decodeAcceptanceStoredReport(row.report);
+  if (record.report_id !== stored.id) throw acceptanceMalformed();
+  return { record, report: stored, event: decodeAcceptanceEvent(row.event) };
+}
+
+/** The version's aggregate report, built fresh — a preview persists nothing. */
+export async function getAcceptancePreview(
+  requirementId: string, options: { version?: number } = {}, signal?: AbortSignal,
+): Promise<AcceptancePreviewView> {
+  if (!UUID_SHAPE.test(requirementId)) throw new ApiError('需求 ID 无效', 400);
+  let path = `/api/requirements/${requirementId}/acceptance/preview`;
+  if (options.version !== undefined) {
+    if (!Number.isSafeInteger(options.version) || options.version < 1) throw new ApiError('版本号无效', 400);
+    path += `?version=${options.version}`;
+  }
+  return requestJson(path, decodeAcceptancePreview, signal);
+}
+
+/** The overview: every terminal decision, snapshot metadata and the audit trail. */
+export function getAcceptanceOverview(requirementId: string, signal?: AbortSignal): Promise<AcceptanceOverviewView> {
+  if (!UUID_SHAPE.test(requirementId)) throw new ApiError('需求 ID 无效', 400);
+  return requestJson(`/api/requirements/${requirementId}/acceptance`, decodeAcceptanceOverview, signal);
+}
+
+/** One frozen snapshot with its parsed body — the history drill-down. */
+export async function getAcceptanceReport(
+  requirementId: string, reportId: string, signal?: AbortSignal,
+): Promise<AcceptanceStoredReportView> {
+  if (!UUID_SHAPE.test(requirementId) || !UUID_SHAPE.test(reportId)) throw new ApiError('ID 无效', 400);
+  try {
+    return await requestJson(`/api/requirements/${requirementId}/acceptance/reports/${reportId}`,
+      (value: unknown) => {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) throw acceptanceMalformed();
+        return decodeAcceptanceStoredReport((value as Record<string, unknown>).report);
+      }, signal);
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) throw new ApiError('这份报告不存在', 404);
+    throw error;
+  }
+}
+
+/** Posts one decision; the answer carries the record, the frozen snapshot and the audit event. */
+async function postAcceptanceDecision(
+  requirementId: string, path: 'accept' | 'reject',
+  input: { version: number; actor: string; reason?: string; expectedReportId?: string },
+  signal?: AbortSignal,
+): Promise<AcceptanceDecisionAnswerView> {
+  if (!UUID_SHAPE.test(requirementId)) throw new ApiError('需求 ID 无效', 400);
+  if (!Number.isSafeInteger(input.version) || input.version < 1) throw new ApiError('版本号无效', 400);
+  if (!input.actor.trim() || input.actor.trim().length > 100) throw new ApiError('请填写操作人', 400);
+  if (path === 'reject' && (!input.reason || !input.reason.trim())) throw new ApiError('驳回必须填写原因', 400);
+  let response: Response;
+  try {
+    response = await fetch(`/api/requirements/${requirementId}/acceptance/${path}`, {
+      method: 'POST', signal, cache: 'no-store',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        version: input.version, actor: input.actor.trim(),
+        ...(input.reason === undefined ? {} : { reason: input.reason }),
+        ...(input.expectedReportId === undefined ? {} : { expectedReportId: input.expectedReportId }),
+      }),
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new ApiError('无法连接本地 API，请确认服务已启动');
+  }
+  if (!response.ok) {
+    const message = await acceptanceRejectionReason(response);
+    throw new ApiError(message, response.status);
+  }
+  let payload: unknown;
+  try { payload = await response.json(); }
+  catch { throw new ApiError('API 返回无效 JSON', response.status); }
+  try { return decodeAcceptanceDecisionAnswer(payload); }
+  catch (error) {
+    if (error instanceof ApiError) throw error;
+    throw new ApiError('API 返回的数据结构不正确', response.status);
+  }
+}
+
+/** Reads the 409 body's per-invariant reasons into one readable line; unknown bodies get the status. */
+async function acceptanceRejectionReason(response: Response): Promise<string> {
+  try {
+    const payload = (await response.json()) as { error?: unknown; invariants?: unknown } | null;
+    const base = typeof payload?.error === 'string' && payload.error.trim() ? payload.error : '';
+    if (base === '验收硬性不变量未满足' && Array.isArray(payload?.invariants)) {
+      const failed = (payload!.invariants as Array<{ id?: unknown; reason?: unknown }>)
+        .filter(entry => entry && typeof entry === 'object' && entry.id !== undefined && entry.reason)
+        .map(entry => `${entry.id}：${entry.reason}`);
+      if (failed.length > 0) return `${base}（${failed.join('；')}）`;
+    }
+    return base || `API 请求失败：HTTP ${response.status}`;
+  } catch {
+    return `API 请求失败：HTTP ${response.status}`;
+  }
+}
+
+/** One acceptance. The invariants gate on the server; a 409 here carries the per-item reasons. */
+export function acceptRequirement(
+  requirementId: string, input: { version: number; actor: string; expectedReportId?: string },
+  signal?: AbortSignal,
+): Promise<AcceptanceDecisionAnswerView> {
+  return postAcceptanceDecision(requirementId, 'accept', input, signal);
+}
+
+/** One rejection. The reason is required; it works whether or not the invariants pass. */
+export function rejectRequirement(
+  requirementId: string, input: { version: number; actor: string; reason: string; expectedReportId?: string },
+  signal?: AbortSignal,
+): Promise<AcceptanceDecisionAnswerView> {
+  return postAcceptanceDecision(requirementId, 'reject', input, signal);
+}
+
+/** Links a rejected version to the draft the restore path created; two audit events land. */
+export async function linkAcceptanceRework(
+  requirementId: string, input: { version: number; newVersion: number; actor: string },
+  signal?: AbortSignal,
+): Promise<AcceptanceEventView[]> {
+  if (!UUID_SHAPE.test(requirementId)) throw new ApiError('需求 ID 无效', 400);
+  if (!Number.isSafeInteger(input.version) || input.version < 1 ||
+      !Number.isSafeInteger(input.newVersion) || input.newVersion < 1) {
+    throw new ApiError('版本号无效', 400);
+  }
+  if (!input.actor.trim()) throw new ApiError('请填写操作人', 400);
+  let response: Response;
+  try {
+    response = await fetch(`/api/requirements/${requirementId}/acceptance/rework-link`, {
+      method: 'POST', signal, cache: 'no-store',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ version: input.version, newVersion: input.newVersion, actor: input.actor.trim() }),
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new ApiError('无法连接本地 API，请确认服务已启动');
+  }
+  if (!response.ok) throw new ApiError(await acceptanceRejectionReason(response), response.status);
+  let payload: unknown;
+  try { payload = await response.json(); }
+  catch { throw new ApiError('API 返回无效 JSON', response.status); }
+  try {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
+        !Array.isArray((payload as Record<string, unknown>).events)) {
+      throw acceptanceMalformed();
+    }
+    return ((payload as Record<string, unknown>).events as unknown[]).map(entry => decodeAcceptanceEvent(entry));
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    throw new ApiError('API 返回的数据结构不正确', response.status);
+  }
+}

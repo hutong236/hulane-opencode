@@ -40,8 +40,8 @@ test('a version-16 database gains the recovery_operations table on the next star
   try {
     const applied = database.connection.prepare(
       'SELECT version, name FROM schema_migrations ORDER BY version').all() as Array<{ version: number; name: string }>;
-    assert.deepEqual(applied.at(-1), { version: 18, name: 'test_runs' });
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 18);
+    assert.deepEqual(applied.at(-1), { version: 19, name: 'requirement_acceptance' });
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 19);
     assert.equal(applyMigrations(database.connection), BASE_MIGRATIONS.length);
     // The scaffold rows the database already carried are byte-identical: migration 17 added a table only.
     const items = database.connection.prepare('SELECT id, status FROM work_items').all() as

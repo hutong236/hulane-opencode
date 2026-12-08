@@ -833,6 +833,76 @@ CREATE TABLE test_run_cases (
 CREATE INDEX ix_test_run_cases_run ON test_run_cases(run_id, case_id);
 `,
   },
+  {
+    version: 19,
+    name: 'requirement_acceptance',
+    // WB-024: the requirement-level acceptance domain — an audit layer beside the requirements state machine,
+    // never a replacement for it (D4: requirements.status is not touched here). One terminal decision per
+    // requirement version (UNIQUE, D2): re-opening a decision means producing a new version, never editing the
+    // row. Every record carries the version's content sha256 so a decision alone proves what was accepted or
+    // rejected, and the decision-time report is frozen as an immutable snapshot (report_json + its sha256 +
+    // the per-invariant verdicts) with the no-update/no-delete triggers of the requirement_versions precedent.
+    // `reason` must be present exactly when the decision is a rejection (the recovery_operations style). The
+    // record's `revision` is the house CAS column; no UPDATE path exists in this migration — the row is final
+    // by ruling D2, so it is reserved, not used. `requirement_acceptance_events` appends the audit trail
+    // (decision, rework requested, rework linked to the new draft version). Purely additive: no ALTER, no
+    // rebuild, no backfill.
+    sql: `
+CREATE TABLE requirement_acceptance_reports (
+  id TEXT PRIMARY KEY NOT NULL,
+  requirement_id TEXT NOT NULL REFERENCES requirements(id) ON DELETE RESTRICT,
+  requirement_version_id TEXT NOT NULL REFERENCES requirement_versions(id) ON DELETE RESTRICT,
+  version_sha256 TEXT NOT NULL CHECK(length(version_sha256) = 64),
+  report_json TEXT NOT NULL CHECK(json_valid(report_json)),
+  report_sha256 TEXT NOT NULL CHECK(length(report_sha256) = 64),
+  invariants_json TEXT NOT NULL CHECK(json_valid(invariants_json)),
+  actor TEXT NOT NULL CHECK(length(actor) BETWEEN 1 AND 100),
+  created_at TEXT NOT NULL,
+  CHECK(length(id) = 36)
+);
+
+CREATE TRIGGER requirement_acceptance_reports_no_update
+BEFORE UPDATE ON requirement_acceptance_reports
+BEGIN
+  SELECT RAISE(ABORT, 'requirement_acceptance_reports rows are immutable');
+END;
+
+CREATE TRIGGER requirement_acceptance_reports_no_delete
+BEFORE DELETE ON requirement_acceptance_reports
+BEGIN
+  SELECT RAISE(ABORT, 'requirement_acceptance_reports rows are immutable');
+END;
+
+CREATE TABLE requirement_acceptance_records (
+  id TEXT PRIMARY KEY NOT NULL,
+  requirement_id TEXT NOT NULL REFERENCES requirements(id) ON DELETE RESTRICT,
+  requirement_version_id TEXT NOT NULL REFERENCES requirement_versions(id) ON DELETE RESTRICT,
+  version_sha256 TEXT NOT NULL CHECK(length(version_sha256) = 64),
+  decision TEXT NOT NULL CHECK(decision IN ('accepted','rejected')),
+  reason TEXT CHECK((decision = 'rejected') = (reason IS NOT NULL)),
+  report_id TEXT NOT NULL REFERENCES requirement_acceptance_reports(id) ON DELETE RESTRICT,
+  actor TEXT NOT NULL CHECK(length(actor) BETWEEN 1 AND 100),
+  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision >= 1),
+  created_at TEXT NOT NULL,
+  UNIQUE(requirement_version_id),
+  CHECK(length(id) = 36)
+);
+
+CREATE TABLE requirement_acceptance_events (
+  id TEXT PRIMARY KEY NOT NULL,
+  record_id TEXT NOT NULL REFERENCES requirement_acceptance_records(id) ON DELETE RESTRICT,
+  actor TEXT NOT NULL CHECK(length(actor) BETWEEN 1 AND 100),
+  action TEXT NOT NULL CHECK(action IN ('accepted','rejected','rework_requested','rework_linked')),
+  detail_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(detail_json)),
+  created_at TEXT NOT NULL,
+  CHECK(length(id) = 36)
+);
+
+CREATE INDEX ix_acceptance_records_requirement ON requirement_acceptance_records(requirement_id, created_at);
+CREATE INDEX ix_acceptance_reports_requirement ON requirement_acceptance_reports(requirement_id, created_at);
+CREATE INDEX ix_acceptance_events_record ON requirement_acceptance_events(record_id, created_at);
+`,
+  },
 ] as const;
 
 export const EXPECTED_TABLES = [
@@ -849,6 +919,7 @@ export const EXPECTED_TABLES = [
   'scheduler_tasks', 'scheduler_task_events',
   'recovery_operations',
   'test_runs', 'test_run_cases',
+  'requirement_acceptance_records', 'requirement_acceptance_reports', 'requirement_acceptance_events',
 ] as const;
 
 export function verifySchema(db: Sqlite.Database): void {
