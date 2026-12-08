@@ -45,10 +45,14 @@ Ports: CMDB `4101`, Automation `4102`, Monitoring `4103`. Override with `PORT`. 
 ```bash
 curl -s http://127.0.0.1:4101/health
 curl -s http://127.0.0.1:4101/api/assets
+curl -s -X POST -H 'content-type: application/json' \
+  -d '{"name":"audit-db","kind":"database","owner":"audit","environment":"dev"}' \
+  http://127.0.0.1:4101/api/assets
 curl -s http://127.0.0.1:4102/api/jobs
 curl -s -X POST -H 'content-type: application/json' \
-  -d '{"jobId":"job-001"}' http://127.0.0.1:4102/api/runs
+  -d '{"jobId":"job-001","environment":"prod"}' http://127.0.0.1:4102/api/runs
 curl -s 'http://127.0.0.1:4103/api/events?level=critical'
+curl -s 'http://127.0.0.1:4103/api/events?environment=prod'
 ```
 
 ## Fixtures and isolation
@@ -72,14 +76,16 @@ and no remote, which is what the registration expects. The API regression
 
 REQ-001 is the environment closed loop:
 
-1. CMDB adds `environment` (`dev`, `test`, `prod`) to every asset.
-2. Automation accepts an `environment` and executes only against a job of the same environment.
-3. Monitoring records an `environment` on events and filters events and alerts by it.
+1. CMDB adds `environment` (`dev`, `test`, `prod`) to every asset; `POST /api/assets` requires it and refuses an
+   unknown value with a 400.
+2. Automation accepts an `environment` and executes only against a job of the same environment; a mismatch is a
+   409 that records no run.
+3. Monitoring records an `environment` on events and alerts and filters both by it; an unknown environment is a
+   400.
 
-**The v1 examples intentionally stop short of this loop:** none of the three schemas contains an `environment`
-field. That gap is recorded in `contracts/req-001.json` (`status: "open"`, `knownGap`) and pinned by the API
-regression, so the baseline cannot pretend the requirement is already implemented. The contract lists the four
-acceptance cases that the next step must satisfy.
+**The v2 examples implement this loop** (`contracts/req-001.json`: `status: "closed"`, `exampleVersion: 2`), and
+the API regression `workbench/apps/api/test/wb-021-examples.spec.ts` pins it. The v1 baseline deliberately stopped
+short of the loop; that gap and its history live in the REQ-20 change archive.
 
 ## Verification
 
