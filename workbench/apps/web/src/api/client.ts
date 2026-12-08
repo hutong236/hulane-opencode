@@ -2844,3 +2844,225 @@ export function retrySchedulerTask(taskId: string, signal?: AbortSignal): Promis
   return schedulerAction(`/api/scheduler/tasks/${taskId}/retry`, signal);
 }
 
+
+// ---------------------------------------------------------------------------
+// The crash recovery channel of WB-019. The contract is intentionally strict,
+// the scheduler's shape again: only the states, scopes, classifications and
+// resolutions the database itself allows decode, the finding's history comes
+// verbatim from the API, and every disposition carries the revision the page
+// saw — a stale page is a 409 the person reloads, never a blind overwrite.
+// ---------------------------------------------------------------------------
+
+export type RecoveryStatusView = 'open' | 'resolved' | 'dismissed';
+
+export type RecoveryScopeView =
+  | 'job' | 'workflow_run' | 'workflow_step' | 'scheduler_task' | 'workspace' | 'work_item_link';
+
+export type RecoveryClassificationView = 'deterministic_replay' | 'reconciled' | 'needs_attention';
+
+export type RecoveryResolutionView = 'retried' | 'skipped' | 'confirmed_external' | 'repaired_local';
+
+export const RECOVERY_STATUS_FILTERS: readonly RecoveryStatusView[] = ['open', 'resolved', 'dismissed'];
+
+export const RECOVERY_RESOLUTIONS: readonly RecoveryResolutionView[] = [
+  'retried', 'skipped', 'confirmed_external', 'repaired_local',
+];
+
+const RECOVERY_HISTORY_ACTIONS = [
+  'finding_opened', 'external_timeout', 'resolved', 'dismissed',
+  'run_parked', 'run_resumed', 'step_requeued', 'job_requeued',
+];
+
+export interface RecoveryHistoryView {
+  at: string;
+  actor: string;
+  action: string;
+  detail: Record<string, unknown>;
+}
+
+export interface RecoveryOperationView {
+  id: string;
+  project_id: string;
+  project_slug: string;
+  project_name: string;
+  scope: RecoveryScopeView;
+  run_id: string | null;
+  step_key: string | null;
+  job_id: string | null;
+  task_id: string | null;
+  workspace_id: string | null;
+  work_item_link_id: string | null;
+  finding: {
+    local: Record<string, unknown>;
+    external: Record<string, unknown> | null;
+    readonly_tools: string[];
+    history: RecoveryHistoryView[];
+  };
+  classification: RecoveryClassificationView;
+  status: RecoveryStatusView;
+  resolution: RecoveryResolutionView | null;
+  revision: number;
+  actor: string;
+  created_at: string;
+  updated_at: string;
+}
+
+const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function decodeRecoveryHistory(value: unknown): RecoveryHistoryView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid recovery history entry');
+  const row = value as Record<string, unknown>;
+  if (typeof row.at !== 'string' || !row.at.trim() ||
+      typeof row.actor !== 'string' || !row.actor.trim() ||
+      typeof row.action !== 'string' || !RECOVERY_HISTORY_ACTIONS.includes(row.action) ||
+      !(row.detail && typeof row.detail === 'object' && !Array.isArray(row.detail))) {
+    throw new Error('Invalid recovery history entry');
+  }
+  return row as unknown as RecoveryHistoryView;
+}
+
+function decodeRecoveryOperation(value: unknown): RecoveryOperationView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid recovery operation');
+  const row = value as Record<string, unknown>;
+  const stringFields = ['id', 'project_id', 'project_slug', 'project_name', 'actor', 'created_at', 'updated_at'] as const;
+  const optionalFields = ['run_id', 'step_key', 'job_id', 'task_id', 'workspace_id', 'work_item_link_id'] as const;
+  if (stringFields.some(key => typeof row[key] !== 'string' || !(row[key] as string).trim()) ||
+      !UUID_SHAPE.test(row.id as string) || !UUID_SHAPE.test(row.project_id as string) ||
+      optionalFields.some(key => row[key] !== null && typeof row[key] !== 'string') ||
+      typeof row.revision !== 'number' || (row.revision as number) < 1 ||
+      !RECOVERY_STATUS_FILTERS.includes(row.status as RecoveryStatusView) ||
+      !(RECOVERY_RESOLUTIONS as readonly string[]).includes(row.resolution as string) && row.resolution !== null ||
+      !['job', 'workflow_run', 'workflow_step', 'scheduler_task', 'workspace', 'work_item_link']
+        .includes(row.scope as string) ||
+      !['deterministic_replay', 'reconciled', 'needs_attention'].includes(row.classification as string)) {
+    throw new Error('Invalid recovery operation');
+  }
+  const finding = row.finding;
+  if (!finding || typeof finding !== 'object' || Array.isArray(finding)) {
+    throw new Error('Invalid recovery operation');
+  }
+  const findingRow = finding as Record<string, unknown>;
+  if (!(findingRow.local && typeof findingRow.local === 'object' && !Array.isArray(findingRow.local)) ||
+      !(findingRow.external === null ||
+        (findingRow.external && typeof findingRow.external === 'object' && !Array.isArray(findingRow.external))) ||
+      !Array.isArray(findingRow.readonly_tools) ||
+      !findingRow.readonly_tools.every(tool => typeof tool === 'string') ||
+      !Array.isArray(findingRow.history)) {
+    throw new Error('Invalid recovery operation');
+  }
+  return {
+    ...row,
+    finding: {
+      local: findingRow.local as Record<string, unknown>,
+      external: findingRow.external as Record<string, unknown> | null,
+      readonly_tools: findingRow.readonly_tools as string[],
+      history: (findingRow.history as unknown[]).map(decodeRecoveryHistory),
+    },
+  } as unknown as RecoveryOperationView;
+}
+
+export function decodeRecoveryOperationList(value: unknown): RecoveryOperationView[] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new ApiError('API 返回的数据结构不正确');
+  }
+  const data = value as Record<string, unknown>;
+  if (!Array.isArray(data.operations)) throw new ApiError('API 返回的数据结构不正确');
+  const ids = new Set<string>();
+  return data.operations.map(item => {
+    const operation = decodeRecoveryOperation(item);
+    if (ids.has(operation.id)) throw new ApiError('API 返回的数据结构不正确');
+    ids.add(operation.id);
+    return operation;
+  });
+}
+
+export function decodeRecoveryOperationDetail(value: unknown): {
+  operation: RecoveryOperationView; history: RecoveryHistoryView[];
+} {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new ApiError('API 返回的数据结构不正确');
+  }
+  const data = value as Record<string, unknown>;
+  if (!Array.isArray(data.history)) throw new ApiError('API 返回的数据结构不正确');
+  return {
+    operation: decodeRecoveryOperation(data.operation),
+    history: data.history.map(decodeRecoveryHistory),
+  };
+}
+
+export function listRecoveryOperations(
+  filter: { status?: RecoveryStatusView; projectId?: string } = {}, signal?: AbortSignal,
+): Promise<RecoveryOperationView[]> {
+  const params = new URLSearchParams();
+  if (filter.status !== undefined) params.set('status', filter.status);
+  if (filter.projectId !== undefined) params.set('projectId', filter.projectId);
+  const query = params.toString();
+  return requestJson(`/api/recovery/operations${query === '' ? '' : `?${query}`}`, decodeRecoveryOperationList, signal);
+}
+
+export function getRecoveryOperation(
+  operationId: string, signal?: AbortSignal,
+): Promise<{ operation: RecoveryOperationView; history: RecoveryHistoryView[] }> {
+  if (!UUID_SHAPE.test(operationId)) return Promise.reject(new ApiError('恢复发现 ID 无效', 400));
+  return requestJson(`/api/recovery/operations/${operationId}`, decodeRecoveryOperationDetail, signal);
+}
+
+/** Every action names its actor and the revision the page saw: the CAS the repository guards with. */
+export async function resolveRecoveryOperation(
+  operationId: string, input: { resolution: RecoveryResolutionView; expectedRevision: number; detail?: Record<string, unknown> },
+  signal?: AbortSignal,
+): Promise<{ operation: RecoveryOperationView; replayed: boolean; applied: string[] }> {
+  if (!UUID_SHAPE.test(operationId)) return Promise.reject(new ApiError('恢复发现 ID 无效', 400));
+  return postJson(`/api/recovery/operations/${operationId}/resolve`, 'POST', {
+    resolution: input.resolution, expectedRevision: input.expectedRevision,
+    ...(input.detail === undefined ? {} : { detail: input.detail }), actor: 'web',
+  }, value => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid recovery answer');
+    const row = value as Record<string, unknown>;
+    if (typeof row.replayed !== 'boolean' || !Array.isArray(row.applied) ||
+        !row.applied.every(item => typeof item === 'string')) throw new Error('Invalid recovery answer');
+    return {
+      operation: decodeRecoveryOperation(row.operation),
+      replayed: row.replayed,
+      applied: row.applied as string[],
+    };
+  }, signal);
+}
+
+export async function dismissRecoveryOperation(
+  operationId: string, input: { expectedRevision: number; detail?: Record<string, unknown> },
+  signal?: AbortSignal,
+): Promise<{ operation: RecoveryOperationView; replayed: boolean }> {
+  if (!UUID_SHAPE.test(operationId)) return Promise.reject(new ApiError('恢复发现 ID 无效', 400));
+  return postJson(`/api/recovery/operations/${operationId}/dismiss`, 'POST', {
+    expectedRevision: input.expectedRevision,
+    ...(input.detail === undefined ? {} : { detail: input.detail }), actor: 'web',
+  }, value => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid recovery answer');
+    const row = value as Record<string, unknown>;
+    if (typeof row.replayed !== 'boolean') throw new Error('Invalid recovery answer');
+    return { operation: decodeRecoveryOperation(row.operation), replayed: row.replayed };
+  }, signal);
+}
+
+/**
+ * The controlled exit for a run parked with zero open findings (the disposition-deadlock's answer): the page
+ * names the parked status it saw — anything else comes back 409 and the page refreshes, never a blind write.
+ * A run the resume leaves fully settled answers `succeeded` with no advance enqueued.
+ */
+export async function resumeRecoveredRun(
+  runId: string, input: { expectedStatus: 'needs_attention' }, signal?: AbortSignal,
+): Promise<{ runId: string; status: string; applied: string[] }> {
+  if (!UUID_SHAPE.test(runId)) return Promise.reject(new ApiError('运行 ID 无效', 400));
+  return postJson(`/api/recovery/runs/${runId}/resume`, 'POST', {
+    expectedStatus: input.expectedStatus, actor: 'web',
+  }, value => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid recovery answer');
+    const row = value as Record<string, unknown>;
+    if (typeof row.run_id !== 'string' || typeof row.status !== 'string' ||
+        !Array.isArray(row.applied) || !row.applied.every(item => typeof item === 'string')) {
+      throw new Error('Invalid recovery answer');
+    }
+    return { runId: row.run_id, status: row.status, applied: row.applied as string[] };
+  }, signal);
+}

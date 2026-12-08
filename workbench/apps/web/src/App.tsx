@@ -9,6 +9,7 @@ import { ProjectList } from './components/ProjectList';
 import { Requirements } from './components/Requirements';
 import { RunMonitorPanel } from './components/RunMonitorPanel';
 import { SchedulerPanel } from './components/SchedulerPanel';
+import { RecoveryPanel } from './components/RecoveryPanel';
 import { WorkflowRunsPanel } from './components/WorkflowRunsPanel';
 import { ApprovalCenterPanel } from './components/ApprovalCenterPanel';
 import { ModelCatalogPanel } from './components/ModelCatalogPanel';
@@ -114,6 +115,9 @@ function WorkbenchShell() {
               {/* The cross-project scheduler's panel (WB-018) lives on the same monitoring page, below the
                 run monitor — the D4 ruling keeps the navigation and the page skeleton untouched. */}
               <SchedulerPanel />
+              {/* The crash recovery panel (WB-019) folds in the same way: findings and their human
+                dispositions, below the scheduler, no new route and no new dependency. */}
+              <RecoveryPanel />
             </Space>
             : section.path === '/workflows' ? <WorkflowRunsPanel />
             : section.path === '/approvals' ? <ApprovalCenterPanel />
