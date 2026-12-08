@@ -48,3 +48,24 @@ body { margin: 0; }
 .integration-seg i.pending { animation: integration-pending 1.4s ease-in-out infinite; }
 .integration-suite-strip { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-bottom: 14px; }
 .integration-state-body { min-height: 320px; display: flex; flex-direction: column; justify-content: center; }
+
+/* Acceptance report (WB-024): the per-case failure emphasis rides the same antd red ramp as the integration
+   panel's tokens, flipped by the shell's existing .theme-dark class. Everything else in the panel colors
+   itself from the antd theme tokens, so the dark algorithm owns the palette. */
+:root {
+  --acceptance-case-fail-bg: #fff1f0;
+}
+.theme-dark {
+  --acceptance-case-fail-bg: #2a1616;
+}
+.acceptance-case-fail > td { background: var(--acceptance-case-fail-bg); }
+.acceptance-case-fail > td.ant-table-cell-row-hover { background: var(--acceptance-case-fail-bg) !important; }
+
+/* The printable report: the decision actions and the card tool buttons leave the paper, and every
+   drill-down opens, so any scenario prints as a complete, readable report. */
+@media print {
+  .acceptance-actions,
+  .acceptance-head-extra { display: none !important; }
+  .acceptance-cases[hidden] { display: block !important; }
+}
+

@@ -8,6 +8,7 @@ import { SubtasksPanel } from './SubtasksPanel';
 import { WorkItemsPanel } from './WorkItemsPanel';
 import { RequirementDiffView } from './RequirementDiffView';
 import { EvidencePanel } from './EvidencePanel';
+import { AcceptancePanel } from './AcceptancePanel';
 import { SafeMarkdown } from './SafeMarkdown';
 import {
   ALLOWED_TRANSITIONS, ApiError, compareRequirementVersions, createRequirement, getRequirement, getRequirementDiff,
@@ -356,6 +357,9 @@ export function Requirements() {
         {/* The cross-project code evidence of WB-020 folds in below the details (the mount ruling: one
           requirement page carries every project's real code change; no new route, no new dependency). */}
         <EvidencePanel requirement={detail} />
+        {/* The requirement-level acceptance of WB-024 folds in below the evidence panel: the aggregate
+          report, the hard invariants, the decision actions and the version history — same page, same ruling. */}
+        <AcceptancePanel requirement={detail} />
       </>}
     </Modal>
 
