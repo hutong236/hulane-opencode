@@ -1,16 +1,22 @@
 # Hulane OpenCode V2 — 真实 GitHub 沙盒验收操作手册
 
-> **用途：** 该文档是验收操作计划，不是已经执行成功的报告。生产门禁的权威状态为 [Issue #3](https://github.com/hutong236/hulane-opencode/issues/3)。当前 `main` 合并开发基线 `db2815a2a694d5447d8ef61fc1148fa416446a09`， [CI 42936837021](https://github.com/hutong236/hulane-opencode/actions/runs/42936837021) 6/6 通过；**生产安全验收未完成，不允许由此推断可以正式发布**。
+> **用途：** 该文档是验收操作计划，不是已经执行成功的报告。生产门禁的权威状态为 [Issue #3](https://github.com/hutong236/hulane-opencode/issues/3)。当前 `main` 合并开发基线 `761e586`（PR #144,2026-12-09）；**生产安全验收未完成，不允许由此推断可以正式发布**。
 
-## 0. 已核验与阻塞（2026-11-17）
+## 0. 已核验与阻塞（2026-12-09 刷新；原表停留 2026-11-17，已被 REQ-22~32 推翻）
 
 | 检查 | 结果 | 证据 / 影响 |
 | --- | --- | --- |
-| `main` 合并后 GitHub Actions | PASS（6/6） | [run 42936837021](https://github.com/hutong236/hulane-opencode/actions/runs/42936837021)，SHA `db2815a...` |
-| 本仓库分支保护 | **FAIL** | GitHub `GET /branches/main`: `protected:false`，`required_status_checks.enforcement_level:off`，`contexts:[]` |
-| 本仓库 Repository Rulesets | **FAIL** | GitHub `GET /rulesets` 返回空列表（仅代表本仓库该接口所见规则；需管理员另核对继承规则） |
-| 分支保护配置权限 | **BLOCKED** | GitHub App `GET /branches/main/protection` HTTP 403，且当前连接不提供管理 Ruleset 的写接口 |
-| 独立私有沙盒、真实 Gate A/B/C 与 GHCR 签名 | **NOT RUN** | 尚未提供可用的隔离仓库与授权；不得在生产仓库做故障注入 |
+| `main` 合并后 GitHub Actions | PASS | 基线推进至 `761e586`（PR #144），runs 48283515785/48283515668 success（2026-12-09 实查，6/6 Job）；以 Actions 实时状态为准 |
+| 三沙盒仓库与沙盒 Ruleset | **PASS** | `hutong236/hulane-sandbox-{node,go,vue}` 已建（2026-12-04）；沙盒 main ruleset 全绿后受控合并，伪造/越权写被 GitHub 服务器真拒（REQ-22，归档证据在 #3/#135） |
+| 沙盒 Gate C 三仓复制 | **PASS** | node/go/vue 三沙箱注解标签 + 构建 + `delivery-metadata.json` 与 GHCR digest 一致 + attestation 双验（slsa/spdx）全过（REQ-27，Issue #135，runs 48247780059/48247786163） |
+| Shell 容器边界三探针 | **PASS** | OrbStack/Docker 29.8.2 容器内绝对路径越界写、`sh -c` 封装、symlink 穿透全部被真拦截 exit 1，宿主零产物；对照裸 macOS 同探针越界成功（REQ-24，Issue #129） |
+| 安装/升级/备份/恢复 | **PASS** | macOS ARM + Linux 容器双环境四阶段实跑达标（REQ-25，Issue #131；操作化手册见本档 §7 运维六环节）。注：REQ-27 行内 runs 48247780059/48247786163 属沙箱仓 `hulane-sandbox-go`/`hulane-sandbox-vue`，非本仓 |
+| 供应链/许可/依赖安全 | **PASS** | 来源与 License 有文档、OpenCode V2 2.2.7 beta 不宣称稳定（REQ-26，#133）；fastify 5.12.8/vite 6.4.6 修复升级后 `npm audit` = 0 vulnerabilities（REQ-28，#138） |
+| Workbench 回环 API 入口加固 | **PASS** | Origin/Host 校验（跨站+DNS rebinding 403 零副作用）+ 集中负向矩阵 + 威胁清单（REQ-32，#145；清单见 `docs/06`） |
+| 本仓库（hulane-opencode）自身分支保护/Ruleset | **FAIL（未变）** | 本仓 `main` 分支保护与 Rulesets 仍需管理员配置；`GET /branches/main/protection` 403 的管理权限缺口未变 |
+| 生产放行决策 | **BLOCKED** | #3 逐项 Gate A/B/C 全链复验、release attestation 与并发验收未完成；**#3 仅业主签字关闭**，不得以绿灯 CI 或本文任何 PASS 行推断放行 |
+
+刷新说明：本表为 REQ-32（工单 #145，Gate A 批准）按裁决 D3 刷新；2026-11-17 原表的「分支保护 FAIL / Rulesets FAIL / 沙盒 NOT RUN」三行结论已分别被 REQ-22（沙盒侧 PASS）与"本仓自身仍未配置（FAIL 未变）"取代，勿再引用旧表。
 
 ## 1. 管理员准备（必须在独立环境）
 
@@ -100,3 +106,18 @@ gh attestation verify \
 为每个场景保存：测试环境与仓库 URL（脱敏）、UTC 执行时间、Work Item ID、Issue/PR/Checks/Actions/Release URL、Head/Merge/Tag SHA、镜像 Digest、预期结果、实际结果、命令退出状态、至少一个失败/越权负向用例及其服务器端拒绝证据。按场景把链接汇总到 [Issue #3](https://github.com/hutong236/hulane-opencode/issues/3)，并且**只有实际运行且验证过的项目才勾选**。
 
 **放行条件：** 所有必须的服务端 Ruleset、Agent Shell 边界、Gate A/B/C、状态一致性、供应链签名和环境恢复通过，且管理者明确授权发布。未提供私有 sandbox 或仓库规则管理权限时，结果必须为 **BLOCKED**，不得以绿灯 CI、单元测试或文档宣称生产验收通过。
+
+## 7. 运维六环节操作（安装/升级/迁移/备份/恢复/回滚）
+
+> 本章为 REQ-32（工单 #145）交付的集中操作手册。四阶段双环境实跑证据见 REQ-25（Issue #131）；六项已实证边界的威胁面视角见 `docs/06`。
+
+| 环节 | 操作 | 实跑证据与语义 |
+| --- | --- | --- |
+| 安装 | `bin/install.mjs --project <repo>`（macOS ARM 与 Linux 容器均已实证）；安装前自动备份既有配置为 `<file>.hulane-opencode.bak.<timestamp>` | REQ-25 四阶段之新装：保全用户原有键，Agent/MCP/权限基线一致（Issue #131） |
+| 升级 | 对已安装仓库重复 install（内容哈希幂等）：无变化 0 备份；有变化先备份再写 | REQ-25 二次安装实跑：幂等 0 备份 |
+| 迁移 | Workbench SQLite 迁移随 API 启动自动追加（`schema_migrations` 逐版本 checksum 钉扎，当前 1..20）；迁移为纯追加语义，历史版本字节不回改 | 各 `*-upgrade.spec.ts`（v(N-1)→vN 升级零破坏）；migration checksum 列表（`project-remote-url.spec.ts`） |
+| 备份 | 安装器自动备份（上）；手工备份 = 复制 SQLite 数据目录与 `<file>.hulane-opencode.bak.*` | REQ-25：备份可恢复、`--force` fail-closed |
+| 恢复 | 从 `.bak.<timestamp>` 或数据目录副本写回；恢复后以 checksum 列表与 verifySchema 校验完整性 | REQ-25 恢复阶段实跑 |
+| 回滚 | 版本回退 = 先恢复备份再装旧版安装器；**迁移无 down-migration**（append-only 契约，历史迁移字节不回改），回滚语义 = 备份恢复到迁移前数据目录 | REQ-25 回退阶段 cmp 字节一致；迁移追加语义见 schema.ts 迁移契约 |
+
+注意：迁移回滚不是"反向 SQL"而是"备份恢复"——任何升级前先确认备份在位；`--force` 覆盖与备份行为见安装器实跑证据。
