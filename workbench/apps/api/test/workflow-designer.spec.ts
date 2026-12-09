@@ -384,3 +384,204 @@ test('unregistering a project leaves unbound drafts and their global rows untouc
   const count = f.db.connection.prepare('SELECT COUNT(*) AS n FROM projects').get() as { n: number };
   assert.equal(count.n, 0, 'the project itself is gone');
 });
+
+// ---------------------------------------------------------------------------
+// REQ-27 (WB-027 CP2): the TOCTOU settlement (D4) and the pointer wiring.
+// ---------------------------------------------------------------------------
+
+/** A second registered repository whose discovery knows no agents — the override target of case 2. */
+async function registerBareProject(f: Awaited<ReturnType<typeof setup>>) {
+  const bareRepo = join(f.temp, 'bare');
+  execFileSync('git', ['init', '-q', '-b', 'main', bareRepo]);
+  writeFileSync(join(bareRepo, 'README.md'), 'bare\n');
+  execFileSync('git', ['-C', bareRepo, 'add', '--', 'README.md']);
+  execFileSync('git', ['-C', bareRepo, '-c', 'user.name=Workbench Test', '-c', 'user.email=test@example.invalid',
+    '-c', 'commit.gpgsign=false', 'commit', '-qm', 'initial'], { stdio: 'ignore' });
+  const registered = await f.app.inject({
+    method: 'POST', url: '/api/projects', payload: { path: bareRepo, slug: 'bare', name: 'Bare' },
+  });
+  assert.equal(registered.statusCode, 201, registered.body);
+  return registered.json().id as string;
+}
+
+/** Seeds one execution work item over a fresh requirement version (the runs route's binding row). */
+function seedWorkItem(f: Awaited<ReturnType<typeof setup>>, itemId: string): void {
+  const requirement = f.db.requirements.create({
+    requirementKey: 'REQ-702',
+    content: {
+      title: '设计器接线', background: '', goal: '', scope: '', priority: 'medium', risk: '低',
+      environment: '', acceptanceCriteria: [{ id: 'AC-1', text: 'a' }],
+    },
+    actor: 'alice', summary: '初稿',
+  });
+  const versionId = f.db.requirements.versions(requirement.id).at(-1)!.id;
+  f.db.connection.prepare(`
+    INSERT INTO work_items(id, project_id, requirement_version_id, external_key, payload_json, created_at, updated_at)
+    VALUES (?, ?, ?, 'wb-027-pointer', '{}', ?, ?)
+  `).run(itemId, f.projectId, versionId, new Date().toISOString(), new Date().toISOString());
+}
+
+test('environment facts follow the draft binding first, the explicit projectId as override, and fail closed with neither (D4)', async (t) => {
+  const f = await setup('wb-api-designer-toctou-');
+  t.after(() => f.dispose());
+  const bareId = await registerBareProject(f);
+
+  // Case 1 — the draft's own binding is the default fact source: publishing without any body projectId
+  // assembles the facts from the bound project and the installed agent passes.
+  const bound = await f.createDraft({ name: 'toctou-bound', document: WITH_AGENT, projectId: f.projectId });
+  assert.equal(bound.statusCode, 201, bound.body);
+  const boundDraft = bound.json();
+  assert.equal(boundDraft.project_id, f.projectId);
+  const okBound = await f.app.inject({
+    method: 'POST', url: `/api/workflows/designer/drafts/${boundDraft.id}/publish`, payload: {},
+  });
+  assert.equal(okBound.statusCode, 200, okBound.body);
+  assert.equal(okBound.json().definition.version, 1);
+  // The preview rides the same fact source: valid, zero-write.
+  const previewBound = await f.app.inject({
+    method: 'POST', url: `/api/workflows/designer/drafts/${boundDraft.id}/preview`, payload: {},
+  });
+  assert.equal(previewBound.statusCode, 200);
+  assert.equal(previewBound.json().validation.valid, true, previewBound.body);
+
+  // Case 2 — the request's explicit projectId overrides the binding, in both directions: the bound
+  // project's facts are not used, and an unbound draft can borrow the facts of the named project.
+  const overrideRefused = await f.app.inject({
+    method: 'POST', url: `/api/workflows/designer/drafts/${boundDraft.id}/publish`,
+    payload: { projectId: bareId },
+  });
+  assert.equal(overrideRefused.statusCode, 400);
+  assert.match(overrideRefused.json().errors.join('; '), /worker-a/);
+  const unbound = await (await f.createDraft({ name: 'toctou-override', document: WITH_AGENT })).json();
+  const overrideGranted = await f.app.inject({
+    method: 'POST', url: `/api/workflows/designer/drafts/${unbound.id}/publish`,
+    payload: { projectId: f.projectId },
+  });
+  assert.equal(overrideGranted.statusCode, 200, overrideGranted.body);
+
+  // Case 3 — neither binding nor override keeps the fail-closed semantics: the publish is refused with
+  // the itemized environment error and nothing lands; the preview reports the same and writes nothing.
+  const unboundBefore = {
+    definitions: countOf(f.db, 'workflow_definitions'),
+    runs: countOf(f.db, 'workflow_runs'),
+    steps: countOf(f.db, 'workflow_steps'),
+    jobs: countOf(f.db, 'jobs'),
+  };
+  const refused = await f.app.inject({
+    method: 'POST', url: `/api/workflows/designer/drafts/${unbound.id}/publish`, payload: {},
+  });
+  assert.equal(refused.statusCode, 400);
+  assert.match(refused.json().error, /环境发现不可用/);
+  const previewRefused = await f.app.inject({
+    method: 'POST', url: `/api/workflows/designer/drafts/${unbound.id}/preview`, payload: {},
+  });
+  assert.equal(previewRefused.statusCode, 200);
+  assert.equal(previewRefused.json().validation.valid, false);
+  assert.match(previewRefused.json().validation.errors.join('; '), /环境发现不可用/);
+  assert.deepEqual({
+    definitions: countOf(f.db, 'workflow_definitions'),
+    runs: countOf(f.db, 'workflow_runs'),
+    steps: countOf(f.db, 'workflow_steps'),
+    jobs: countOf(f.db, 'jobs'),
+  }, unboundBefore, 'the fail-closed publish and the preview write nothing into the run-side tables');
+});
+
+test('publish backfills the pointer and the manifest lists it; the runs route starts by name from the pointer', async (t) => {
+  const f = await setup('wb-api-designer-byname-');
+  t.after(() => f.dispose());
+  const itemId = 'd1d1d1d1-0000-4000-8000-000000000001';
+  seedWorkItem(f, itemId);
+
+  const created = await f.createDraft({ name: 'pointer-flow', document: SIMPLE });
+  assert.equal(created.statusCode, 201, created.body);
+  const draft = created.json();
+  const published = await f.app.inject({
+    method: 'POST', url: `/api/workflows/designer/drafts/${draft.id}/publish`, payload: {},
+  });
+  assert.equal(published.statusCode, 200, published.body);
+  const definitionV1 = published.json().definition;
+  assert.equal(published.json().pointer.name, 'pointer-flow');
+
+  // The manifest: every current-version pointer, with its definition — the read-only list.
+  const manifest = await f.app.inject({ url: '/api/workflows/designer/published' });
+  assert.equal(manifest.statusCode, 200);
+  assert.deepEqual(manifest.json().published.map((row: { name: string; definition: { version: number } }) =>
+    [row.name, row.definition.version]), [['pointer-flow', 1]]);
+
+  // Start by name: the run freezes the bytes the pointer stands on, and the response names the version.
+  const started = await f.app.inject({
+    method: 'POST', url: '/api/workflows/runs', payload: { name: 'pointer-flow', workItemId: itemId },
+  });
+  assert.equal(started.statusCode, 201, started.body);
+  assert.equal(started.json().run.definition_id, definitionV1.id);
+  assert.equal(started.json().definition.id, definitionV1.id);
+  assert.equal(started.json().definition.version, 1);
+  const runDetail = await f.app.inject({ url: `/api/workflows/runs/${started.json().run.id}` });
+  assert.equal(runDetail.json().run.frozen_json, definitionV1.schema_json, 'the frozen bytes are the pointer version');
+
+  // Exactly one of the two: the ambiguous and empty inputs are refused, and the unknown name misses.
+  const both = await f.app.inject({
+    method: 'POST', url: '/api/workflows/runs',
+    payload: { name: 'pointer-flow', definitionId: definitionV1.id, workItemId: itemId },
+  });
+  assert.equal(both.statusCode, 400);
+  const neither = await f.app.inject({ method: 'POST', url: '/api/workflows/runs', payload: { workItemId: itemId } });
+  assert.equal(neither.statusCode, 400);
+  const ghost = await f.app.inject({
+    method: 'POST', url: '/api/workflows/runs', payload: { name: 'no-such-flow', workItemId: itemId },
+  });
+  assert.equal(ghost.statusCode, 404);
+  assert.equal(ghost.json().error, 'Workflow is not published');
+
+  // The definitionId path keeps its semantics; and after a second publish the pointer moved, so a new
+  // by-name start freezes the new version while the first run keeps its own bytes.
+  const legacy = await f.app.inject({
+    method: 'POST', url: '/api/workflows/runs', payload: { definitionId: definitionV1.id, workItemId: itemId },
+  });
+  assert.equal(legacy.statusCode, 201, legacy.body);
+  // A second draft with different bytes: the publish creates v2 and moves the pointer.
+  const second = await f.createDraft({
+    name: 'pointer-flow',
+    document: { steps: [{ key: 'intake', kind: 'intake' }, { key: 'extra', kind: 'intake', dependsOn: ['intake'] }] },
+  });
+  const republished = await f.app.inject({
+    method: 'POST', url: `/api/workflows/designer/drafts/${second.json().id}/publish`, payload: {},
+  });
+  assert.equal(republished.statusCode, 200, republished.body);
+  assert.equal(republished.json().definition.version, 2);
+  const startedAgain = await f.app.inject({
+    method: 'POST', url: '/api/workflows/runs', payload: { name: 'pointer-flow', workItemId: itemId },
+  });
+  assert.equal(startedAgain.statusCode, 201);
+  assert.equal(startedAgain.json().definition.version, 2);
+  const manifestAfter = await f.app.inject({ url: '/api/workflows/designer/published' });
+  assert.deepEqual(manifestAfter.json().published.map((row: { definition: { version: number } }) => row.definition.version), [2]);
+});
+
+test('the manifest and the refused by-name start write nothing: the read side stays read-only', async (t) => {
+  const f = await setup('wb-api-designer-quiet-');
+  t.after(() => f.dispose());
+  const created = await f.createDraft({ name: 'quiet-flow', document: SIMPLE });
+  const draft = created.json();
+  await f.app.inject({ method: 'POST', url: `/api/workflows/designer/drafts/${draft.id}/publish`, payload: {} });
+
+  const before = {
+    runs: countOf(f.db, 'workflow_runs'),
+    steps: countOf(f.db, 'workflow_steps'),
+    jobs: countOf(f.db, 'jobs'),
+    events: countOf(f.db, 'workflow_publish_events'),
+  };
+  const manifest = await f.app.inject({ url: '/api/workflows/designer/published' });
+  assert.equal(manifest.statusCode, 200);
+  const ghostStart = await f.app.inject({
+    method: 'POST', url: '/api/workflows/runs', payload: { name: 'quiet-flow', workItemId: 'd1d1d1d1-0000-4000-8000-000000000001' },
+  });
+  // The work item does not exist here: the refusal is the 404 of the missing binding row, and nothing writes.
+  assert.equal(ghostStart.statusCode, 404);
+  assert.deepEqual({
+    runs: countOf(f.db, 'workflow_runs'),
+    steps: countOf(f.db, 'workflow_steps'),
+    jobs: countOf(f.db, 'jobs'),
+    events: countOf(f.db, 'workflow_publish_events'),
+  }, before, 'the manifest read and the refused start left every table untouched');
+});

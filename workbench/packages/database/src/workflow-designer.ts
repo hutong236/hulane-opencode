@@ -404,8 +404,28 @@ export class WorkflowDesignerRepository {
     return rows.map(eventOf);
   }
 
-  /** The pointer upsert inside the publish transaction: one row per name, always pointing at a definition. */
-  private upsertPointer(definition: WorkflowDefinitionRecord, actor: string, now: string): WorkflowPublishedRecord {
+  /**
+   * Every current-version pointer, newest first, each with the definition it stands on. A read-only
+   * addition of REQ-27 (WB-027 CP2) for the start face and the template library's published list —
+   * the publish transaction, the rollback and the envelope semantics are untouched; this only reads.
+   */
+  publishedPointers(): Array<WorkflowPublishedRecord & { definition: WorkflowDefinitionRecord }> {
+    const rows = this.db.prepare(`${SELECT_POINTER} ORDER BY published_at DESC`).all() as PointerRow[];
+    const definitions = new WorkflowRepository(this.db);
+    return rows.flatMap(row => {
+      const definition = definitions.findDefinition(row.definition_id);
+      // Unreachable while the RESTRICT foreign key holds; a reader of pointers never repairs one.
+      return definition === null ? [] : [{ ...pointerOf(row), definition }];
+    });
+  }
+
+  /**
+   * The pointer upsert inside the publish transaction: one row per name, always pointing at a definition.
+   * Public since REQ-27 (WB-027 CP2) for the scheduler channel's pointer wiring — the dispatch binding
+   * get-or-creates the default template definition and backfills this name's pointer row through this
+   * very statement, unchanged; publish keeps calling it inside its own transaction as before.
+   */
+  upsertPointer(definition: WorkflowDefinitionRecord, actor: string, now: string): WorkflowPublishedRecord {
     this.db.prepare(`
       INSERT INTO workflow_published(name, definition_id, published_at, actor)
       VALUES (?, ?, ?, ?)

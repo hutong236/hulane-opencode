@@ -13,10 +13,13 @@ import { buildConfigScan, type ConfigScanOptions } from './config-scan.js';
  * single transaction; every failure maps to 400 (the itemized validation errors), 404 (unknown draft,
  * definition, project or pointer) or 409 (a CAS conflict) — never a local path in the response.
  *
- * Environment facts: a publish or preview may name the project the draft is bound to; when it does, the
- * read-only configuration discovery (WB-026 CP1) assembles the discovered agent/MCP lists and the publish
- * validation runs against them. Without a project (or with an unreadable one) a document holding agent/mcp
- * steps simply fails closed — the validation reports it, publish lands nothing.
+ * Environment facts (REQ-27 / WB-027 CP2, the TOCTOU settlement): a publish or preview assembles the
+ * discovered agent/MCP lists from the read-only configuration discovery (WB-026 CP1) for exactly one
+ * project, chosen in a fixed order — the draft's own `project_id` binding first, the request's explicit
+ * `projectId` as an override when provided, and when neither is present the facts stay undefined so a
+ * document holding agent/mcp steps fails closed exactly as before (the validation reports it, publish
+ * lands nothing). The facts are read fresh at request time from the draft row, never from a stale
+ * caller's copy.
  */
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -56,6 +59,16 @@ function environmentFacts(
     // The discovery is read-only but the world it reads can be broken: publish refuses rather than degrade.
     return undefined;
   }
+}
+
+/**
+ * The project the environment facts are assembled for (D4): the draft's own `project_id` binding is
+ * the default source of truth, the request's explicit `projectId` string overrides it, and when both
+ * are absent the undefined result keeps the existing fail-closed semantics for agent/mcp documents.
+ */
+function factsProjectOf(draft: { project_id: string | null }, body: Record<string, unknown>): string | undefined {
+  if (typeof body.projectId === 'string') return body.projectId;
+  return draft.project_id ?? undefined;
 }
 
 export function registerWorkflowDesignerRoutes(
@@ -132,7 +145,8 @@ export function registerWorkflowDesignerRoutes(
     try {
       const draft = designer().findDraft(request.params.id);
       if (draft === null) return reply.code(404).send({ error: 'Workflow draft not found' });
-      const facts = environmentFacts(database, body.projectId, scanOptions);
+      // D4: the draft's own binding is the default fact source; the explicit body projectId overrides.
+      const facts = environmentFacts(database, factsProjectOf(draft, body), scanOptions);
       const result = designer().publish(request.params.id, actorOf(body), {
         ...(facts === undefined ? {} : { facts }),
         ...(body.expectedRevision === undefined ? {} : { expectedRevision: body.expectedRevision as number }),
@@ -149,12 +163,17 @@ export function registerWorkflowDesignerRoutes(
     try {
       const draft = designer().findDraft(request.params.id);
       if (draft === null) return reply.code(404).send({ error: 'Workflow draft not found' });
-      const facts = environmentFacts(database, body.projectId, scanOptions);
+      // D4: same fact source order as publish — binding first, explicit override, else fail-closed.
+      const facts = environmentFacts(database, factsProjectOf(draft, body), scanOptions);
       return designer().preview(request.params.id, facts);
     } catch (error) {
       return failure(reply, error);
     }
   });
+
+  // The published manifest of REQ-27 (WB-027 CP2): every current-version pointer for the start face and
+  // the template library's published list. Read-only; the single-pointer route above stays untouched.
+  app.get(`${BASE}/published`, async () => ({ published: designer().publishedPointers() }));
 
   // ---- the published pointer ----------------------------------------------
 

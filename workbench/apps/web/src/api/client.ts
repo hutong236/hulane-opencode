@@ -1857,16 +1857,58 @@ export function getHulaneTemplate(signal?: AbortSignal): Promise<WorkflowDefinit
     };
   }, signal);
 }
+/**
+ * Starts a run: by an explicit definition version or by the workflow name (REQ-27 pointer wiring — the
+ * name path freezes the bytes the name's current publish pointer stands on). Exactly one of the two.
+ */
 export function startWorkflowRun(
-  input: { definitionId: string; workItemId: string }, signal?: AbortSignal,
-): Promise<{ run: { id: string; status: string }; steps: WorkflowStepRow[] }> {
+  input: { definitionId?: string; name?: string; workItemId: string }, signal?: AbortSignal,
+): Promise<{ run: { id: string; status: string; definition_id: string }; steps: WorkflowStepRow[];
+  definition: WorkflowDefinitionView }> {
+  if ((input.definitionId === undefined) === (input.name === undefined)) {
+    return Promise.reject(new ApiError('启动需要 definitionId 或 name 二选一，且只能提供其一', 400));
+  }
+  if (input.definitionId !== undefined && !UUID.test(input.definitionId)) {
+    return Promise.reject(new ApiError('定义 ID 无效', 400));
+  }
+  if (input.name !== undefined && !/^[a-z0-9][a-z0-9-_]{1,63}$/.test(input.name)) {
+    return Promise.reject(new ApiError('工作流名称需为 2–64 个小写字母、数字、连字符或下划线', 400));
+  }
   return postJson('/api/workflows/runs', 'POST', input, (value) => {
     if (!value || typeof value !== 'object' || !(value as { run?: unknown }).run ||
-        !Array.isArray((value as { steps?: unknown }).steps)) {
+        !Array.isArray((value as { steps?: unknown }).steps) ||
+        !(value as { definition?: unknown }).definition) {
       throw new Error('Invalid run start');
     }
-    return value as { run: { id: string; status: string }; steps: WorkflowStepRow[] };
+    const row = value as Record<string, unknown>;
+    const run = row.run as Record<string, unknown>;
+    if (typeof run.id !== 'string' || typeof run.status !== 'string' ||
+        typeof run.definition_id !== 'string') {
+      throw new Error('Invalid run start');
+    }
+    const definition = decodeDefinitionView(row.definition);
+    return {
+      run: { id: run.id as string, status: run.status as string, definition_id: run.definition_id as string },
+      steps: (row.steps as unknown[]) as WorkflowStepRow[],
+      definition,
+    };
   }, signal);
+}
+
+function decodeDefinitionView(value: unknown): WorkflowDefinitionView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid definition');
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || !UUID.test(row.id) ||
+      typeof row.name !== 'string' || !row.name ||
+      !Number.isSafeInteger(row.version) || (row.version as number) < 1 ||
+      typeof row.schema_sha256 !== 'string' || !SHA256.test(row.schema_sha256) ||
+      typeof row.created_at !== 'string' || !row.created_at) {
+    throw new Error('Invalid definition');
+  }
+  return {
+    id: row.id as string, name: row.name as string, version: row.version as number,
+    schema_sha256: row.schema_sha256 as string, created_at: row.created_at as string,
+  };
 }
 export function getWorkflowRun(runId: string, signal?: AbortSignal): Promise<WorkflowRunDetail> {
   return requestJson(`/api/workflows/runs/${runId}`, (value) => {
@@ -5101,4 +5143,345 @@ function decodeMcpProbe(value: unknown): McpProbeView {
 export function getMcpProbe(projectId: string, signal?: AbortSignal): Promise<McpProbeView> {
   if (!UUID.test(projectId)) return Promise.reject(new ApiError('项目 ID 无效', 400));
   return requestJson(`/api/projects/${projectId}/configuration/mcp-probe`, decodeMcpProbe, signal);
+}
+
+/* ------------- REQ-27 (WB-027 CP2) workflow designer drafts / publish / preview ------------- */
+
+/**
+ * The designer's HTTP client: the draft CRUD with its CAS revision, the publish, the read-only preview,
+ * the current-version pointer with its rollback and the versioned envelope. The contract is strict like
+ * every other panel's — nothing unvalidated reaches a render — and the refusals carry the same fixed
+ * Chinese wordings the CONFIG_REFUSAL_MESSAGES precedent established: codes are the contract, never
+ * displayed raw.
+ */
+
+export interface WorkflowDraftView {
+  id: string;
+  name: string;
+  /** The draft's own project binding (D4): the default source of the publish/preview environment facts. */
+  project_id: string | null;
+  document: { steps: unknown[] };
+  revision: number;
+  actor: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkflowPointerView {
+  name: string;
+  definition_id: string;
+  published_at: string;
+  actor: string;
+  definition: WorkflowDefinitionView;
+}
+
+export interface WorkflowPublishResultView {
+  definition: WorkflowDefinitionView;
+  pointer: WorkflowPointerView;
+  replayed: boolean;
+}
+
+export type WorkflowPreviewValidation =
+  | { valid: true; order: string[] }
+  | { valid: false; errors: string[] };
+
+export interface WorkflowPreviewView {
+  validation: WorkflowPreviewValidation;
+  order: string[];
+}
+
+export interface WorkflowEnvelopeView {
+  format: string;
+  version: number;
+  name: string;
+  document: { steps: unknown[] };
+  document_sha256: string;
+}
+
+/** The itemized publish/validation refusal: the list is what the preview drawer and the sidebar locate nodes by. */
+export class WorkflowDefinitionErrorsError extends ApiError {
+  constructor(readonly errors: string[]) {
+    super('发布校验未通过，逐项错误见清单', 400, 'invalid_definition');
+    this.name = 'WorkflowDefinitionErrorsError';
+  }
+}
+
+/** The fixed refusal wordings of the designer routes (codes are the contract, never displayed raw). */
+export const DESIGNER_REFUSAL_MESSAGES = {
+  draft_conflict: '草稿已被其他操作修改，请刷新草稿后重试',
+  pointer_conflict: '发布指针已被其他操作修改，请刷新后重试',
+  invalid_definition: '发布校验未通过，逐项错误见清单',
+  not_found: '草稿或工作流不存在',
+} as const;
+
+export type DesignerRefusalReason = keyof typeof DESIGNER_REFUSAL_MESSAGES;
+
+const WORKFLOW_NAME_PATTERN = /^[a-z0-9][a-z0-9-_]{1,63}$/;
+const ENVELOPE_FORMAT = 'hulane.workflow-envelope';
+
+function decodeDraft(value: unknown): WorkflowDraftView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid draft');
+  const row = value as Record<string, unknown>;
+  const documentJson = row.document_json;
+  if (typeof row.id !== 'string' || !UUID.test(row.id) ||
+      typeof row.name !== 'string' || !WORKFLOW_NAME_PATTERN.test(row.name) ||
+      !(row.project_id === null || (typeof row.project_id === 'string' && UUID.test(row.project_id))) ||
+      typeof documentJson !== 'string' ||
+      !Number.isSafeInteger(row.revision) || (row.revision as number) < 1 ||
+      typeof row.actor !== 'string' || !row.actor ||
+      typeof row.created_at !== 'string' || !row.created_at ||
+      typeof row.updated_at !== 'string' || !row.updated_at) {
+    throw new Error('Invalid draft');
+  }
+  let document: unknown;
+  try { document = JSON.parse(documentJson); }
+  catch { throw new Error('Invalid draft'); }
+  if (!document || typeof document !== 'object' || Array.isArray(document) ||
+      !Array.isArray((document as { steps?: unknown }).steps)) {
+    throw new Error('Invalid draft');
+  }
+  return {
+    id: row.id as string, name: row.name as string, project_id: row.project_id as string | null,
+    document: document as { steps: unknown[] }, revision: row.revision as number,
+    actor: row.actor as string, created_at: row.created_at as string, updated_at: row.updated_at as string,
+  };
+}
+
+function decodePointer(value: unknown, name?: string, fallbackDefinition?: WorkflowDefinitionView): WorkflowPointerView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid pointer');
+  const row = value as Record<string, unknown>;
+  if (typeof row.name !== 'string' || !WORKFLOW_NAME_PATTERN.test(row.name) ||
+      typeof row.definition_id !== 'string' || !UUID.test(row.definition_id) ||
+      typeof row.published_at !== 'string' || !row.published_at ||
+      typeof row.actor !== 'string' || !row.actor) {
+    throw new Error('Invalid pointer');
+  }
+  if (name !== undefined && row.name !== name) throw new Error('Invalid pointer');
+  // The publish result's pointer row carries no embedded definition (the repository's raw pointer);
+  // the published definition rides beside it, so the caller's fallback fills it in. The manifest
+  // route embeds it, and there the embedded one is required.
+  if (fallbackDefinition === undefined && row.definition === undefined) {
+    throw new Error('Invalid pointer');
+  }
+  return {
+    name: row.name as string, definition_id: row.definition_id as string,
+    published_at: row.published_at as string, actor: row.actor as string,
+    definition: fallbackDefinition ?? decodeDefinitionView(row.definition),
+  };
+}
+
+function decodePublishResult(value: unknown): WorkflowPublishResultView {
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      typeof (value as { replayed?: unknown }).replayed !== 'boolean') {
+    throw new Error('Invalid publish result');
+  }
+  const row = value as Record<string, unknown>;
+  const definition = decodeDefinitionView(row.definition);
+  return {
+    definition,
+    pointer: decodePointer(row.pointer, undefined, definition),
+    replayed: row.replayed as boolean,
+  };
+}
+
+function decodePreview(value: unknown): WorkflowPreviewView {
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      !(value as { validation?: unknown }).validation) throw new Error('Invalid preview');
+  const row = value as Record<string, unknown>;
+  const validation = row.validation as Record<string, unknown>;
+  if (validation.valid === true) {
+    if (!Array.isArray(row.order) || row.order.some(item => typeof item !== 'string')) {
+      throw new Error('Invalid preview');
+    }
+    return { validation: { valid: true, order: row.order as string[] }, order: row.order as string[] };
+  }
+  if (validation.valid === false) {
+    if (!Array.isArray(validation.errors) || validation.errors.some(item => typeof item !== 'string')) {
+      throw new Error('Invalid preview');
+    }
+    return { validation: { valid: false, errors: validation.errors as string[] }, order: [] };
+  }
+  throw new Error('Invalid preview');
+}
+
+function decodeEnvelope(value: unknown): WorkflowEnvelopeView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid envelope');
+  const row = value as Record<string, unknown>;
+  const document = row.document;
+  if (row.format !== ENVELOPE_FORMAT || row.version !== 1 ||
+      typeof row.name !== 'string' || !WORKFLOW_NAME_PATTERN.test(row.name) ||
+      !document || typeof document !== 'object' || Array.isArray(document) ||
+      !Array.isArray((document as { steps?: unknown }).steps) ||
+      typeof row.document_sha256 !== 'string' || !SHA256.test(row.document_sha256)) {
+    throw new Error('Invalid envelope');
+  }
+  return {
+    format: row.format as string, version: 1, name: row.name as string,
+    document: document as { steps: unknown[] }, document_sha256: row.document_sha256 as string,
+  };
+}
+
+/** One write-ish call to the designer routes; refusals come back as ApiError with the fixed wording. */
+async function designerRequest<T>(
+  path: string, method: 'POST' | 'PUT' | 'PATCH' | 'DELETE', body: unknown, decode: (value: unknown) => T,
+  signal?: AbortSignal,
+): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method, signal, cache: 'no-store',
+      headers: { Accept: 'application/json', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new ApiError('无法连接本地 API，请确认服务已启动');
+  }
+  if (!response.ok) {
+    let described = '';
+    let errors: string[] | null = null;
+    try {
+      const payload = (await response.json()) as { error?: unknown; errors?: unknown } | null;
+      if (typeof payload?.error === 'string' && payload.error.trim() !== '') described = payload.error;
+      if (Array.isArray(payload?.errors) && payload.errors.every(item => typeof item === 'string')) {
+        errors = payload.errors as string[];
+      }
+    } catch { /* the failure is the status */ }
+    if (response.status === 409) {
+      throw new ApiError(DESIGNER_REFUSAL_MESSAGES.draft_conflict, 409, 'draft_conflict');
+    }
+    if (response.status === 404) throw new ApiError(DESIGNER_REFUSAL_MESSAGES.not_found, 404, 'not_found');
+    if (errors !== null && errors.length > 0) throw new WorkflowDefinitionErrorsError(errors);
+    if (described) throw new ApiError(described, response.status);
+    throw new ApiError(`API 请求失败：HTTP ${response.status}`, response.status);
+  }
+  if (response.status === 204) return undefined as T;
+  let json: unknown;
+  try { json = await response.json(); }
+  catch { throw new ApiError('API 返回无效 JSON', response.status); }
+  try { return decode(json); }
+  catch (error) {
+    if (error instanceof ApiError) throw error;
+    throw new ApiError('API 返回的数据结构不正确', response.status);
+  }
+}
+
+const DESIGNER_BASE = '/api/workflows/designer';
+
+export function listDesignerDrafts(signal?: AbortSignal): Promise<WorkflowDraftView[]> {
+  return requestJson(`${DESIGNER_BASE}/drafts`, (value) => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { drafts?: unknown }).drafts)) {
+      throw new Error('Invalid drafts list');
+    }
+    const ids = new Set<string>();
+    return ((value as { drafts: unknown[] }).drafts).map((item: unknown) => {
+      const draft = decodeDraft(item);
+      if (ids.has(draft.id)) throw new Error('Invalid drafts list');
+      ids.add(draft.id);
+      return draft;
+    });
+  }, signal);
+}
+
+export async function getDesignerDraft(draftId: string, signal?: AbortSignal): Promise<WorkflowDraftView> {
+  if (!UUID.test(draftId)) throw new ApiError('草稿 ID 无效', 400);
+  try {
+    return await requestJson(`${DESIGNER_BASE}/drafts/${draftId}`, decodeDraft, signal);
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) {
+      throw new ApiError(DESIGNER_REFUSAL_MESSAGES.not_found, 404, 'not_found');
+    }
+    throw error;
+  }
+}
+
+export function createDesignerDraft(
+  input: { source: 'blank' | 'template' | 'copy' | 'import'; name?: string;
+    projectId?: string | null; document?: unknown; fromDefinitionId?: string; envelope?: unknown },
+  signal?: AbortSignal,
+): Promise<WorkflowDraftView> {
+  return designerRequest(`${DESIGNER_BASE}/drafts`, 'POST', { actor: 'web', ...input },
+    decodeDraft, signal);
+}
+
+export function updateDesignerDraft(
+  draftId: string, document: unknown, expectedRevision: number, signal?: AbortSignal,
+): Promise<WorkflowDraftView> {
+  if (!UUID.test(draftId)) return Promise.reject(new ApiError('草稿 ID 无效', 400));
+  if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) {
+    return Promise.reject(new ApiError(DESIGNER_REFUSAL_MESSAGES.draft_conflict, 409, 'draft_conflict'));
+  }
+  return designerRequest(`${DESIGNER_BASE}/drafts/${draftId}`, 'PATCH',
+    { document, revision: expectedRevision, actor: 'web' }, decodeDraft, signal);
+}
+
+export async function deleteDesignerDraft(draftId: string, signal?: AbortSignal): Promise<void> {
+  if (!UUID.test(draftId)) throw new ApiError('草稿 ID 无效', 400);
+  await designerRequest(`${DESIGNER_BASE}/drafts/${draftId}`, 'DELETE', undefined, () => undefined, signal);
+}
+
+/** Publishes a draft. The 400 itemized case arrives as WorkflowDefinitionErrorsError (the list rides along). */
+export function publishDesignerDraft(
+  draftId: string, input: { expectedRevision?: number; projectId?: string } = {}, signal?: AbortSignal,
+): Promise<WorkflowPublishResultView> {
+  if (!UUID.test(draftId)) return Promise.reject(new ApiError('草稿 ID 无效', 400));
+  return designerRequest(`${DESIGNER_BASE}/drafts/${draftId}/publish`, 'POST',
+    { actor: 'web', ...input }, decodePublishResult, signal);
+}
+
+/** The read-only preview: always 200, the validation result plus the advance order, zero side effects. */
+export function previewDesignerDraft(
+  draftId: string, input: { projectId?: string } = {}, signal?: AbortSignal,
+): Promise<WorkflowPreviewView> {
+  if (!UUID.test(draftId)) return Promise.reject(new ApiError('草稿 ID 无效', 400));
+  return designerRequest(`${DESIGNER_BASE}/drafts/${draftId}/preview`, 'POST',
+    { ...input }, decodePreview, signal);
+}
+
+/** Every current-version pointer: the start face's and the template library's published manifest. */
+export function listPublishedWorkflows(signal?: AbortSignal): Promise<WorkflowPointerView[]> {
+  return requestJson(`${DESIGNER_BASE}/published`, (value) => {
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { published?: unknown }).published)) {
+      throw new Error('Invalid published list');
+    }
+    const names = new Set<string>();
+    return ((value as { published: unknown[] }).published).map((item: unknown) => {
+      const pointer = decodePointer(item);
+      if (names.has(pointer.name)) throw new Error('Invalid published list');
+      names.add(pointer.name);
+      return pointer;
+    });
+  }, signal);
+}
+
+export function getPublishedWorkflow(name: string, signal?: AbortSignal): Promise<WorkflowPointerView> {
+  if (!WORKFLOW_NAME_PATTERN.test(name)) return Promise.reject(new ApiError('工作流名称无效', 400));
+  return requestJson(`${DESIGNER_BASE}/published/${name}`, value => decodePointer(value, name), signal)
+    .catch(error => {
+      if (error instanceof ApiError && error.status === 404) {
+        throw new ApiError('工作流未发布', 404);
+      }
+      throw error;
+    });
+}
+
+export function rollbackDesignerWorkflow(
+  name: string, input: { expectedDefinitionId?: string; toDefinitionId?: string } = {}, signal?: AbortSignal,
+): Promise<WorkflowPointerView> {
+  if (!WORKFLOW_NAME_PATTERN.test(name)) return Promise.reject(new ApiError('工作流名称无效', 400));
+  return designerRequest(`${DESIGNER_BASE}/published/${name}/rollback`, 'POST',
+    { actor: 'web', ...input }, value => decodePointer(value, name), signal);
+}
+
+export function exportDesignerDefinition(definitionId: string, signal?: AbortSignal): Promise<WorkflowEnvelopeView> {
+  if (!UUID.test(definitionId)) return Promise.reject(new ApiError('定义 ID 无效', 400));
+  return designerRequest(`${DESIGNER_BASE}/definitions/${definitionId}/export`, 'POST',
+    { actor: 'web' }, decodeEnvelope, signal);
+}
+
+export function importDesignerEnvelope(
+  envelope: unknown, input: { projectId?: string | null } = {}, signal?: AbortSignal,
+): Promise<WorkflowDraftView> {
+  return designerRequest(`${DESIGNER_BASE}/imports`, 'POST',
+    { envelope, actor: 'web', ...input }, decodeDraft, signal);
 }

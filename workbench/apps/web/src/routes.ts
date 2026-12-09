@@ -11,12 +11,34 @@ export const sections = [
 export type Section = (typeof sections)[number];
 export const defaultSection: Section = sections[0];
 
+/**
+ * The exact sub-routes (REQ-27 / WB-027 CP2, D2 ruling): the workflow designer lives at
+ * `/workflows/designer` — a precise extension of the precise matching, not a generic prefix rule — and
+ * resolves to its parent section, so the menu keeps highlighting 工作流中心 and the seven-part shell
+ * stays untouched.
+ */
+const subRoutes: Readonly<Record<string, string>> = {
+  '/workflows/designer': '/workflows',
+};
+
 export function getSection(pathname: string): Section {
   const path = pathname.replace(/\/+$/, '') || '/';
+  const sub = subRoutes[path];
+  if (sub !== undefined) {
+    const parent = sections.find(item => item.path === sub);
+    if (parent !== undefined) return parent;
+  }
   return sections.find(item => item.path === path) ?? defaultSection;
 }
 
 export function isSection(pathname: string): boolean {
   const path = pathname.replace(/\/+$/, '') || '/';
-  return sections.some(item => item.path === path);
+  return subRoutes[path] !== undefined || sections.some(item => item.path === path);
+}
+
+/** The exact designer path, for the shell to swap the section's content panel on. */
+export const DESIGNER_PATH = '/workflows/designer';
+
+export function isDesignerPath(pathname: string): boolean {
+  return (pathname.replace(/\/+$/, '') || '/') === DESIGNER_PATH;
 }
