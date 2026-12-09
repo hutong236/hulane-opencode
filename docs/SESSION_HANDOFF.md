@@ -1,3 +1,15 @@
+### REQ-26 供应链/许可复查 — 2026-12-09: 只读复查完成(运维批次,编排者自实现,GitHub Issue #133 → 达标,附三项后续建议)
+
+- Step: work item REQ-26(只读复查,GitHub Issue #133;Gate A auto_intake,包评论 7542630114;业主「继续」指令)。docs/04 §5 第四行四项全部复查完毕,证据如下。
+- **①来源与 License ✅**:仓库 `LICENSE`=MIT(Copyright 2026 hutong236);docs/01 记录源基线(`hutong-zcode-marketplace`/`hulane`/插件 3.10.0、MIT、一次性移植、运行不依赖旧仓、上游同步走人工 cherry-pick)——文档与实际一致。
+- **②依赖许可 ✅**:清点 478 包(node_modules 双树去重):MIT 308 / ISC 72 / Apache-2.0 70 / BlueOak-1.0.0 13 / BSD-3 6 / BSD-2 2 / 0BSD 1 / CC-BY 2(数据包 caniuse-lite@1.0.30001826 与 spdx-exceptions@2.5.0,构建期使用,非代码传染)——**无 GPL/AGPL/LGPL/SSPL**。
+- **③依赖安全 ⚠️ 两项 high**(npm audit 经官方 registry 实跑;主仓配置的 npmmirror 镜像不实现 audit 端点 404,已记录):**F1** `fastify 5.3.2`(apps/api 精确钉扎)——10 条公告全 high(DoS sendWebStream、Content-Type 校验绕过、X-Forwarded-* 伪造、auth bypass via malformed URLs 等,GHSA-mrq3-vjjr-p77c 等),修复版 5.12.8 在声明范围外;**F2** `vite 6.3.5`(apps/web 精确钉扎)——路径穿越/任意文件读取/Windows 相关 launch-editor 公告等,修复 >6.4.3 在声明范围外。影响评估:fastify 是 API 服务器运行时本体(生产相关,本地监听场景风险收敛但非零);vite 主要是 dev server 与构建期(生产产物为构建输出,dev 暴露面属本地开发场景)。**后续建议:F1/F2 依赖升级开独立工作项**(带全量回归,需业主授权依赖变更)。
+- **④OpenCode V2 2.2.7 ✅**:root `package.json` 精确钉 `@opencode/plugin: 2.2.7`;docs/01(行 8/163/361/389/427)明确记载插件 API 为 **beta**、CI 必须固定精确版本、beta 变更由独立 Adapter 回归隔离、"不能宣称安全特性已实现,必须以锁定版本运行测试确认"——表述为**不宣称长期稳定**,符合要求。
+- **附加发现 F3**:7 个工作区包缺 `license` 字段(packages/{database,domain,hulane-adapter,opencode-adapter}、apps/{api,web,worker})——受仓库 MIT 覆盖但应显式声明;一行 manifest 修正,建议随下一个代码工作项补齐。
+- 判定:§5 第四行**达标**(来源和限制有文档、beta 未被宣称稳定);F1/F2 为真实依赖升级债务,已开单建议、不在只读复查内修复。
+- Branch: `docs/supply-chain-review`(基于 origin/main `0ba47ff`)。Files: `docs/SESSION_HANDOFF.md`(本条目)。
+- Next: F1/F2 依赖升级工作项(建议)、F3 license 字段补齐(随下个代码单)、go/vue 沙箱 Gate C 复制(#3)、放行决策(业主)。
+
 ### REQ-25 安装升级/回滚演练 — 2026-12-09: macOS ARM + Linux 容器双环境四阶段实跑(运维批次,编排者自实现,GitHub Issue #131 → 达标)
 
 - Step: work item REQ-25(运维批次,GitHub Issue #131;Gate A auto_intake,包评论 7542332583;业主「继续」指令)。docs/04 §5 第二行:代表性 macOS ARM + Linux 机器上,新装/二次安装/升级/回退,标准=未覆盖用户原有配置、备份可恢复、Agent/MCP/权限一致。对象:`bin/install.mjs --project <dir> [--force]`(19 文件:8 agents/10 commands/skills/opencode.json)。
