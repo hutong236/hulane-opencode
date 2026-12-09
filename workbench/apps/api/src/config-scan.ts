@@ -59,10 +59,18 @@ export interface ScanArtifactEntry {
   highRisk: boolean;
 }
 
+/** C1 (REQ-34): one entry the scan filtered out of an agents/commands inventory, named, not dropped. */
+export interface ScanSkippedEntry {
+  name: string;
+  reason: 'subdirectory' | 'not_markdown' | 'invalid_name';
+}
+
 export interface ScanArtifactInventory {
   type: ArtifactType;
   state: 'absent' | 'listed' | 'unreadable';
   entries: ScanArtifactEntry[];
+  /** Why each filtered-out entry was skipped; empty for absent/unreadable roots and for skills. */
+  skipped: ScanSkippedEntry[];
 }
 
 /** The command of an MCP entry as a shape, never as a value: no argv text and no local path leaves the scan. */
@@ -285,9 +293,10 @@ function scanArtifacts(repoRoot: string, type: ArtifactType): ScanArtifactInvent
   let entries: Dirent[];
   try { entries = readdirSync(root, { withFileTypes: true }); }
   catch {
-    return { type, state: existsSync(root) ? 'unreadable' : 'absent', entries: [] };
+    return { type, state: existsSync(root) ? 'unreadable' : 'absent', entries: [], skipped: [] };
   }
   const listed: ScanArtifactEntry[] = [];
+  const skipped: ScanSkippedEntry[] = [];
   for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
     if (type === 'skills') {
       // Skills are names only: a directory (the usual form) or a single file.
@@ -299,7 +308,19 @@ function scanArtifacts(repoRoot: string, type: ArtifactType): ScanArtifactInvent
       });
       continue;
     }
-    if (!entry.isFile() || !entry.name.endsWith('.md') || !ENTRY_ID.test(entry.name.slice(0, -3))) continue;
+    // C1 (REQ-34): a filtered-out entry is named with its skip reason instead of vanishing silently.
+    if (entry.isDirectory()) {
+      skipped.push({ name: entry.name, reason: 'subdirectory' });
+      continue;
+    }
+    if (!entry.isFile() || !entry.name.endsWith('.md')) {
+      skipped.push({ name: entry.name, reason: 'not_markdown' });
+      continue;
+    }
+    if (!ENTRY_ID.test(entry.name.slice(0, -3))) {
+      skipped.push({ name: entry.name, reason: 'invalid_name' });
+      continue;
+    }
     const name = entry.name.slice(0, -3);
     let text: string;
     try { text = readFileSync(join(root, entry.name), 'utf8'); }
@@ -317,7 +338,7 @@ function scanArtifacts(repoRoot: string, type: ArtifactType): ScanArtifactInvent
       permissions: parsed.permissions, highRisk: isHighRisk(parsed.permissions),
     });
   }
-  return { type, state: 'listed', entries: listed };
+  return { type, state: 'listed', entries: listed, skipped };
 }
 
 /** Every `mcp.servers` entry as a view: type, disabled, command shape. Values stay in the file. */
@@ -418,6 +439,20 @@ export function buildConfigScan(
     }
   }
 
+  // C1 (REQ-34): every filtered-out agents/commands entry is named with its skip reason instead of
+  // vanishing silently; the remaining entries are listed as usual.
+  const SKIPPED_REASON_TEXT: Record<ScanSkippedEntry['reason'], string> = {
+    subdirectory: '条目位于子目录，本清单只读取顶层常规 .md 文件',
+    not_markdown: '条目不是顶层常规 .md 文件',
+    invalid_name: '文件名不符合清单条目命名（字母/数字/._:-，1–64 字符）',
+  };
+  for (const inventory of artifacts) {
+    for (const entry of inventory.skipped) {
+      checks.push(check('cfg.artifacts.skipped', 'warning',
+        `项目 .opencode/${inventory.type} 中条目 ${entry.name} 未列入清单：${SKIPPED_REASON_TEXT[entry.reason]}。`));
+    }
+  }
+
   // Config states mirror the WB-025 wording: a damaged source is named and the scan continues.
   if (config.state === 'malformed') {
     checks.push(check('cfg.project.malformed', 'error', 'opencode.json 无法解析为 JSON；配置未被读取。'));
@@ -464,37 +499,40 @@ export function buildConfigScan(
     hulaneControl,
   };
   if (evaluable) {
+    // C2 (REQ-34): every protection-related check carries the no-override hint in every state.
     if (!permissions.mcpDeny) {
       checks.push(check('cfg.protection.deny_missing', 'error',
-        '缺少 hulane-control_* 的最终 deny 规则；系统保护策略缺失。'));
+        '缺少 hulane-control_* 的最终 deny 规则；系统保护策略缺失。受保护策略不得经普通 UI 覆盖。'));
     }
     if (permissions.weakened) {
       checks.push(check('cfg.protection.deny_weakened', 'error',
-        'deny 之后存在削弱规则（allow/ask）；hulane-control_* 保护策略被削弱。'));
+        'deny 之后存在削弱规则（allow/ask）；hulane-control_* 保护策略被削弱。受保护策略不得经普通 UI 覆盖。'));
     }
     if (!permissions.shellAsk) {
       checks.push(check('cfg.protection.shell_ask_missing', 'error',
-        '缺少 shell "ask" 基线规则；受控 shell 询问基线缺失。'));
+        '缺少 shell "ask" 基线规则；受控 shell 询问基线缺失。受保护策略不得经普通 UI 覆盖。'));
     }
     checks.push(protection.status === 'ok'
-      ? check('cfg.protection.ok', 'ok', '受保护策略基线完整：最终 deny 与 shell-ask 齐备且无削弱。')
-      : check('cfg.protection.error', 'error', '受保护策略评估未通过；详见各项 error 检查。'));
+      ? check('cfg.protection.ok', 'ok',
+        '受保护策略基线完整：最终 deny 与 shell-ask 齐备且无削弱。受保护策略不得经普通 UI 覆盖。')
+      : check('cfg.protection.error', 'error',
+        '受保护策略评估未通过；详见各项 error 检查。受保护策略不得经普通 UI 覆盖。'));
   } else {
     checks.push(check('cfg.protection.unevaluable', 'warning',
-      'opencode.json 无法读取，受保护策略未评估。'));
+      'opencode.json 无法读取，受保护策略未评估。受保护策略不得经普通 UI 覆盖。'));
   }
   if (hulaneControl === 'ok') {
     checks.push(check('cfg.mcp.protected_ok', 'ok',
-      'mcp.servers.hulane-control 与安装器基线一致，携带受保护标记。'));
+      'mcp.servers.hulane-control 与安装器基线一致，携带受保护标记。受保护条目不得经普通 UI 覆盖。'));
   } else if (hulaneControl === 'conflict') {
     checks.push(check('cfg.mcp.protected_conflict', 'error',
-      'mcp.servers.hulane-control 与安装器基线不一致；受保护条目被改动。'));
+      'mcp.servers.hulane-control 与安装器基线不一致；受保护条目被改动。受保护条目不得经普通 UI 覆盖。'));
   } else if (hulaneControl === 'disabled') {
     checks.push(check('cfg.mcp.protected_disabled', 'error',
       'mcp.servers.hulane-control 被置为 disabled；受保护条目不得经普通 UI 覆盖。'));
   } else {
     checks.push(check('cfg.mcp.protected_missing', 'warning',
-      'mcp.servers.hulane-control 未配置；受保护条目缺失。'));
+      'mcp.servers.hulane-control 未配置；受保护条目缺失。受保护条目不得经普通 UI 覆盖。'));
   }
 
   // High-risk frontmatter rules: an allow on a shell wildcard is named per entry.

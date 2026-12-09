@@ -22,6 +22,7 @@ import { AcceptanceService, registerAcceptanceRoutes, type AcceptanceOptions } f
 import { EnvironmentManager, registerEnvironmentRoutes, type EnvironmentOptions } from './environments.js';
 import { registerModelCatalogRoutes, type ModelCatalogOptions } from './model-catalog.js';
 import { registerConfigScanRoutes, type ConfigScanOptions } from './config-scan.js';
+import { registerConfigDraftRoutes } from './config-draft.js';
 import { registerWorkflowDesignerRoutes } from './workflow-designer.js';
 import { registerTestRunRoutes, type IntegrationTestOptions } from './test-runs.js';
 import { registerOriginGuard, type OriginGuardOptions } from './origin-guard.js';
@@ -211,6 +212,11 @@ export function buildApp(options: {
   // WB-026 CP1: read-only configuration discovery (artifacts, MCP entries, protected policies). It writes
   // nothing, starts no server, and takes no path from any request.
   registerConfigScanRoutes(app, database, options.configScan);
+  // WB-026 CP2: the configuration draft/diff/controlled-save/backup-restore surface. It is the only
+  // writer for a registered project's opencode.json: every write passes format validation, the
+  // baseline conflict check and the protected-key refusal matrix, and backs the file up first. The
+  // draft store is in-process and takes no path from any request.
+  registerConfigDraftRoutes(app, database);
   // REQ-31 WB-027 CP1: the workflow designer's draft/publish surface. It shares the config-scan options —
   // the publish-time environment facts come from the same read-only discovery — and its only door to a
   // runnable definition is the repository's own publish transaction.

@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useReducer, useState } from 'react';
-import { Alert, Button, Card, Empty, Select, Space, Table, Tag, Typography } from 'antd';
+import { Alert, Button, Card, Empty, Input, Select, Space, Table, Tag, Typography } from 'antd';
 import type { TableColumnsType } from 'antd';
 import {
-  ApiError, getConfigScan, getProjects, type ConfigScanArtifactEntry, type RegisteredProject,
+  ApiError, createConfigDraft, discardConfigDraft, getConfigBackups, getConfigDiff, getConfigDraft,
+  getConfigScan, getProjects, restoreConfiguration, saveConfiguration, updateConfigDraft,
+  type ConfigBackupEntryView, type ConfigBackupListView, type ConfigDiffView, type ConfigScanArtifactEntry,
+  type RegisteredProject,
 } from '../api/client';
 import {
-  alertTypeOf, artifactGroups, globalSourceRows, mcpRows, protectionLine,
-  reduceConfigPanel, type ConfigPanelEvent, type ConfigPanelState, type McpRow,
+  PROTECTED_TAG_HINT, alertTypeOf, artifactGroups, backupRows, diffRows, globalSourceRows, mcpRows,
+  parseDraftText, protectionLine, reduceConfigPanel, reduceDraftEditor, type ConfigPanelEvent,
+  type ConfigPanelState, type DraftEditorEvent, type DraftEditorState, type McpRow,
 } from './config-management';
 
 const { Text } = Typography;
@@ -39,6 +43,16 @@ const entryColumns: TableColumnsType<ConfigScanArtifactEntry> = [
   },
 ];
 
+/** The skipped-entry names each inventory carries (C1); rendered under the inventory card title. */
+const skippedColumn = (inventory: { skipped: Array<{ name: string; reason: string }> } | null) =>
+  inventory !== null && inventory.skipped.length > 0
+    ? <Alert style={{ marginTop: 8 }} type="warning" showIcon
+      message="部分条目未列入清单"
+      description={inventory.skipped.map(entry =>
+        <div key={entry.name}><Text code>{entry.name}</Text>：{entry.reason === 'subdirectory'
+          ? '位于子目录' : entry.reason === 'not_markdown' ? '不是顶层 .md 文件' : '文件名不合法'}</div>)} />
+    : undefined;
+
 const mcpColumns: TableColumnsType<McpRow> = [
   { title: '条目', dataIndex: 'name', key: 'name', render: (value: string) => <Text code>{value}</Text> },
   {
@@ -60,14 +74,25 @@ const mcpColumns: TableColumnsType<McpRow> = [
     title: '保护', key: 'protection',
     render: (_value: unknown, row: McpRow) => !row.entry.protectedEntry
       ? <Tag>非受保护</Tag>
-      : row.baseline === 'ok' ? <Tag color="red">受保护 · 基线一致</Tag>
-        : row.baseline === 'missing' ? <Tag color="red">受保护 · 缺失</Tag>
-          : row.baseline === 'disabled' ? <Tag color="red">受保护 · 已停用</Tag>
-            : <Tag color="red">受保护 · 与基线冲突</Tag>,
+      : row.baseline === 'ok'
+        ? <Tag color="red" title={PROTECTED_TAG_HINT} aria-label={`受保护 · 基线一致，${PROTECTED_TAG_HINT}`}>受保护 · 基线一致</Tag>
+        : row.baseline === 'missing'
+          ? <Tag color="red" title={PROTECTED_TAG_HINT} aria-label={`受保护 · 缺失，${PROTECTED_TAG_HINT}`}>受保护 · 缺失</Tag>
+          : row.baseline === 'disabled'
+            ? <Tag color="red" title={PROTECTED_TAG_HINT} aria-label={`受保护 · 已停用，${PROTECTED_TAG_HINT}`}>受保护 · 已停用</Tag>
+            : <Tag color="red" title={PROTECTED_TAG_HINT} aria-label={`受保护 · 与基线冲突，${PROTECTED_TAG_HINT}`}>受保护 · 与基线冲突</Tag>,
   },
 ];
 
-/** The WB-026 CP1 read-only configuration panel: inventories, MCP states, protected policies, checks. */
+const DRAFT_STATUS_LABELS: Record<DraftEditorState['status'], string> = {
+  idle: '无草稿', draft: '草稿（未改动）', dirty: '草稿（本地改动）',
+  conflict: '冲突', refused: '已被拒绝',
+};
+
+const isConflictReason = (reason: string): boolean =>
+  reason === 'baseline_conflict' || reason === 'draft_revision_conflict';
+
+/** The WB-026 CP2 panel: read-only discovery above, the guarded draft/save/restore surface below. */
 export function ConfigManagementPanel() {
   const [projects, setProjects] = useState<RegisteredProject[] | null>(null);
   const [projectsError, setProjectsError] = useState('');
@@ -77,6 +102,15 @@ export function ConfigManagementPanel() {
     { status: 'idle' } as ConfigPanelState,
   );
   const [reloadKey, setReloadKey] = useState(0);
+  const [draft, dispatchDraft] = useReducer(
+    (current: DraftEditorState, event: DraftEditorEvent) => reduceDraftEditor(current, event),
+    { status: 'idle', text: '' } as DraftEditorState,
+  );
+  const [diff, setDiff] = useState<{ forRevision: number; diff: ConfigDiffView } | null>(null);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [backups, setBackups] = useState<ConfigBackupListView | null>(null);
+  const [backupsLoading, setBackupsLoading] = useState(false);
+  const [notice, setNotice] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -109,17 +143,188 @@ export function ConfigManagementPanel() {
     return () => controller.abort();
   }, [projectId, reloadKey]);
 
+  // A project switch ends the local draft session: the new project has its own (or no) draft.
+  useEffect(() => {
+    setDiff(null);
+    setBackups(null);
+    setNotice(null);
+    dispatchDraft({ type: 'reset' });
+    if (!projectId) return;
+    const controller = new AbortController();
+    getConfigDraft(projectId, controller.signal).then(record => {
+      if (controller.signal.aborted) return;
+      dispatchDraft({ type: 'loaded', text: JSON.stringify(record.content, null, 2), revision: record.revision });
+    }).catch(() => {
+      if (controller.signal.aborted) return;
+      dispatchDraft({ type: 'reset' });
+    });
+    return () => controller.abort();
+  }, [projectId]);
+
   const rescan = useCallback(() => setReloadKey(value => value + 1), []);
+
+  const refusalOf = (error: unknown, fallback: string): { message: string; reason: string } => {
+    if (error instanceof ApiError && error.reason !== undefined) return { message: error.message, reason: error.reason };
+    return { message: error instanceof ApiError ? error.message : fallback, reason: '' };
+  };
+
+  const applyRefusal = (error: unknown, fallback: string): void => {
+    const refusal = refusalOf(error, fallback);
+    if (refusal.reason && isConflictReason(refusal.reason)) {
+      dispatchDraft({ type: 'conflict', message: refusal.message, reason: refusal.reason });
+    } else {
+      dispatchDraft({ type: 'refused', message: refusal.message, reason: refusal.reason });
+    }
+  };
+
+  const createDraftAction = useCallback(() => {
+    if (!projectId) return;
+    const parsed = parseDraftText(draft.text);
+    if (!parsed.valid) return;
+    void (async () => {
+      try {
+        const record = await createConfigDraft(projectId, parsed.value as Record<string, unknown>);
+        dispatchDraft({ type: 'created', text: JSON.stringify(record.content, null, 2), revision: record.revision });
+        setNotice({ type: 'success', message: '草稿已创建；保存前请先读取差异' });
+        setDiff(null);
+      } catch (error) {
+        applyRefusal(error, '草稿创建失败');
+      }
+    })();
+  }, [projectId, draft]);
+
+  const persistDraftAction = useCallback(() => {
+    if (!projectId || draft.status === 'idle') return;
+    const parsed = parseDraftText(draft.text);
+    if (!parsed.valid) return;
+    void (async () => {
+      try {
+        const record = await updateConfigDraft(projectId, {
+          content: parsed.value as Record<string, unknown>, expectedRevision: draft.revision,
+        });
+        dispatchDraft({ type: 'saved_to_server', text: JSON.stringify(record.content, null, 2),
+          revision: record.revision });
+        setNotice({ type: 'success', message: '草稿已保存到工作台；保存到磁盘前请先读取差异' });
+        setDiff(null);
+      } catch (error) {
+        applyRefusal(error, '草稿保存失败');
+      }
+    })();
+  }, [projectId, draft]);
+
+  const discardDraftAction = useCallback(() => {
+    if (!projectId) return;
+    void (async () => {
+      try {
+        await discardConfigDraft(projectId);
+        dispatchDraft({ type: 'discarded' });
+        setDiff(null);
+        setNotice({ type: 'success', message: '草稿已丢弃；未写入任何配置文件' });
+      } catch (error) {
+        setNotice({ type: 'error', message: refusalOf(error, '草稿丢弃失败').message });
+      }
+    })();
+  }, [projectId]);
+
+  const loadDiffAction = useCallback(() => {
+    if (!projectId) return;
+    const controller = new AbortController();
+    setDiffLoading(true);
+    setNotice(null);
+    getConfigDiff(projectId, controller.signal).then(result => {
+      if (controller.signal.aborted) return;
+      setDiff({ forRevision: draft.status === 'idle' ? 0 : draft.revision, diff: result });
+    }).catch(error => {
+      if (controller.signal.aborted) return;
+      setNotice({ type: 'error', message: refusalOf(error, '差异读取失败').message });
+    }).finally(() => {
+      if (!controller.signal.aborted) setDiffLoading(false);
+    });
+  }, [projectId, draft]);
+
+  const saveToDiskAction = useCallback(() => {
+    if (!projectId) return;
+    setNotice(null);
+    saveConfiguration(projectId).then(result => {
+      dispatchDraft({ type: 'discarded' });
+      setDiff(null);
+      setNotice({ type: 'success', message: `保存完成；内容哈希 ${result.contentSha256.slice(0, 12)}；` +
+        `备份 ${result.backupFile === null ? '（此前无配置文件，未生成备份）' : result.backupFile}` });
+    }).catch(error => {
+      applyRefusal(error, '受控保存失败');
+    });
+  }, [projectId]);
+
+  const loadBackupsAction = useCallback(() => {
+    if (!projectId) return;
+    const controller = new AbortController();
+    setBackupsLoading(true);
+    setNotice(null);
+    getConfigBackups(projectId, controller.signal).then(list => {
+      if (controller.signal.aborted) return;
+      setBackups(list);
+    }).catch(error => {
+      if (controller.signal.aborted) return;
+      setNotice({ type: 'error', message: refusalOf(error, '备份列表读取失败').message });
+    }).finally(() => {
+      if (!controller.signal.aborted) setBackupsLoading(false);
+    });
+  }, [projectId]);
+
+  const restoreAction = useCallback((entry: ConfigBackupEntryView) => {
+    if (!projectId || backups === null) return;
+    setNotice(null);
+    restoreConfiguration(projectId, {
+      timestamp: entry.timestamp, expectedContentSha256: backups.currentSha256,
+    }).then(result => {
+      setNotice({ type: 'success', message: `恢复完成；文件哈希 ${result.contentSha256.slice(0, 12)}` });
+      void (async () => {
+        try { setBackups(await getConfigBackups(projectId)); } catch { /* the next manual read retries */ }
+      })();
+    }).catch(error => {
+      // The restore runs even without a draft session, so its refusal lands in the notice area.
+      setNotice({ type: 'error', message: refusalOf(error, '受控恢复失败').message });
+    });
+  }, [projectId, backups]);
 
   const scan = state.status === 'ready' ? state.scan : null;
   const errorChecks = scan?.checks.filter(check => check.level !== 'ok') ?? [];
   const groups = scan ? artifactGroups(scan) : [];
   const rows = scan ? mcpRows(scan) : [];
+  const draftText = draft.text;
+  const draftParse = parseDraftText(draftText);
+  const draftEditable = draft.status !== 'idle';
+  const diffCurrent = diff !== null && draft.status !== 'idle' && diff.forRevision === draft.revision ? diff.diff : null;
+  const saveAllowed = draftEditable && diffCurrent !== null && !diffCurrent.conflict &&
+    diffCurrent.protection.refusalReasons.length === 0;
 
-  return <Card title={<Space><span>配置管理（只读发现）</span><Tag>WB-026 CP1</Tag></Space>}
+  const diffColumns: TableColumnsType<ReturnType<typeof diffRows>[number]> = [
+    { title: '操作', dataIndex: 'opLabel', key: 'op', width: 80,
+      render: (value: string, row) => <Tag color={row.op === 'removed' ? 'red' : row.op === 'added' ? 'green' : 'orange'}
+        aria-label={`差异 ${value} ${row.path}`}>{value}</Tag> },
+    { title: '路径', dataIndex: 'path', key: 'path', render: (value: string) => <Text code>{value}</Text> },
+    { title: '改动前', dataIndex: 'before', key: 'before', render: (value: string) => <Text code>{value}</Text> },
+    { title: '改动后', dataIndex: 'after', key: 'after', render: (value: string) => <Text code>{value}</Text> },
+  ];
+
+  const backupColumns: TableColumnsType<ReturnType<typeof backupRows>[number]> = [
+    { title: '备份文件', dataIndex: 'file', key: 'file', render: (value: string) => <Text code>{value}</Text> },
+    { title: '时间戳', dataIndex: 'timestampLabel', key: 'timestampLabel' },
+    { title: '内容哈希', dataIndex: 'sha256', key: 'sha256',
+      render: (value: string) => <Text code aria-label={`备份内容哈希 ${value.slice(0, 12)}`}>{value.slice(0, 12)}…</Text> },
+    {
+      title: '恢复', key: 'restore', width: 140,
+      render: (_value: unknown, row) => <Button size="small"
+        aria-label={`恢复备份 ${row.timestampLabel}`}
+        onClick={() => restoreAction({ file: row.file, timestamp: row.timestamp, sha256: row.sha256 })}>
+        恢复</Button>,
+    },
+  ];
+
+  return <Card title={<Space><span>配置管理</span><Tag>WB-026 CP1 + CP2</Tag></Space>}
     className="config-management-panel"
     extra={<Space>
-      {scan !== null && <Tag aria-label="扫描零写入声明">零写入</Tag>}
+      {scan !== null && <Tag aria-label="配置发现零写入声明">发现零写入</Tag>}
       {projects !== null && projects.length > 0
         ? <Select aria-label="选择项目" value={projectId || undefined} style={{ minWidth: 220 }}
           onChange={value => setProjectId(value)}
@@ -133,11 +338,10 @@ export function ConfigManagementPanel() {
       <Empty description="尚未登记项目；登记项目后可查看其配置清单" />}
     {scan !== null && <>
       <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-        <Alert type="info" showIcon message="本面板只读，不提供任何写入控件"
+        <Alert type="info" showIcon message="配置发现（只读）与配置草稿（受控写入）"
           description={<span>{scan.declarations.notice}
-            {scan.declarations.globalScope === 'unverified'
-              ? ' 全局配置目录不可用，全局来源按缺失返回（global_scope: unverified）。'
-              : ' 全局配置目录布局已按真实安装样例校准。'}</span>} />
+            {' '}草稿保存在工作台进程内，API 重启即丢弃；保存与恢复先经差异呈现，保护键改动与基线冲突
+            以固定原因拒绝并零写入。</span>} />
         {errorChecks.length > 0
           ? errorChecks.map((check, index) =>
             <Alert key={`${check.code}-${index}`} type={alertTypeOf(check)} showIcon
@@ -145,17 +349,22 @@ export function ConfigManagementPanel() {
           : <Alert type="success" showIcon message="配置未发现异常" />}
         <Card size="small" title={`Skills（${groups[0].inventory?.entries.length ?? 0}）`}>
           <InventoryBody group={groups[0]} />
+          {skippedColumn(groups[0].inventory)}
         </Card>
         <Card size="small" title={`Commands（${groups[1].inventory?.entries.length ?? 0}）`}>
           <InventoryBody group={groups[1]} />
+          {skippedColumn(groups[1].inventory)}
         </Card>
         <Card size="small" title={`Agents（${groups[2].inventory?.entries.length ?? 0}）`}>
           <InventoryBody group={groups[2]} />
+          {skippedColumn(groups[2].inventory)}
         </Card>
         <Card size="small" title={`MCP 连接状态（${rows.length}，配置派生，非在线探测）`}>
           {rows.length === 0
             ? <Empty description="项目配置中没有声明 MCP 条目" />
             : <Table<McpRow> size="small" rowKey="key" pagination={false} columns={mcpColumns} dataSource={rows} />}
+          <Text type="secondary" aria-label="受保护条目提示">{PROTECTED_TAG_HINT}；改动 mcp.servers.hulane-control
+            条目本体、删除 hulane-control_* 最终 deny 或 shell-ask 基线的草稿一律被保存引擎拒绝。</Text>
           <Alert style={{ marginTop: 12 }} type={scan.project.protection.status === 'ok' ? 'success' : 'warning'}
             showIcon message={protectionLine(scan)} />
         </Card>
@@ -177,6 +386,74 @@ export function ConfigManagementPanel() {
             </Text>
             <Text>Hulane 诊断状态：<Tag color={scan.hulane.status === 'ready' ? 'green' : 'orange'}>{scan.hulane.status}</Tag>
               安装器可用：{scan.hulane.installer.available ? '是' : '否'}</Text>
+          </Space>
+        </Card>
+        <Card size="small" title="配置草稿与受控保存（WB-026 CP2）">
+          <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+            <Space wrap>
+              <Tag aria-label="草稿状态">{DRAFT_STATUS_LABELS[draft.status]}</Tag>
+              {draft.status !== 'idle' && <Tag aria-label="草稿版本">版本 {draft.revision}</Tag>}
+              <Tag aria-label="草稿存储声明">进程内 · API 重启丢弃</Tag>
+            </Space>
+            {notice !== null && <Alert type={notice.type} showIcon message={notice.message} />}
+            {draft.status === 'conflict' &&
+              <Alert type="warning" showIcon message="基线或版本冲突" description={draft.message} />}
+            {draft.status === 'refused' &&
+              <Alert type="error" showIcon message="操作被拒绝（固定原因）" description={draft.message} />}
+            <Input.TextArea aria-label="配置草稿内容" value={draftText} rows={10}
+              placeholder="此处的 JSON 对象将作为配置草稿；仅改动非受保护键且基线一致时可受控保存。"
+              onChange={event => dispatchDraft({ type: 'edit', text: event.target.value })} />
+            <Text type={draftParse.valid ? 'secondary' : 'warning'} aria-label="草稿格式状态">
+              {draftParse.valid ? '草稿文本是合法的 JSON 对象' : '草稿文本不是合法的 JSON 对象，无法创建或保存'}
+            </Text>
+            <Space wrap>
+              <Button aria-label="创建配置草稿" onClick={createDraftAction}
+                disabled={draft.status !== 'idle' || !draftParse.valid}>创建草稿</Button>
+              <Button aria-label="读取配置草稿" onClick={() => {
+                const controller = new AbortController();
+                getConfigDraft(projectId, controller.signal).then(record => {
+                  dispatchDraft({ type: 'loaded', text: JSON.stringify(record.content, null, 2),
+                    revision: record.revision });
+                  setDiff(null);
+                }).catch(error => {
+                  setNotice({ type: 'error', message: refusalOf(error, '草稿读取失败').message });
+                });
+              }}>读取草稿</Button>
+              <Button aria-label="保存草稿修改到工作台" onClick={persistDraftAction}
+                disabled={!draftEditable || !draftParse.valid}>保存草稿修改</Button>
+              <Button aria-label="读取配置差异" onClick={loadDiffAction} loading={diffLoading}
+                disabled={!draftEditable}>读取差异</Button>
+              {/* The diff is mandatory before a disk save (the delta's 先呈现差异), and the save
+                engine itself guards every protected key; no extra confirm popover is needed. */}
+              <Button aria-label="受控保存到磁盘" type="primary" onClick={saveToDiskAction}
+                disabled={!saveAllowed}>保存到磁盘</Button>
+              <Button aria-label="丢弃配置草稿" danger onClick={discardDraftAction}
+                disabled={!draftEditable}>丢弃草稿</Button>
+            </Space>
+            {diffCurrent !== null && <>
+              {diffCurrent.conflict &&
+                <Alert type="warning" showIcon message="基线冲突：磁盘文件在草稿基线之后被外部修改，保存会被拒绝" />}
+              {diffCurrent.protection.refusalReasons.length > 0 &&
+                <Alert type="error" showIcon message="此草稿包含受保护键改动，保存将被拒绝"
+                  description={diffCurrent.protection.refusalReasons.join('；')} />}
+              {diffCurrent.changes.length === 0 && !diffCurrent.conflict
+                ? <Alert type="success" showIcon message="草稿与磁盘配置一致，没有差异" />
+                : <Table size="small" rowKey="key" pagination={false} columns={diffColumns}
+                  dataSource={diffRows(diffCurrent.changes)} aria-label="配置差异表" />}
+            </>}
+            <Card size="small" title={`备份列表与受控恢复（${backups?.backups.length ?? 0}）`}>
+              <Space direction="vertical" size="small" style={{ width: '100%' }}>
+                <Space wrap>
+                  <Button aria-label="读取备份列表" onClick={loadBackupsAction} loading={backupsLoading}>读取备份列表</Button>
+                  {backups !== null && <Text type="secondary">当前磁盘内容哈希：
+                    <Text code>{backups.currentSha256.slice(0, 12)}…</Text></Text>}
+                </Space>
+                {backups !== null && (backups.backups.length === 0
+                  ? <Empty description="尚无配置备份；受控保存会先为现有文件创建时间戳备份" />
+                  : <Table size="small" rowKey="key" pagination={false} columns={backupColumns}
+                    dataSource={backupRows(backups.backups)} aria-label="配置备份表" />)}
+              </Space>
+            </Card>
           </Space>
         </Card>
       </Space>
