@@ -2,6 +2,7 @@
   "name": "@hulane/workbench-database",
   "private": true,
   "version": "0.1.0-dev",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json",

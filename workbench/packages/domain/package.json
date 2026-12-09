@@ -2,5 +2,6 @@
   "name": "@hulane/workbench-domain",
   "private": true,
   "version": "0.1.0-dev",
+  "license": "MIT",
   "type": "module"
 }
