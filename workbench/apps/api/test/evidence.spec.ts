@@ -93,6 +93,10 @@ function fixture(prefix: string, slugs: readonly string[], tickets: readonly str
     const root = join(temp, slug);
     mkdirSync(root, { recursive: true });
     execFileSync('git', ['-c', 'init.defaultBranch=main', 'init', '-q', root], { cwd: temp });
+    // Repo-level identity (BUG-23): CI runners carry no global user.name/user.email, and a worktree
+    // shares its parent repository's config, so every fixture commit and rebase resolves it from here.
+    git(root, 'config', 'user.name', 't');
+    git(root, 'config', 'user.email', 't@example.invalid');
     writeFileSync(join(root, '.gitignore'), '.hulane/\n');
     writeFileSync(join(root, 'README.md'), `# ${slug}\n`);
     commitAll(root, 'init');
@@ -326,7 +330,7 @@ test('a rebase that removes the base from the history is annotated, and both sid
         cwd: f.projects[0]!.root, encoding: 'utf8',
         env: { ...process.env, GIT_COMMITTER_DATE: '2026-12-08T00:00:00+00:00' },
       });
-      git(workspace.worktreePath, 'rebase', 'main');
+      git(workspace.worktreePath, ...GIT_AUTHOR, 'rebase', 'main');
       const answer = await f.evidenceOf(`/api/evidence/work-items/${f.projects[0]!.itemId}`);
       const kinds = answer.rows[0]!.inconsistencies.map(entry => entry.kind);
       assert.ok(kinds.includes('base_rebased'), JSON.stringify(answer.rows[0]!.inconsistencies));
