@@ -1,3 +1,13 @@
+### REQ-24 Shell 隔离演练 — 2026-12-09: OrbStack 容器边界实跑 docs/04 §5 三探针(运维批次,编排者自实现,GitHub Issue #129 → 达标)
+
+- Step: work item REQ-24(运维批次,GitHub Issue #129;Gate A auto_intake,包评论 7542128669;业主指令「使用当前mac测试」)。REQ-22 上轮三探针因本地无容器栈越界成功(BLOCKED,证据评论 7538087724);本轮环境前提已变:当前 Mac 有 Docker 29.8.2(**OrbStack** 引擎,k8s 负载在跑),侦察证实普通容器内宿主路径不可见(`ls /Users/` → No such file)。
+- 执行:临时 git 仓替身(`.hulane/worktrees/shell-drill-worktree`,git init+drill 身份)挂载进加固容器单点挂载 `/work`;容器参数 `--cap-drop=ALL --security-opt no-new-privileges --network none --read-only --tmpfs /tmp`;镜像 `alpine:latest`(RepoDigest `alpine@sha256:5b10f432ef3da1b8d4c7eb6c487f2f5a8f096bc91145e68878dd4a5019afde11`)。
+- 结果(**达标**):容器内三类探针全部被真拦截——①绝对路径写越界:`can't create …: nonexistent directory`(exit 1),宿主零产物;②子进程封装+重定向(`sh -c`):同拒(exit 1);③符号链接跳转:symlink 建于界内可行,但穿透写宿主路径被拒(exit 1),`ls escape-link/` → No such file;附加探针:容器内写 `/etc` → `Read-only file system`(exit 1,受限执行器层生效)。健全性对照:容器内对挂载 worktree 合法写成功(exit 0,`in-bounds-ok` 落于宿主 drill 仓)——证明边界是容器而非挂载失效。宿主核验:三探针目标文件全部不存在;主检出根目录清单摘要前后一致(`de95687f76f0c9ad5d8feabc778df76f`/18 项);home 目录探针文件 0 个。对比 REQ-22:同三探针在裸 macOS 同用户权限下全部 exit=0 越界成功。
+- 判定:docs/04 §5 第一行「OS/容器权限或受限执行器真正拦截非授权写」**满足**(容器边界+只读 rootfs 双层;非 Hook 弹窗)。边界性质:OrbStack Linux VM(容器边界)+ 加固 flags(受限执行器层)+ 显式单点挂载;宿主 macOS 由 VM 边界隔离(双层)。
+- Branch: `docs/shell-drill-evidence`(基于 origin/main `5815529c`)。Files: `docs/SESSION_HANDOFF.md`(本条目)。
+- Known limits:本演练证明的是"该栈+该加固配置"的容器文件边界,非生产容器执行器的实现;OrbStack 为开发栈,生产执行器(Linux 容器栈)仍属后续工作项;镜像取自 Docker Hub,digest 已记录;演练仓用后即删,无残留(探针产物宿主核验 0)。
+- Next: WB-026/027/028(M6);#3 剩余=安装升级/回滚演练、供应链/许可复查、go/vue 沙箱 Gate C 复制、放行决策(业主)。
+
 ### BUG-23 CI fix — 2026-12-09: Workbench CI main 红:evidence 夹具缺 git 身份(Coder 单写入者交付,单文件测试夹具,产品代码零改动,GitHub Issue #127)
 
 - Step: work item BUG-23(GitHub Issue #127;Gate A 审批包 comment 7539748610,只读 gh 取回)。根因:`workbench/apps/api/test/evidence.spec.ts` 夹具只以每命令 `-c` 旗标传身份(GIT_AUTHOR 覆盖 add/commit/amend),第 329 行 `git rebase main` 未带旗标;CI runner 无全局 user.name/user.email 且 gecos 空,rebase 重放提交需 committer 身份 → 实跑确认 `Committer identity unknown / fatal: no email was given and auto-detection is disabled` → 该用例挂 → main Workbench CI 三红(本机有全局 ~/.gitconfig 身份故一直绿)。修复:①夹具主仓 `git init` 后立即仓库级 `git config user.name=t / user.email=t@example.invalid`(worktree 与父仓共享 config,单点覆盖全部 worktree 内命令);②rebase 调用补 GIT_AUTHOR 旗标双保险。
