@@ -103,6 +103,20 @@ function withProtectedEntry(config: Record<string, unknown>, entry: unknown): Re
   return next;
 }
 
+/** The three permission rules the protected baseline and its weakenings are built from. */
+const POLICY_RULES = {
+  'shell-ask': { action: 'shell', resource: '*', effect: 'ask' },
+  deny: { action: 'hulane-control_*', resource: '*', effect: 'deny' },
+  'generic-allow': { action: '*', resource: '*', effect: 'allow' },
+} as const;
+
+/** A config copy whose permissions array is exactly the chosen rule layout, in that order. */
+function withProtectedPolicy(
+  config: Record<string, unknown>, layout: Array<keyof typeof POLICY_RULES>,
+): Record<string, unknown> {
+  return { ...clone(config), permissions: layout.map(key => ({ ...POLICY_RULES[key] })) };
+}
+
 test('draft CRUD: create, read, CAS update, discard, and the 400/404/409 matrix', async (t) => {
   const f = await setup('wb-api-configdraft-crud-');
   t.after(() => f.dispose());
@@ -375,6 +389,11 @@ test('backups list and guarded restore round-trip the exact bytes', async (t) =>
   const saveB = await f.save();
   assert.equal(saveB.statusCode, 200, saveB.body);
   const backupA = saveB.json().backupFile as string;
+  // The backup clock is `Date.now()` at millisecond resolution (the installer's own layout): two saves
+  // inside one millisecond would collide on one backup name. A fast machine gets there often enough to
+  // make this test flaky, so it steps past the millisecond before saving again — the engine and every
+  // assertion below are untouched (the same-millisecond overwrite itself stays a documented limit).
+  await new Promise(resolve => setTimeout(resolve, 5));
   assert.equal((await f.createDraft(contentC)).statusCode, 201);
   const saveC = await f.save();
   assert.equal(saveC.statusCode, 200, saveC.body);
@@ -508,4 +527,87 @@ test('the origin guard covers the new write routes with 403 and zero writes', as
     headers: { origin: 'http://localhost:3000' },
   });
   assert.equal(allowed.statusCode, 201);
+});
+
+test('the three strengthening-direction refusals each answer their fixed reason with zero writes', async (t) => {
+  // These three codes were producible by the engine since REQ-25 (config-draft.ts:234-246) but had no
+  // route-level case: a draft that ADDS a protected key on a disk that lacks it, and a draft that undoes
+  // a weakening the disk carries. The save refuses every one of them — fail-closed both directions.
+  const WITHOUT_DENY = withProtectedPolicy(clone(PROTECTED_CONFIG), ['shell-ask']);
+  const WITHOUT_ASK = withProtectedPolicy(clone(PROTECTED_CONFIG), ['deny']);
+  const WEAKENED = withProtectedPolicy(clone(PROTECTED_CONFIG), ['shell-ask', 'deny', 'generic-allow']);
+  const cases: Array<{ name: string; disk: string; draft: Record<string, unknown>; reason: string }> = [
+    {
+      name: 'protected_deny_added: the draft adds the final deny the disk lacks',
+      disk: `${JSON.stringify(WITHOUT_DENY, null, 2)}\n`,
+      draft: { ...clone(WITHOUT_DENY), permissions: [
+        { action: 'shell', resource: '*', effect: 'ask' },
+        { action: 'hulane-control_*', resource: '*', effect: 'deny' },
+      ] },
+      reason: 'protected_deny_added',
+    },
+    {
+      name: 'protected_shell_ask_added: the draft adds the shell ask baseline the disk lacks',
+      disk: `${JSON.stringify(WITHOUT_ASK, null, 2)}\n`,
+      draft: { ...clone(WITHOUT_ASK), permissions: [
+        { action: 'hulane-control_*', resource: '*', effect: 'deny' },
+        { action: 'shell', resource: '*', effect: 'ask' },
+      ] },
+      reason: 'protected_shell_ask_added',
+    },
+    {
+      name: 'protected_policy_modified: the draft removes the weakening the disk carries',
+      disk: `${JSON.stringify(WEAKENED, null, 2)}\n`,
+      draft: { ...clone(WEAKENED), permissions: [
+        { action: 'shell', resource: '*', effect: 'ask' },
+        { action: 'hulane-control_*', resource: '*', effect: 'deny' },
+      ] },
+      reason: 'protected_policy_modified',
+    },
+  ];
+  for (const entry of cases) {
+    const f = await setup(`wb-api-configdraft-strengthen-${entry.reason}-`, entry.disk);
+    t.after(() => f.dispose());
+    const before = snapshot(f.repo);
+    const created = await f.createDraft(entry.draft);
+    assert.equal(created.statusCode, 201, `${entry.name}: draft accepted`);
+    const refused = await f.save();
+    assert.equal(refused.statusCode, 400, entry.name);
+    assert.equal(refused.json().reason, entry.reason, entry.name);
+    assert.ok(refused.json().error.length > 0, `${entry.name}: fixed error text present`);
+    assert.deepEqual(snapshot(f.repo), before, `${entry.name}: zero writes at byte and mtime level`);
+  }
+});
+
+test('a non-protected MCP entry disabled through the draft saves with a backup, the rest byte-stable', async (t) => {
+  // The CP3 start/stop semantics (REQ-35): the ONLY write path is the draft → diff → controlled save
+  // chain; disabling `weather` leaves every other field, including the protected entry, untouched.
+  const f = await setup('wb-api-configdraft-mcp-toggle-');
+  t.after(() => f.dispose());
+  const disabled = clone(PROTECTED_CONFIG);
+  (disabled as { mcp: { servers: Record<string, unknown> } }).mcp.servers.weather = {
+    type: 'remote', url: 'https://mcp.example.invalid/v1', disabled: true };
+  const created = await f.createDraft(disabled);
+  assert.equal(created.statusCode, 201, created.body);
+
+  const diff = await f.app.inject({ method: 'GET', url: f.suffix('diff') });
+  assert.equal(diff.statusCode, 200);
+  const changes = diff.json().diff.changes as Array<{ op: string; path: string; before: unknown; after: unknown }>;
+  assert.deepEqual(changes.map(change => change.path), ['/mcp/servers/weather/disabled'],
+    'the toggle is one field update, not an entry rewrite');
+  assert.equal(changes[0].op, 'added', 'the disk entry has no disabled key yet');
+  assert.equal(changes[0].before, undefined);
+  assert.equal(changes[0].after, true);
+  assert.deepEqual(diff.json().diff.protection.refusalReasons, [], 'a non-protected toggle shows no refusals');
+
+  const saved = await f.save();
+  assert.equal(saved.statusCode, 200, saved.body);
+  assert.equal(saved.json().saved, true);
+  assert.match(saved.json().backupFile, /^opencode\.json\.hulane-opencode\.bak\.\d+$/);
+  // The written file carries the disabled flag; the backup holds the pre-save bytes with weather enabled.
+  const written = JSON.parse(fileBytes(f.repo).text) as { mcp: { servers: Record<string, Record<string, unknown>> } };
+  assert.equal(written.mcp.servers.weather.disabled, true);
+  assert.deepEqual(written.mcp.servers['hulane-control'], PROTECTED_CONFIG.mcp.servers['hulane-control']);
+  assert.equal(sha256(readFileSync(join(f.repo, saved.json().backupFile), 'utf8')), sha256(protectedText));
+  assert.equal(sha256(fileBytes(f.repo).text), saved.json().contentSha256);
 });

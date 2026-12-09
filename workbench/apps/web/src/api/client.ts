@@ -5014,3 +5014,91 @@ export function restoreConfiguration(
   }
   return configDraftRequest(configDraftPath(projectId, '/restore'), 'POST', input, decodeRestoreResult, signal);
 }
+
+/* ---------------- REQ-35 (WB-026 CP3) MCP liveness probe, host layer, read-only ---------------- */
+
+/**
+ * The host-layer states of a configured MCP server, exactly the five @opencode/schema 2.2.7 names. This
+ * is what the OpenCode server itself reports; it is never derived from configuration text — that other
+ * state lives in the CP1 scan and the two are presented side by side, never merged.
+ */
+export type McpHostStatus = 'connected' | 'pending' | 'disabled' | 'failed' | 'needs_auth';
+
+export interface McpProbeServerView {
+  name: string;
+  status: McpHostStatus;
+}
+
+/** The fixed boundary declarations the API stamps on every probe answer. */
+export interface McpProbeDeclarationsView {
+  mode: string;
+  hostLayer: string;
+  configDerivedState: string;
+  processEffects: string;
+  commandExecution: string;
+  credentials: string;
+  notice: string;
+}
+
+export interface McpProbeView {
+  /** True only when this Workbench process holds the project's OpenCode server right now. */
+  held: boolean;
+  reason: 'held' | 'no_server' | 'host_query_failed';
+  /** The host's own per-entry status kinds. Null unless `held`; the API sends no error text here. */
+  servers: McpProbeServerView[] | null;
+  declarations: McpProbeDeclarationsView;
+}
+
+const MCP_HOST_STATUSES = new Set<McpHostStatus>(['connected', 'pending', 'disabled', 'failed', 'needs_auth']);
+
+function decodeMcpProbe(value: unknown): McpProbeView {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || !('probe' in value)) {
+    throw new Error('Invalid probe answer');
+  }
+  const row = (value as { probe: unknown }).probe as Record<string, unknown>;
+  if (typeof row.held !== 'boolean' ||
+      !(row.reason === 'held' || row.reason === 'no_server' || row.reason === 'host_query_failed')) {
+    throw new Error('Invalid probe answer');
+  }
+  let servers: McpProbeServerView[] | null = null;
+  if (row.servers !== null) {
+    if (!Array.isArray(row.servers)) throw new Error('Invalid probe answer');
+    servers = row.servers.map((item): McpProbeServerView => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('Invalid probe answer');
+      const entry = item as Record<string, unknown>;
+      if (typeof entry.name !== 'string' || !entry.name ||
+          typeof entry.status !== 'string' || !MCP_HOST_STATUSES.has(entry.status as McpHostStatus)) {
+        throw new Error('Invalid probe answer');
+      }
+      return { name: entry.name, status: entry.status as McpHostStatus };
+    });
+  }
+  const declarations = row.declarations;
+  if (!declarations || typeof declarations !== 'object' || Array.isArray(declarations)) {
+    throw new Error('Invalid probe answer');
+  }
+  const boundary = declarations as Record<string, unknown>;
+  // The boundary is the contract: a probe that does not declare itself read-only and side-effect free
+  // is not the probe this page agreed to render.
+  if (boundary.mode !== 'read_only' || boundary.hostLayer !== 'opencode_mcp_list' ||
+      boundary.configDerivedState !== 'separate_surface' || boundary.processEffects !== 'none' ||
+      boundary.commandExecution !== 'none' || boundary.credentials !== 'none' ||
+      typeof boundary.notice !== 'string' || !boundary.notice.trim()) {
+    throw new Error('Invalid probe answer');
+  }
+  return {
+    held: row.held, reason: row.reason, servers,
+    declarations: {
+      mode: boundary.mode as string, hostLayer: boundary.hostLayer as string,
+      configDerivedState: boundary.configDerivedState as string, processEffects: boundary.processEffects as string,
+      commandExecution: boundary.commandExecution as string, credentials: boundary.credentials as string,
+      notice: boundary.notice as string,
+    },
+  };
+}
+
+/** The read-only host-layer probe. No project path is sent; no body exists to send. */
+export function getMcpProbe(projectId: string, signal?: AbortSignal): Promise<McpProbeView> {
+  if (!UUID.test(projectId)) return Promise.reject(new ApiError('项目 ID 无效', 400));
+  return requestJson(`/api/projects/${projectId}/configuration/mcp-probe`, decodeMcpProbe, signal);
+}

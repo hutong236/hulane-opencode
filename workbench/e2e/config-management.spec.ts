@@ -132,12 +132,44 @@ const backups = {
 
 const draftJson = JSON.stringify({ model: 'new-model' });
 
+// The CP3 (REQ-35) host-layer probe answer: held, one status per configured entry, plus the fixed
+// boundary declarations the page renders verbatim. No error text, no path, no credential.
+const probe = {
+  probe: {
+    held: true, reason: 'held',
+    servers: [
+      { name: 'hulane-control', status: 'connected' },
+      { name: 'weather', status: 'connected' },
+    ],
+    declarations: {
+      mode: 'read_only', hostLayer: 'opencode_mcp_list', configDerivedState: 'separate_surface',
+      processEffects: 'none', commandExecution: 'none', credentials: 'none',
+      notice: '活性探测为只读查询：仅当工作台持有该项目的 OpenCode 服务时经宿主只读列表接口逐条目返回宿主状态。',
+    },
+  },
+};
+
+const mcpDraftJson = JSON.stringify({
+  model: 'anthropic/claude-sonnet-4',
+  mcp: { servers: {
+    'hulane-control': { type: 'local', command: ['node', 'control.js'], disabled: false },
+    weather: { type: 'remote', url: 'https://mcp.example.invalid/v1', disabled: false },
+  } },
+  permissions: [
+    { action: 'shell', resource: '*', effect: 'ask' },
+    { action: 'hulane-control_*', resource: '*', effect: 'deny' },
+  ],
+});
+
 async function mockDiscovery(page: Page): Promise<void> {
   await page.route('**/api/projects', route => route.fulfill({
     status: 200, contentType: 'application/json', body: JSON.stringify({ projects: [project] }),
   }));
   await page.route('**/api/projects/*/configuration/artifacts', route => route.fulfill({
     status: 200, contentType: 'application/json', body: JSON.stringify({ scan }),
+  }));
+  await page.route('**/api/projects/*/configuration/mcp-probe', route => route.fulfill({
+    status: 200, contentType: 'application/json', body: JSON.stringify(probe),
   }));
 }
 
@@ -166,13 +198,31 @@ test('settings shows the discovery panel with protection hints and the guarded C
   // A hidden credential in the mock payload must never reach the DOM.
   await expect(page.getByText(SECRET)).toHaveCount(0);
 
-  // CP2 is delivered: the guarded draft/save controls exist; CP3 (start/stop) stays absent.
+  // CP2 is delivered: the guarded draft/save controls exist; CP3 (REQ-35) adds the probe read and the
+  // non-protected start/stop toggles.
   const panel = page.locator('.config-management-panel');
   await expect(panel.getByText('配置草稿与受控保存（WB-026 CP2）')).toBeVisible();
   for (const name of ['创建配置草稿', '读取配置差异', '受控保存到磁盘', '丢弃配置草稿', '读取备份列表']) {
     await expect(panel.getByRole('button', { name })).toBeVisible();
   }
-  await expect(page.getByRole('button', { name: '启停' })).toHaveCount(0);
+
+  // CP3: the two state surfaces are named apart — the configuration-derived column and the host column
+  // — and the probe answer renders per entry, with the boundary statement in plain sight. Before the
+  // probe is read, every row says 未探测, not a state.
+  await expect(panel.getByText('配置派生状态 ≠ 宿主活性状态')).toBeVisible();
+  await expect(panel.getByRole('button', { name: '探测宿主活性（只读）' })).toBeVisible();
+  await expect(panel.getByLabel('宿主状态 weather 未探测')).toBeVisible();
+  await panel.getByRole('button', { name: '探测宿主活性（只读）' }).click();
+  await expect(panel.getByText('已探测 · 持有 OpenCode 服务（2 条）')).toBeVisible();
+  await expect(panel.getByLabel('宿主状态 weather 宿主 connected')).toBeVisible();
+  await expect(panel.getByLabel('宿主状态 hulane-control 宿主 connected')).toBeVisible();
+
+  // The start/stop inversion (REQ-35): the protected row has NO switch anywhere; the non-protected row
+  // has its own, scoped per row.
+  const protectedRow = page.getByRole('row', { name: /hulane-control/ });
+  const weatherRow = page.getByRole('row', { name: /weather/ });
+  await expect(protectedRow.getByRole('switch')).toHaveCount(0);
+  await expect(weatherRow.getByRole('switch', { name: '启停 weather' })).toBeVisible();
 
   // The save button starts disabled: the diff must be presented before a save is even offered.
   await expect(panel.getByRole('button', { name: '受控保存到磁盘' })).toBeDisabled();
@@ -282,4 +332,50 @@ test('a failing scan is an error state, not a broken page', async ({ page }) => 
   const panel = page.locator('.config-management-panel');
   await expect(panel.getByText('配置发现读取失败')).toBeVisible();
   await expect(panel.getByRole('button', { name: '重试加载' })).toBeVisible();
+});
+
+test('the non-protected MCP toggle edits the draft, walks the diff and saves with a backup', async ({ page }) => {
+  await mockDiscovery(page);
+  const mcpDraft = JSON.parse(mcpDraftJson) as Record<string, unknown>;
+  await page.route('**/api/projects/*/configuration/draft', route => route.fulfill({
+    status: 200, contentType: 'application/json', body: JSON.stringify({ draft: draft(3, mcpDraft) }),
+  }));
+  await page.route('**/api/projects/*/configuration/diff', route => route.fulfill({
+    status: 200, contentType: 'application/json',
+    body: JSON.stringify({ diff: {
+      baselineSha256: 'b'.repeat(64), currentSha256: 'c'.repeat(64), conflict: false,
+      changes: [{ op: 'updated', path: '/mcp/servers/weather/disabled', before: false, after: true }],
+      summary: { added: 0, updated: 1, removed: 0 },
+      protection: { evaluable: true, refusalReasons: [] },
+    } }),
+  }));
+  await page.route('**/api/projects/*/configuration/save', route => route.fulfill({
+    status: 200, contentType: 'application/json',
+    body: JSON.stringify({
+      saved: true, contentSha256: 'f'.repeat(64),
+      backupFile: 'opencode.json.hulane-opencode.bak.1733740000000', draftDiscarded: true,
+    }),
+  }));
+
+  await page.goto('/settings');
+  const panel = page.locator('.config-management-panel');
+  await expect(panel.getByRole('switch', { name: '启停 weather' })).toBeVisible();
+
+  // The toggle is an edit of the draft text only: the notice says so, and no save happened.
+  await panel.getByRole('switch', { name: '启停 weather' }).click();
+  await expect(panel.getByText('已把 weather 的 disabled 改为 true（仅草稿）；保存前请先读取差异并确认无拒绝'))
+    .toBeVisible();
+  await expect(panel.getByText('草稿（本地改动）', { exact: true })).toBeVisible();
+
+  // The diff is presented before the save is even offered, exactly as for a typed edit.
+  await panel.getByRole('button', { name: '读取配置差异' }).click();
+  await expect(panel.getByText('/mcp/servers/weather/disabled')).toBeVisible();
+  const save = panel.getByRole('button', { name: '受控保存到磁盘' });
+  await expect(save).toBeEnabled();
+
+  await save.click();
+  await expect(panel.getByText(/保存完成；内容哈希 ffffffffffff；备份 opencode\.json\.hulane-opencode\.bak\.1733740000000/))
+    .toBeVisible();
+  // The protected row never offered a switch at any point of the flow.
+  await expect(page.getByRole('row', { name: /hulane-control/ }).getByRole('switch')).toHaveCount(0);
 });
