@@ -22,6 +22,7 @@ import { AcceptanceService, registerAcceptanceRoutes, type AcceptanceOptions } f
 import { EnvironmentManager, registerEnvironmentRoutes, type EnvironmentOptions } from './environments.js';
 import { registerModelCatalogRoutes, type ModelCatalogOptions } from './model-catalog.js';
 import { registerConfigScanRoutes, type ConfigScanOptions } from './config-scan.js';
+import { registerWorkflowDesignerRoutes } from './workflow-designer.js';
 import { registerTestRunRoutes, type IntegrationTestOptions } from './test-runs.js';
 
 /** The reason names a kind of problem and is safe to show. The path itself is never echoed. */
@@ -204,6 +205,10 @@ export function buildApp(options: {
   // WB-026 CP1: read-only configuration discovery (artifacts, MCP entries, protected policies). It writes
   // nothing, starts no server, and takes no path from any request.
   registerConfigScanRoutes(app, database, options.configScan);
+  // REQ-31 WB-027 CP1: the workflow designer's draft/publish surface. It shares the config-scan options —
+  // the publish-time environment facts come from the same read-only discovery — and its only door to a
+  // runnable definition is the repository's own publish transaction.
+  registerWorkflowDesignerRoutes(app, database, options.configScan);
   // The approval center after the workflow group it decides on; the job routes' gate decision delegates here.
   registerApprovalRoutes(app, database, approvals);
   registerJobRoutes(app, database, approvals);
