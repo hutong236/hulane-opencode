@@ -1,6 +1,7 @@
 {
   "name": "@hulane/workbench",
   "version": "0.1.0-dev",
+  "license": "MIT",
   "private": true,
   "description": "Local Web workbench for Hulane/OpenCode V2",
   "engines": {
