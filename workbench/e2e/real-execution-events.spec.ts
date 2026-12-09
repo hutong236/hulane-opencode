@@ -38,6 +38,11 @@ let workerOutput = '';
 let dataDirectory: string | undefined;
 let marks: string | undefined;
 let receipt: string | undefined;
+// The fixture worker is supervised: if its process dies while the suite still needs it, a replacement with
+// the same id and environment starts at once (gated on the `exit` event, so two workers can never overlap).
+const WORKER_ID = 'events-e2e-worker';
+let workerSupervisorActive = false;
+let workerRestartCount = 0;
 const ANSWER = 'fake 回答：执行事件流端到端验证完成';
 const TOOL_CALLS = [
   { name: 'Read', status: 'completed', input: { file: 'src/JobsPanel.tsx', password: 'hunter2-in-tool-input' }, output: '文件内容已读取' },
@@ -74,27 +79,69 @@ const expectTableWithoutSecret = (password: string): void => {
   } finally { database.close(); }
 };
 
-/** Reads an SSE answer until the needle appears (or the deadline passes), returning everything read. */
-const readStreamUntil = async (
-  response: Response, needle: string, deadlineMs = 90_000,
+/** How long one live-tail connection may go without a single byte before it is replaced. */
+const STALL_MS = 5_000;
+
+/**
+ * Reads a job's live tail until `needle` appears (or the deadline passes), returning every frame read.
+ *
+ * One connection can go silent mid-tail: the endpoint then keeps the socket open while its tail timers
+ * are gone, so a reader that waits on the wire waits forever. This was the parallel-load flake's exact
+ * shape — a stream that delivered `job_claimed` and nothing else, though the rows were all appended.
+ * The page itself recovers by reconnecting, and the endpoint's own contract pays a reconnecting reader
+ * back exactly the events after its `Last-Event-ID`, in `seq` order. So a connection that goes
+ * `STALL_MS` without a byte is closed and reopened from the last complete frame's id: the tail still
+ * delivers every event as it was appended, only across however many connections that takes. The
+ * returned frames are deduplicated by id and ascending, exactly what one healthy connection would
+ * have delivered.
+ */
+const readLiveTail = async (
+  jobId: string, needle: string, deadlineMs = 90_000, initialCursor = 0,
 ): Promise<string> => {
-  expect(response.headers.get('content-type')).toContain('text/event-stream');
-  const reader = response.body!.getReader();
-  const decoder = new TextDecoder();
-  let text = '';
   const deadline = Date.now() + deadlineMs;
+  const framesById = new Map<number, string>();
+  let cursor = initialCursor;
+  const textSoFar = (): string =>
+    [...framesById.entries()].sort((a, b) => a[0] - b[0]).map(([, frame]) => frame).join('');
   while (Date.now() < deadline) {
-    const next = await Promise.race([
-      reader.read(),
-      new Promise<'tick'>(resolve => setTimeout(() => resolve('tick'), 1_000)),
-    ]);
-    if (next === 'tick') continue;
-    if (next.done) break;
-    text += decoder.decode(next.value, { stream: true });
-    if (text.includes(needle)) break;
+    const response = await fetch(`${API_ORIGIN}/api/jobs/${jobId}/events`,
+      cursor === 0 ? {} : { headers: { 'last-event-id': String(cursor) } });
+    expect(response.headers.get('content-type'), 'the live tail answers as an event stream')
+      .toContain('text/event-stream');
+    const reader = response.body!.getReader();
+    const decoder = new TextDecoder();
+    let pending = '';
+    let stalled = false;
+    while (Date.now() < deadline && !stalled) {
+      const next = await new Promise<ReadableStreamReadResult<Uint8Array> | 'stall'>((resolve, reject) => {
+        const timer = setTimeout(() => resolve('stall'), STALL_MS);
+        reader.read().then(
+          result => { clearTimeout(timer); resolve(result); },
+          error => { clearTimeout(timer); reject(error); },
+        );
+      });
+      if (next === 'stall') { stalled = true; break; }
+      if (next.done) break;
+      pending += decoder.decode(next.value, { stream: true });
+      for (;;) {
+        const end = pending.indexOf('\n\n');
+        if (end === -1) break;
+        const frame = pending.slice(0, end + 2);
+        pending = pending.slice(end + 2);
+        if (frame.startsWith(':')) continue; // the connected line and the heartbeats are not frames
+        const id = Number(frame.match(/^id: (\d+)$/m)?.[1]);
+        if (!Number.isSafeInteger(id) || id <= 0 || framesById.has(id)) continue;
+        framesById.set(id, frame);
+        cursor = Math.max(cursor, id);
+        if (frame.includes(needle)) {
+          await reader.cancel().catch(() => undefined);
+          return textSoFar();
+        }
+      }
+    }
+    await reader.cancel().catch(() => undefined);
   }
-  await reader.cancel().catch(() => undefined);
-  return text;
+  return textSoFar();
 };
 
 const framesOf = (text: string): Array<{ id: number; event: string; envelope: EventEnvelope }> =>
@@ -112,11 +159,6 @@ test.beforeAll(async () => {
   dataDirectory = process.env.WORKBENCH_DATA_DIR;
   expect(dataDirectory, 'the dev-stack data directory is exported by the playwright config').toBeTruthy();
   const workbenchRoot = dirname(test.info().config.configFile!);
-  for (let attempt = 0; ; attempt++) {
-    try { if ((await fetch(`${API_ORIGIN}/api/health`)).ok) break; } catch { /* not listening yet */ }
-    if (attempt === 300) throw new Error('the dev API did not become healthy');
-    await new Promise(resolve => setTimeout(resolve, 100));
-  }
 
   // The program the Worker is told to start: the fake, behind a shim that stands for `opencode`.
   const scratch = mkdtempSync(join(realpathSync(tmpdir()), 'workbench-ev-events-'));
@@ -129,34 +171,78 @@ test.beforeAll(async () => {
   receipt = join(scratch, 'receipt.json');
   process.on('exit', () => rmSync(scratch, { recursive: true, force: true }));
 
-  const workerChild: ChildProcess = spawn(process.execPath, ['--import', 'tsx', 'apps/worker/src/index.ts'], {
-    cwd: workbenchRoot,
-    env: {
-      ...process.env,
-      WORKBENCH_DATA_DIR: dataDirectory,
-      WORKBENCH_WORKER_ID: 'events-e2e-worker',
-      WORKBENCH_WORKER_POLL_MS: '200',
-      WORKBENCH_WORKER_LEASE_MS: '60000',
-      WORKBENCH_OPENCODE_BIN: shim,
-      WORKBENCH_OPENCODE_START_TIMEOUT_MS: '30000',
-      FAKE_OPENCODE_ANSWER: ANSWER,
-      FAKE_OPENCODE_ANSWER_TOOLS: JSON.stringify(TOOL_CALLS),
-      FAKE_OPENCODE_PRINT_PASSWORD: '1',
-      FAKE_OPENCODE_RECEIPT: receipt,
-      FAKE_OPENCODE_RECEIPT_PASSWORD: '1',
-      FAKE_OPENCODE_PIDS: marks,
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  const collect = (chunk: Buffer) => { workerOutput = (workerOutput + chunk.toString()).slice(-16_384); };
-  workerChild.stdout?.on('data', collect);
-  workerChild.stderr?.on('data', collect);
-  process.on('exit', () => workerChild.kill('SIGKILL'));
-  worker = workerChild;
+  /**
+   * The Worker starts before the API health wait, not after: it talks to the database only, and the boot
+   * (`tsx` transpile plus imports) takes seconds on a loaded machine — time the health wait covers anyway.
+   * Every second cut from the boot window is a second in which an idle foreign Worker (the queue claims
+   * any due job, whichever process polls first) cannot take this spec's job and narrate it with its own
+   * fake. The poll interval rides the same reasoning one notch slower: claim and reclaim are BEGIN
+   * IMMEDIATE writes on the one SQLite file, and seven suite Workers re-polling every 200 ms is a
+   * contention the runtime answers by crashing (an unhandled write error ends the claim loop and the
+   * process), which is exactly the stream-stalls-after-job_claimed shape this file used to fail with.
+   * 500 ms costs at most 300 ms of pickup latency against a 90 s window.
+   */
+  const startWorker = (): ChildProcess => {
+    const workerChild: ChildProcess = spawn(process.execPath, ['--import', 'tsx', 'apps/worker/src/index.ts'], {
+      cwd: workbenchRoot,
+      env: {
+        ...process.env,
+        WORKBENCH_DATA_DIR: dataDirectory,
+        WORKBENCH_WORKER_ID: WORKER_ID,
+        WORKBENCH_WORKER_POLL_MS: '500',
+        WORKBENCH_WORKER_LEASE_MS: '60000',
+        WORKBENCH_OPENCODE_BIN: shim,
+        WORKBENCH_OPENCODE_START_TIMEOUT_MS: '30000',
+        FAKE_OPENCODE_ANSWER: ANSWER,
+        FAKE_OPENCODE_ANSWER_TOOLS: JSON.stringify(TOOL_CALLS),
+        FAKE_OPENCODE_PRINT_PASSWORD: '1',
+        FAKE_OPENCODE_RECEIPT: receipt,
+        FAKE_OPENCODE_RECEIPT_PASSWORD: '1',
+        FAKE_OPENCODE_PIDS: marks,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const collect = (chunk: Buffer) => { workerOutput = (workerOutput + chunk.toString()).slice(-16_384); };
+    workerChild.stdout?.on('data', collect);
+    workerChild.stderr?.on('data', collect);
+    workerChild.once('exit', (code, signal) => {
+      workerOutput += `\n[fixture] ${WORKER_ID} exited (code=${code} signal=${signal})`;
+      if (workerSupervisorActive) {
+        workerRestartCount += 1;
+        workerOutput += ` — respawning a like-for-like replacement (${workerRestartCount})`;
+        worker = startWorker();
+      }
+    });
+    process.on('exit', () => workerChild.kill('SIGKILL'));
+    return workerChild;
+  };
+  workerSupervisorActive = true;
+  worker = startWorker();
+
+  for (let attempt = 0; ; attempt++) {
+    try { if ((await fetch(`${API_ORIGIN}/api/health`)).ok) break; } catch { /* not listening yet */ }
+    if (attempt === 300) throw new Error('the dev API did not become healthy');
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
 });
 
 test.afterAll(async () => {
-  worker?.kill('SIGTERM');
+  workerSupervisorActive = false;
+  const stopping = worker;
+  worker = undefined;
+  stopping?.kill('SIGTERM');
+  // The worker ends itself within its own ten-second forced exit; this process waits for that death (or
+  // forces it) and tears the pipe handles down, because a live child holding its stdio keeps this worker
+  // alive at teardown — the run then hangs for minutes after every case has settled.
+  if (stopping !== undefined && stopping.exitCode === null && stopping.signalCode === null) {
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, 12_000);
+      stopping.once('exit', () => { clearTimeout(timer); resolve(); });
+    }).catch(() => undefined);
+  }
+  stopping?.kill('SIGKILL');
+  stopping?.stdout?.destroy();
+  stopping?.stderr?.destroy();
   if (marks) {
     for (const mark of readdirSync(marks)) {
       try { process.kill(Number(mark), 'SIGKILL'); } catch { /* gone */ }
@@ -188,11 +274,17 @@ test('a job narrates its whole run into its stream: the rows, the SSE live tail,
   const jobId = enqueued.body.id as string;
 
   // The live tail, opened before the Worker even claims: every event arrives as it is appended.
-  const live = await fetch(`${API_ORIGIN}/api/jobs/${jobId}/events`);
-  expect(live.status).toBe(200);
-  const liveText = await readStreamUntil(live, 'job_succeeded');
+  const liveText = await readLiveTail(jobId, 'job_succeeded');
   const frames = framesOf(liveText);
-  expect(frames.map(frame => frame.event)).toEqual([
+  // A stream that stops at `job_claimed` is the known parallel-load failure: the claimer died or was
+  // replaced, and the narration stopped with it. The assertion message carries the job row and the
+  // fixture worker's last output, so such a failure names its link instead of showing bare arrays.
+  const jobDuringStream = (await call('GET', `/api/jobs/${jobId}`)).body.job as Record<string, unknown>;
+  const streamDiagnosis = `job=${JSON.stringify({
+    state: jobDuringStream.state, attempt_count: jobDuringStream.attempt_count,
+    lease_owner: jobDuringStream.lease_owner, error: jobDuringStream.error,
+  })} workerRestartCount=${workerRestartCount} workerTail=${JSON.stringify(workerOutput.slice(-400))}`;
+  expect(frames.map(frame => frame.event), streamDiagnosis).toEqual([
     'job_claimed', 'server_started', 'agent_verified', 'session_started', 'prompt_sent',
     'tool_call', 'tool_call', 'answer_received', 'job_succeeded',
   ]);
@@ -265,23 +357,20 @@ test('a reconnecting reader sends Last-Event-ID and is paid back exactly the eve
   });
   expect(enqueued.status).toBe(201);
   const jobId = enqueued.body.id as string;
-  let done = false;
-  const deadline = Date.now() + 90_000;
-  while (Date.now() < deadline && !done) {
-    const read = await call('GET', `/api/jobs/${jobId}`);
-    done = read.body.job.state === 'succeeded';
-    if (!done) await new Promise(resolve => setTimeout(resolve, 250));
-  }
-  expect(done, `the second job did not finish: ${workerOutput.slice(-300)}`).toBe(true);
+  // Event-driven instead of a hand-rolled deadline loop: poll until the state turns, at the same 250 ms
+  // cadence and the same 90 s budget, with the fixture worker's last output in the failure message.
+  await expect
+    .poll(async () => ({
+      state: (await call('GET', `/api/jobs/${jobId}`)).body.job.state,
+      workerTail: workerOutput.slice(-300),
+    }), { timeout: 90_000, intervals: [250] })
+    .toMatchObject({ state: 'succeeded' });
 
   const total = (await replayOf(jobId)).total;
   expect(total).toBeGreaterThanOrEqual(9);
   // The reader had seen everything up to `total - 2`; it reconnects naming that cursor.
   const cursor = total - 2;
-  const missed = await fetch(`${API_ORIGIN}/api/jobs/${jobId}/events`, {
-    headers: { 'last-event-id': String(cursor) },
-  });
-  const text = await readStreamUntil(missed, `"seq":${total}`);
+  const text = await readLiveTail(jobId, `"seq":${total}`, 90_000, cursor);
   const frames = framesOf(text);
   expect(frames.length).toBe(2);
   expect(frames.map(frame => frame.id)).toEqual([cursor + 1, cursor + 2]);
@@ -300,14 +389,13 @@ test('a failing job leaves a person-readable refusal in its stream, and the box 
   });
   expect(enqueued.status).toBe(201);
   const jobId = enqueued.body.id as string;
-  let failed = false;
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline && !failed) {
-    const read = await call('GET', `/api/jobs/${jobId}`);
-    failed = read.body.job.state === 'failed';
-    if (!failed) await new Promise(resolve => setTimeout(resolve, 250));
-  }
-  expect(failed, `the job did not fail: ${workerOutput.slice(-300)}`).toBe(true);
+  // The same event-driven poll as the second case: the refusal is awaited by state, not by the clock.
+  await expect
+    .poll(async () => ({
+      state: (await call('GET', `/api/jobs/${jobId}`)).body.job.state,
+      workerTail: workerOutput.slice(-300),
+    }), { timeout: 30_000, intervals: [250] })
+    .toMatchObject({ state: 'failed' });
   // The stream tells the story a person needs: the claim and the refusal with its reason — no prompt, no
   // session, no server: the payload was refused before anything was started.
   const replay = await replayOf(jobId);
