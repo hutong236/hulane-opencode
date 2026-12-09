@@ -1,3 +1,12 @@
+### REQ-27 go/vue 沙箱 Gate C 复制 — 2026-12-09: 工作流修复移植完成,标签/构建待 approve_tag 后执行(运维批次,编排者自实现,GitHub Issue #135)
+
+- Step: work item REQ-27(运维批次,GitHub Issue #135;Gate A auto_intake,包评论 7542793396;业主「继续」指令于 Gate C 复制范围描述——含沙箱标签创建与构建,REQ-22 actor=human:hutong 披露先例)。
+- 已完成:①侦察——go/vue 两沙箱 `build-image.yml` 同 sha `6723e814`(原始缺陷版),与 node 修复版 diff 恰为 REQ-22 四项修复,构建步骤通用;②修复移植——两沙箱 `fix/build-image-gate-c` PR #2 已合并(沙箱 ruleset verify 全绿后 REST 合并带 head 钉扎;守卫拦沙箱 `gh pr merge` 走披露通道),**新 workflow content sha 双双 = `f8fdd49e` 与 node 修复版字节一致**;go main=`42736cc`、vue main=`76cc6254`。
+- 待执行(approve_tag 进 building 后):两沙箱建注解标签 v0.0.1(gh api git/tags+refs,git-tag 单次令牌)→ `workflow_dispatch(tag_ref=v0.0.1)` 构建构建 → GHCR 镜像 → attestation 双验(slsa provenance + SPDX,--signer-workflow 指各沙箱)→ Release metadata 与 GHCR digest 一致性 → 证据补录本条目并归档 #3。
+- Branch: `docs/gate-c-go-vue-evidence`(基于 origin/main `59fdd68d`)。Files: `docs/SESSION_HANDOFF.md`(本条目)。
+- Known limits:go/vue 构建物与 node 不同(Go 二进制镜像/Vue nginx 镜像),构建步骤通用已在 diff 确认;若构建失败或 attestation 不符,如实记 BLOCKED 并在本条目补录。
+- Next: 本 PR 合并 → waiting_tag_confirm → approve_tag(业主指令披露)→ 标签/构建/双验 → 证据补录 + #3 归档 → 关 #135。
+
 ### REQ-26 供应链/许可复查 — 2026-12-09: 只读复查完成(运维批次,编排者自实现,GitHub Issue #133 → 达标,附三项后续建议)
 
 - Step: work item REQ-26(只读复查,GitHub Issue #133;Gate A auto_intake,包评论 7542630114;业主「继续」指令)。docs/04 §5 第四行四项全部复查完毕,证据如下。
