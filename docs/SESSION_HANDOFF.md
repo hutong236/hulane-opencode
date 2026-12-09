@@ -1,3 +1,11 @@
+### REQ-33 no-op 收口 — 2026-12-09: WB-028 AC4 缺口经核已随 PR #146 落 main,零变更归档(GitHub Issue #147)
+
+- Step: work item REQ-33(GitHub Issue #147,small/copy-level;开单动机=Tester#1/Reviewer#1 对 REQ-32 判 AC4 FAIL「docs/04 §7 未落盘」)。**核验结论:该缺口已随 PR #146 落 main**——合并树 13fba7a 的 docs/04 §7 运维六环节章完整在案(110-123 行,与 docs/06 E10「见 docs/04 §7」引用及 §0 表「操作化手册见本档 §7」互相闭环),U6 配置事件审计条目同在。首初判为假象:编排者把 §7 修正误写至主检出(未提交、未进 PR),双验证读的是修正前的工作树;worktree 建好后重复追加已回退(git checkout -- docs/04),本单零变更归档。
+- Branch: `docs/wb028-ac4-ops-chapter`(基于 origin/main `13fba7a`)。Files: `docs/SESSION_HANDOFF.md`(本条目)。零代码/零规格/零迁移变更。
+- Validation: 根 `npm test` 208/208、`check:syntax` exit 0(docs-only);§7/§0 引用闭环经 grep 实证(110 行 §7 章在;「操作化手册见本档 §7」指向存在章节)。
+- Known limits: REQ-27 行内 runs 48247780059/48247786163 属沙箱仓归属注已在 §0(PR #146 交付)。
+- Next step: 合并验证员单轮核验后合并;WB 计划 26/28,剩 WB-026/027 的 CP2/CP3 增量切片与 #3 生产验收(业主)。
+
 ### REQ-32 WB-028 收尾单 — 2026-12-09: Origin/Host 加固、集中负向矩阵、威胁清单与生产验收边界(Coder 单写入者交付,唯一实质代码=origin-guard 钩子,specs pin 20→21,GitHub Issue #145)
 
 - Step: work item REQ-32(GitHub Issue #145,需求源 Issue #32/WB-028 M6 P1 的收尾切片,单 CP;Gate A 审批包 comment 7551408426,只读 gh 逐字取回并以包原文为准——重叠裁决+真实剩余四点+裁决 D1–D4+delta 全文 ADDED 1R/4S)。spec_sync_required=true:新能力 `workbench-api-hardening`(1R/4S,跨站来源与主机校验),delta→主规格合并已在本分支完成;归档目录=archive 实查 max+1(实查最大 REQ-23→REQ-24;工单号 32 与归档号解耦,归档 REQ-24 与工单体系 REQ-24/WB-024 无关,记 decisions.md D0);specs pin capabilities 20→21、archivedIds+REQ-24;工单散文"requirementCounts=4"系场景数误读,按校验器语义钉 1R(记 decisions.md D8)。
