@@ -51,8 +51,9 @@ test('a version-14 database gains the workspace tables on the next start: its ro
       [17, 'crash_recovery'],
       [18, 'test_runs'],
       [19, 'requirement_acceptance'],
+      [20, 'workflow_designer'],
     ]);
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 19);
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 20);
     assert.equal(applyMigrations(database.connection), BASE_MIGRATIONS.length);
     // The scaffold rows the database already carried are byte-identical: migration 15 added tables only.
     const items = database.connection.prepare('SELECT id, status FROM work_items ORDER BY id').all() as

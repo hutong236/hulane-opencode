@@ -1,0 +1,230 @@
+import type { FastifyInstance } from 'fastify';
+import { existsSync } from 'node:fs';
+import {
+  WorkbenchDatabase, WorkflowDefinitionInvalidError, WorkflowDraftConflictError, WorkflowPointerConflictError,
+  type PublishEnvironmentFacts,
+} from '@hulane/workbench-database';
+import { buildConfigScan, type ConfigScanOptions } from './config-scan.js';
+
+/**
+ * The workflow designer's HTTP surface of REQ-31 (WB-027 CP1): draft CRUD with CAS revisions, publish,
+ * the current-version pointer with its rollback, the versioned export/import envelope, and the read-only
+ * preview. Publish is the only write path to a runnable definition and it goes through the repository's
+ * single transaction; every failure maps to 400 (the itemized validation errors), 404 (unknown draft,
+ * definition, project or pointer) or 409 (a CAS conflict) — never a local path in the response.
+ *
+ * Environment facts: a publish or preview may name the project the draft is bound to; when it does, the
+ * read-only configuration discovery (WB-026 CP1) assembles the discovered agent/MCP lists and the publish
+ * validation runs against them. Without a project (or with an unreadable one) a document holding agent/mcp
+ * steps simply fails closed — the validation reports it, publish lands nothing.
+ */
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const WORKFLOW_NAME = /^[a-z0-9][a-z0-9-_]{1,63}$/;
+const BASE = '/api/workflows/designer';
+
+const bodyOf = (value: unknown): Record<string, unknown> =>
+  (value !== null && typeof value === 'object' && !Array.isArray(value) ? value : {}) as Record<string, unknown>;
+
+const actorOf = (body: Record<string, unknown>): string =>
+  typeof body.actor === 'string' && body.actor.trim() !== '' && body.actor.length <= 100 ? body.actor : 'web';
+
+/** The registered project's root, or null when the id is not a registered project (the caller maps 404). */
+function projectRootOf(database: () => WorkbenchDatabase, projectId: string): string | null {
+  if (!UUID.test(projectId)) return null;
+  const project = database().projects.find(projectId);
+  // The repository may have disappeared since registration; publish then fails closed on the missing facts.
+  return project === null || !existsSync(project.repo_root) ? null : project.repo_root;
+}
+
+/** Assembles the publish facts from the read-only discovery; any failure yields undefined (fail-closed). */
+function environmentFacts(
+  database: () => WorkbenchDatabase, projectId: unknown, scanOptions: ConfigScanOptions,
+): PublishEnvironmentFacts | undefined {
+  if (typeof projectId !== 'string') return undefined;
+  try {
+    const repoRoot = projectRootOf(database, projectId);
+    if (repoRoot === null) return undefined;
+    const scan = buildConfigScan(projectId, repoRoot, scanOptions);
+    return {
+      agents: scan.catalog.agents.map(agent => ({ name: agent.id, available: agent.available })),
+      mcpServers: scan.project.mcpServers.map(server => ({
+        name: server.name, disabled: server.disabled, protectedEntry: server.protectedEntry,
+      })),
+    };
+  } catch {
+    // The discovery is read-only but the world it reads can be broken: publish refuses rather than degrade.
+    return undefined;
+  }
+}
+
+export function registerWorkflowDesignerRoutes(
+  app: FastifyInstance, database: () => WorkbenchDatabase,
+  configScanOptions: ConfigScanOptions = {},
+): void {
+  const scanOptions: ConfigScanOptions = {
+    ...(configScanOptions.sourceRoot === undefined ? {} : { sourceRoot: configScanOptions.sourceRoot }),
+    ...(configScanOptions.hulaneSourceRoot === undefined ? {} : { hulaneSourceRoot: configScanOptions.hulaneSourceRoot }),
+    ...(configScanOptions.authFile === undefined ? {} : { authFile: configScanOptions.authFile }),
+    ...(configScanOptions.globalRoot === undefined ? {} : { globalRoot: configScanOptions.globalRoot }),
+  };
+  const designer = () => database().workflowDesigner;
+
+  // ---- drafts -------------------------------------------------------------
+
+  app.post<{ Body: unknown }>(`${BASE}/drafts`, async (request, reply) => {
+    const body = bodyOf(request.body);
+    try {
+      if (typeof body.name !== 'string' || typeof body.source !== 'string') {
+        return reply.code(400).send({ error: 'name and source are required' });
+      }
+      const draft = designer().createDraft({
+        name: body.name,
+        source: body.source as 'blank' | 'template' | 'copy' | 'import',
+        actor: actorOf(body),
+        ...(body.document === undefined ? {} : { document: body.document }),
+        ...(body.projectId === undefined ? {} : { projectId: body.projectId as string | null }),
+        ...(body.fromDefinitionId === undefined ? {} : { fromDefinitionId: body.fromDefinitionId as string }),
+        ...(body.envelope === undefined ? {} : { envelope: body.envelope }),
+      });
+      return reply.code(201).send(draft);
+    } catch (error) {
+      return failure(reply, error);
+    }
+  });
+
+  app.get(`${BASE}/drafts`, async () => ({ drafts: designer().drafts() }));
+
+  app.get<{ Params: { id: string } }>(`${BASE}/drafts/:id`, async (request, reply) => {
+    if (!UUID.test(request.params.id)) return reply.code(400).send({ error: 'Invalid draft ID' });
+    const draft = designer().findDraft(request.params.id);
+    if (draft === null) return reply.code(404).send({ error: 'Workflow draft not found' });
+    return draft;
+  });
+
+  app.patch<{ Params: { id: string }; Body: unknown }>(`${BASE}/drafts/:id`, async (request, reply) => {
+    if (!UUID.test(request.params.id)) return reply.code(400).send({ error: 'Invalid draft ID' });
+    const body = bodyOf(request.body);
+    try {
+      if (body.document === undefined || !Number.isSafeInteger(body.revision)) {
+        return reply.code(400).send({ error: 'document and revision are required' });
+      }
+      const draft = designer().updateDraft(request.params.id, body.revision as number, body.document, actorOf(body));
+      return draft;
+    } catch (error) {
+      return failure(reply, error);
+    }
+  });
+
+  app.delete<{ Params: { id: string } }>(`${BASE}/drafts/:id`, async (request, reply) => {
+    if (!UUID.test(request.params.id)) return reply.code(400).send({ error: 'Invalid draft ID' });
+    if (!designer().deleteDraft(request.params.id)) {
+      return reply.code(404).send({ error: 'Workflow draft not found' });
+    }
+    return reply.code(204).send();
+  });
+
+  // ---- publish / preview --------------------------------------------------
+
+  app.post<{ Params: { id: string }; Body: unknown }>(`${BASE}/drafts/:id/publish`, async (request, reply) => {
+    if (!UUID.test(request.params.id)) return reply.code(400).send({ error: 'Invalid draft ID' });
+    const body = bodyOf(request.body);
+    try {
+      const draft = designer().findDraft(request.params.id);
+      if (draft === null) return reply.code(404).send({ error: 'Workflow draft not found' });
+      const facts = environmentFacts(database, body.projectId, scanOptions);
+      const result = designer().publish(request.params.id, actorOf(body), {
+        ...(facts === undefined ? {} : { facts }),
+        ...(body.expectedRevision === undefined ? {} : { expectedRevision: body.expectedRevision as number }),
+      });
+      return result;
+    } catch (error) {
+      return failure(reply, error);
+    }
+  });
+
+  app.post<{ Params: { id: string }; Body: unknown }>(`${BASE}/drafts/:id/preview`, async (request, reply) => {
+    if (!UUID.test(request.params.id)) return reply.code(400).send({ error: 'Invalid draft ID' });
+    const body = bodyOf(request.body);
+    try {
+      const draft = designer().findDraft(request.params.id);
+      if (draft === null) return reply.code(404).send({ error: 'Workflow draft not found' });
+      const facts = environmentFacts(database, body.projectId, scanOptions);
+      return designer().preview(request.params.id, facts);
+    } catch (error) {
+      return failure(reply, error);
+    }
+  });
+
+  // ---- the published pointer ----------------------------------------------
+
+  app.get<{ Params: { name: string } }>(`${BASE}/published/:name`, async (request, reply) => {
+    if (!WORKFLOW_NAME.test(request.params.name)) {
+      return reply.code(400).send({ error: 'A workflow name is 2–64 lowercase letters, digits, dashes or underscores' });
+    }
+    const pointer = designer().publishedPointer(request.params.name);
+    if (pointer === null) return reply.code(404).send({ error: 'Workflow is not published' });
+    return pointer;
+  });
+
+  app.post<{ Params: { name: string }; Body: unknown }>(`${BASE}/published/:name/rollback`, async (request, reply) => {
+    if (!WORKFLOW_NAME.test(request.params.name)) {
+      return reply.code(400).send({ error: 'A workflow name is 2–64 lowercase letters, digits, dashes or underscores' });
+    }
+    const body = bodyOf(request.body);
+    try {
+      const pointer = designer().rollback(request.params.name, actorOf(body), {
+        ...(body.expectedDefinitionId === undefined ? {} : { expectedDefinitionId: body.expectedDefinitionId as string }),
+        ...(body.toDefinitionId === undefined ? {} : { toDefinitionId: body.toDefinitionId as string }),
+      });
+      return pointer;
+    } catch (error) {
+      return failure(reply, error);
+    }
+  });
+
+  // ---- export / import ------------------------------------------------------
+
+  app.post<{ Params: { id: string }; Body: unknown }>(`${BASE}/definitions/:id/export`, async (request, reply) => {
+    if (!UUID.test(request.params.id)) return reply.code(400).send({ error: 'Invalid definition ID' });
+    const body = bodyOf(request.body);
+    try {
+      return designer().exportDefinition(request.params.id, actorOf(body));
+    } catch (error) {
+      return failure(reply, error);
+    }
+  });
+
+  app.post<{ Body: unknown }>(`${BASE}/imports`, async (request, reply) => {
+    const body = bodyOf(request.body);
+    try {
+      if (body.envelope === undefined) return reply.code(400).send({ error: 'envelope is required' });
+      const draft = designer().importEnvelope(body.envelope, actorOf(body), {
+        ...(body.projectId === undefined ? {} : { projectId: body.projectId as string | null }),
+      });
+      return reply.code(201).send(draft);
+    } catch (error) {
+      return failure(reply, error);
+    }
+  });
+}
+
+/** Every designer failure maps here: the itemized 400, the two conflicts, and the not-found messages. */
+function failure(
+  reply: { code: (code: number) => { send: (body: unknown) => unknown } },
+  error: unknown,
+): unknown {
+  if (error instanceof WorkflowDefinitionInvalidError) {
+    return reply.code(400).send({ error: error.message, errors: error.errors });
+  }
+  if (error instanceof WorkflowDraftConflictError || error instanceof WorkflowPointerConflictError) {
+    return reply.code(409).send({ error: error.message });
+  }
+  const message = error instanceof Error ? error.message : '工作流设计器请求失败';
+  if (message === 'Workflow draft not found' || message === 'Workflow definition not found' ||
+      message === 'Project not found') {
+    return reply.code(404).send({ error: message });
+  }
+  if (message === 'Workflow is not published') return reply.code(404).send({ error: message });
+  return reply.code(400).send({ error: message });
+}

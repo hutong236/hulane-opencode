@@ -100,11 +100,22 @@ export type {
   ApprovalRecord, ApprovalDecision, ApprovalSource, GateVerificationReceipt,
 } from './workflows.js';
 export {
-  validateWorkflowDefinition, readyStepKeys, STEP_KINDS, DELEGATE_STEP_KINDS,
+  WorkflowDesignerRepository, WorkflowDraftConflictError, WorkflowPointerConflictError,
+  WORKFLOW_ENVELOPE_FORMAT, WORKFLOW_ENVELOPE_VERSION,
+} from './workflow-designer.js';
+export type {
+  WorkflowDraftRecord, WorkflowDraftSource, WorkflowPublishedRecord, WorkflowPublishAction,
+  WorkflowPublishEventRecord, WorkflowPublishResult, WorkflowPreviewResult, WorkflowEnvelope,
+} from './workflow-designer.js';
+export { validateForPublish } from './workflow-publish.js';
+export type { PublishEnvironmentFacts, WorkflowPublishValidation } from './workflow-publish.js';
+export {
+  validateWorkflowDefinition, readyStepKeys, STEP_KINDS, DELEGATE_STEP_KINDS, ENVIRONMENT_STEP_KINDS,
 } from './workflow-schema.js';
 export { HULANE_DEV_TEMPLATE } from './hulane-template.js';
 export type {
   WorkflowStepDefinition, WorkflowDefinitionDocument, WorkflowDefinitionValidation, StepKind,
+  EnvironmentStepKind,
 } from './workflow-schema.js';
 export type {
   WorkItemRecord, WorkItemStatus, ExternalWorkItemRef, WorkItemEvent, WorkItemWithRef,

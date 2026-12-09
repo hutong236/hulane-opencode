@@ -903,6 +903,66 @@ CREATE INDEX ix_acceptance_reports_requirement ON requirement_acceptance_reports
 CREATE INDEX ix_acceptance_events_record ON requirement_acceptance_events(record_id, created_at);
 `,
   },
+  {
+    version: 20,
+    name: 'workflow_designer',
+    // WB-027 CP1: the workflow designer's draft/publish split. The engine's invariants stay untouched —
+    // `workflow_definitions` and `workflow_runs` gain no column and no UPDATE path; a started run's frozen
+    // bytes are as unreadable to this domain as to every other. Three purely additive tables:
+    // `workflow_drafts` holds unpublished documents (a draft save never lands a definition row), carrying the
+    // house CAS `revision`; `workflow_published` is the single current-version pointer per workflow name —
+    // publish moves it, rollback moves it back, and neither ever writes a definition row; and
+    // `workflow_publish_events` is the append-only audit of the whole chain (draft saves, publishes,
+    // rollbacks, imports, exports), kept immutable with the requirement_acceptance_reports trigger
+    // precedent. A draft's `project_id` is optional and exists only to seed publish-time environment
+    // discovery (the D2 ruling); it implies no per-project namespace. No ALTER, no rebuild, no backfill.
+    sql: `
+CREATE TABLE workflow_drafts (
+  id TEXT PRIMARY KEY NOT NULL,
+  name TEXT NOT NULL,
+  project_id TEXT REFERENCES projects(id) ON DELETE RESTRICT,
+  document_json TEXT NOT NULL CHECK(json_valid(document_json)),
+  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision >= 1),
+  actor TEXT NOT NULL CHECK(length(actor) BETWEEN 1 AND 100),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  CHECK(length(id) = 36)
+);
+
+CREATE INDEX ix_workflow_drafts_name ON workflow_drafts(name, updated_at);
+
+CREATE TABLE workflow_published (
+  name TEXT PRIMARY KEY NOT NULL,
+  definition_id TEXT NOT NULL REFERENCES workflow_definitions(id) ON DELETE RESTRICT,
+  published_at TEXT NOT NULL,
+  actor TEXT NOT NULL CHECK(length(actor) BETWEEN 1 AND 100)
+);
+
+CREATE TABLE workflow_publish_events (
+  id TEXT PRIMARY KEY NOT NULL,
+  name TEXT NOT NULL,
+  action TEXT NOT NULL CHECK(action IN ('draft_saved','published','rolled_back','imported','exported')),
+  detail_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(detail_json)),
+  actor TEXT NOT NULL CHECK(length(actor) BETWEEN 1 AND 100),
+  created_at TEXT NOT NULL,
+  CHECK(length(id) = 36)
+);
+
+CREATE TRIGGER workflow_publish_events_no_update
+BEFORE UPDATE ON workflow_publish_events
+BEGIN
+  SELECT RAISE(ABORT, 'workflow_publish_events rows are immutable');
+END;
+
+CREATE TRIGGER workflow_publish_events_no_delete
+BEFORE DELETE ON workflow_publish_events
+BEGIN
+  SELECT RAISE(ABORT, 'workflow_publish_events rows are immutable');
+END;
+
+CREATE INDEX ix_workflow_publish_events_name ON workflow_publish_events(name, created_at);
+`,
+  },
 ] as const;
 
 export const EXPECTED_TABLES = [
@@ -920,6 +980,7 @@ export const EXPECTED_TABLES = [
   'recovery_operations',
   'test_runs', 'test_run_cases',
   'requirement_acceptance_records', 'requirement_acceptance_reports', 'requirement_acceptance_events',
+  'workflow_drafts', 'workflow_published', 'workflow_publish_events',
 ] as const;
 
 export function verifySchema(db: Sqlite.Database): void {

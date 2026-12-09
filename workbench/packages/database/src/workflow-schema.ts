@@ -6,7 +6,18 @@
 
 export const STEP_KINDS = [
   'intake', 'design', 'gate', 'worktree', 'code', 'test', 'review', 'pr_evidence', 'condition',
+  'agent', 'mcp', 'project_task',
 ] as const;
+
+/**
+ * The kinds whose payload names an environment fact — an installed agent, an MCP server, a target project.
+ * Publishing a definition with such a step requires the environment discovery to be available and to list the
+ * named entry (REQ-31 / WB-027 CP1); the advance engine has no executor for them yet, so a run that reaches
+ * one fails closed with a human-readable reason (the no-executor branch of workflow-advance).
+ */
+export const ENVIRONMENT_STEP_KINDS = ['agent', 'mcp', 'project_task'] as const;
+
+export type EnvironmentStepKind = (typeof ENVIRONMENT_STEP_KINDS)[number];
 
 export type StepKind = (typeof STEP_KINDS)[number];
 
@@ -39,6 +50,21 @@ export type WorkflowDefinitionValidation =
 
 const KEY = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const MAX_STEPS = 50;
+/**
+ * The named entry an agent/mcp/project_task step carries (D3 ruling): 1–100 characters. The agent and MCP
+ * names are OpenCode entry names as the environment discovery lists them; a project name is the project slug
+ * or its id, the two shapes the registered catalog actually answers by.
+ */
+const NAMED_ENTRY_MAX = 100;
+const PROJECT_SLUG = /^[a-z0-9][a-z0-9-]{1,63}$/;
+const PROJECT_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const namedEntry = (value: unknown): value is string =>
+  typeof value === 'string' && value.trim() !== '' && value.length <= NAMED_ENTRY_MAX;
+
+/** A project name is the registered slug or the project id — the shapes `projects` answers by. */
+export const isProjectNameShape = (value: string): boolean =>
+  PROJECT_SLUG.test(value) || PROJECT_UUID.test(value);
 
 /** A `gate` needs the approval kind it gates on; a `condition` needs the expression it decides on. */
 function validatePayload(kind: StepKind, payload: Record<string, unknown> | undefined, errors: string[], key: string): void {
@@ -72,6 +98,35 @@ function validatePayload(kind: StepKind, payload: Record<string, unknown> | unde
     const command = payload?.command;
     if (typeof command !== 'string' || !command.trim() || command.length > 500) {
       errors.push(`${key}: ${kind} steps carry the command they run (at most 500 characters)`);
+    }
+  }
+  if (kind === 'agent') {
+    // The named agent the step runs: required, 1–100 characters (D3). The instruction follows the delegation
+    // precedent — optional, and 1–20 000 characters of non-blank text when present.
+    const agent = payload?.agent;
+    if (!namedEntry(agent)) {
+      errors.push(`${key}: agent steps carry the named agent (at most 100 characters)`);
+    }
+    const instruction = payload?.instruction;
+    if (instruction !== undefined &&
+        (typeof instruction !== 'string' || instruction.length < 1 || instruction.length > 20_000 ||
+         !instruction.trim())) {
+      errors.push(`${key}: instruction, when present, is 1–20000 characters of non-blank text`);
+    }
+  }
+  if (kind === 'mcp') {
+    // The named MCP server the step calls: required, 1–100 characters. Publish-level checks additionally
+    // demand it is discovered, not the protected hulane-control entry, and not disabled.
+    const server = payload?.server;
+    if (!namedEntry(server)) {
+      errors.push(`${key}: mcp steps carry the named server (at most 100 characters)`);
+    }
+  }
+  if (kind === 'project_task') {
+    // The project the task targets: required, the registered slug or the project id shape.
+    const project = payload?.project;
+    if (!namedEntry(project) || !isProjectNameShape(project)) {
+      errors.push(`${key}: project_task steps carry the target project (its slug or id, at most 100 characters)`);
     }
   }
   if ((DELEGATE_STEP_KINDS as readonly string[]).includes(kind)) {

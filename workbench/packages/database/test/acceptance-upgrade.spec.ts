@@ -23,8 +23,8 @@ test('a fresh database carries the three acceptance tables and verifies', () => 
     const applied = database.connection.prepare(
       'SELECT version, name FROM schema_migrations ORDER BY version').all() as
       Array<{ version: number; name: string }>;
-    assert.deepEqual(applied.at(-1), { version: 19, name: 'requirement_acceptance' });
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 19);
+    assert.deepEqual(applied.at(-1), { version: 20, name: 'workflow_designer' });
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 20);
     verifySchema(database.connection);
     const tables = database.connection.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as
       Array<{ name: string }>;
@@ -70,8 +70,8 @@ test('a version-18 database gains the acceptance tables on the next start: its r
     const applied = database.connection.prepare(
       'SELECT version, name FROM schema_migrations ORDER BY version').all() as
       Array<{ version: number; name: string }>;
-    assert.deepEqual(applied.at(-1), { version: 19, name: 'requirement_acceptance' });
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 19);
+    assert.deepEqual(applied.at(-1), { version: 20, name: 'workflow_designer' });
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 20);
     assert.equal(applyMigrations(database.connection), BASE_MIGRATIONS.length);
     // The scaffold rows the database already carried are byte-identical: migration 19 added tables only.
     const versions = database.connection.prepare(
