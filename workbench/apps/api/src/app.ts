@@ -21,6 +21,7 @@ import { EvidenceService, registerEvidenceRoutes, type EvidenceOptions } from '.
 import { AcceptanceService, registerAcceptanceRoutes, type AcceptanceOptions } from './acceptance.js';
 import { EnvironmentManager, registerEnvironmentRoutes, type EnvironmentOptions } from './environments.js';
 import { registerModelCatalogRoutes, type ModelCatalogOptions } from './model-catalog.js';
+import { registerConfigScanRoutes, type ConfigScanOptions } from './config-scan.js';
 import { registerTestRunRoutes, type IntegrationTestOptions } from './test-runs.js';
 
 /** The reason names a kind of problem and is safe to show. The path itself is never echoed. */
@@ -31,6 +32,7 @@ export function buildApp(options: {
   database?: WorkbenchDatabase; opencode?: OpenCodeOptions;
   hulane?: HulaneOptions & HulaneDiagnosticOptions;
   modelCatalog?: ModelCatalogOptions;
+  configScan?: ConfigScanOptions;
   environments?: EnvironmentOptions;
   evidence?: EvidenceOptions;
   acceptance?: AcceptanceOptions;
@@ -199,6 +201,9 @@ export function buildApp(options: {
   registerHulaneRoutes(app, database, options.hulane);
   // WB-025: read-only model/provider/agent discovery and selection preview. Nothing here writes configuration.
   registerModelCatalogRoutes(app, database, options.modelCatalog);
+  // WB-026 CP1: read-only configuration discovery (artifacts, MCP entries, protected policies). It writes
+  // nothing, starts no server, and takes no path from any request.
+  registerConfigScanRoutes(app, database, options.configScan);
   // The approval center after the workflow group it decides on; the job routes' gate decision delegates here.
   registerApprovalRoutes(app, database, approvals);
   registerJobRoutes(app, database, approvals);
