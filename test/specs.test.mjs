@@ -171,9 +171,10 @@ test("dogfood specs in this repository pass their own validator", () => {
   // REQ-13 给工作流引擎 +1(执行工作项可发现且启动入口如实呈现);
   // REQ-14 给工作流引擎 +1(委托步骤经 opencode.run 真实执行并回填结算,WB-012 CP3b);
   // REQ-31(WB-027 CP1)工作流引擎 +6(草稿隔离与发布幂等/发布期校验与环境事实/当前版本指针与
-  //   历史回滚/版本化导入导出信封/草稿预览推进序/新步骤类型与发布期载荷校验),R1 MODIFIED 需求数不变
+  //   历史回滚/版本化导入导出信封/草稿预览推进序/新步骤类型与发布期载荷校验),R1 MODIFIED 需求数不变;
+  // REQ-36(WB-027 CP2)工作流引擎 +1(设计器画布与文档互转,ADDED),需求数 15→16
   assert.equal(requirementCounts["workbench-job-queue-runtime"], 8);
-  assert.equal(requirementCounts["workbench-workflow-engine"], 15);
+  assert.equal(requirementCounts["workbench-workflow-engine"], 16);
   // REQ-5(WB-012 CP3a)重落为 REQ-12 归档:opencode.run 执行器三个需求、五个场景(按实读代码校准)
   assert.equal(requirementCounts["workbench-opencode-executor"], 3);
   // REQ-6(WB-014)执行事件流:四个需求、六个场景(采集管道/脱敏/SSE 续传/监控页,按实读代码校准)
@@ -234,7 +235,7 @@ test("dogfood specs in this repository pass their own validator", () => {
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  assert.deepEqual(archivedIds, ["REQ-1", "REQ-11", "REQ-12", "REQ-13", "REQ-14", "REQ-15", "REQ-16", "REQ-17", "REQ-18", "REQ-19", "REQ-20", "REQ-21", "REQ-22", "REQ-23", "REQ-24", "REQ-25", "REQ-26", "REQ-3", "REQ-4", "REQ-5", "REQ-6", "REQ-7", "REQ-8", "REQ-9"]);
+  assert.deepEqual(archivedIds, ["REQ-1", "REQ-11", "REQ-12", "REQ-13", "REQ-14", "REQ-15", "REQ-16", "REQ-17", "REQ-18", "REQ-19", "REQ-20", "REQ-21", "REQ-22", "REQ-23", "REQ-24", "REQ-25", "REQ-26", "REQ-27", "REQ-3", "REQ-4", "REQ-5", "REQ-6", "REQ-7", "REQ-8", "REQ-9"]);
   // REQ-7 的 delta 是首个 MODIFIED 归档:两个能力各一个 MODIFIED 组;
   // REQ-11 的 delta:新能力四个 ADDED + 两个能力各展期一个 MODIFIED 条目;
   // REQ-1 的 delta 是追溯性补规格:两个 workbench 能力合并为一个 ADDED 组;
@@ -253,7 +254,7 @@ test("dogfood specs in this repository pass their own validator", () => {
   //   见其 decisions.md D1)
   // REQ-17 的 delta:WB-018 跨项目调度,一个 ADDED 组(9 需求)+ 一个 MODIFIED 组(dag 1 需求)
   //   (工单 REQ-16 与目录号解耦:既有 REQ-16 被 WB-017 占用,落位 archive max+1=17,见其 decisions.md D6)
-  const expectedGroups = { "REQ-1": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-12": ["ADDED"], "REQ-13": ["ADDED"], "REQ-14": ["ADDED", "MODIFIED"], "REQ-15": ["ADDED"], "REQ-16": ["ADDED", "MODIFIED"], "REQ-17": ["ADDED", "MODIFIED"], "REQ-18": ["ADDED", "MODIFIED"], "REQ-19": ["ADDED"], "REQ-20": ["ADDED"], "REQ-21": ["ADDED"], "REQ-22": ["ADDED"], "REQ-23": ["MODIFIED", "ADDED"], "REQ-24": ["ADDED"], "REQ-25": ["MODIFIED", "ADDED"], "REQ-26": ["MODIFIED", "ADDED"], "REQ-3": ["ADDED"], "REQ-4": ["ADDED"], "REQ-5": ["ADDED"], "REQ-6": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-8": ["ADDED", "MODIFIED"], "REQ-9": ["ADDED"] };
+  const expectedGroups = { "REQ-1": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-12": ["ADDED"], "REQ-13": ["ADDED"], "REQ-14": ["ADDED", "MODIFIED"], "REQ-15": ["ADDED"], "REQ-16": ["ADDED", "MODIFIED"], "REQ-17": ["ADDED", "MODIFIED"], "REQ-18": ["ADDED", "MODIFIED"], "REQ-19": ["ADDED"], "REQ-20": ["ADDED"], "REQ-21": ["ADDED"], "REQ-22": ["ADDED"], "REQ-23": ["MODIFIED", "ADDED"], "REQ-24": ["ADDED"], "REQ-25": ["MODIFIED", "ADDED"], "REQ-26": ["MODIFIED", "ADDED"], "REQ-27": ["MODIFIED", "ADDED"], "REQ-3": ["ADDED"], "REQ-4": ["ADDED"], "REQ-5": ["ADDED"], "REQ-6": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-8": ["ADDED", "MODIFIED"], "REQ-9": ["ADDED"] };
   for (const id of archivedIds) {
     const delta = validateSpecFile(
       `openspec/changes/archive/${id}/${DELTA_SPEC_FILE}`,
@@ -550,4 +551,20 @@ test("dogfood specs in this repository pass their own validator", () => {
     "非保护 MCP 条目受控启停",
     "MCP 活性探测宿主层只读可见",
   ]);
+  // REQ-27 的 delta:WB-027 CP2 设计器画布/指针接线/预览呈现 + TOCTOU 清偿,workflow-engine
+  //   一个 MODIFIED 组(指针与回滚/草稿可预览推进序/发布期校验与环境事实,整块替换各带入
+  //   新增场景)+ 一个 ADDED 组(设计器画布与文档互转,3 场景);
+  //   (工单 REQ-36 与归档目录号解耦:实查 archive max=REQ-26,落位 max+1=REQ-27,
+  //   工单号与归档号解耦的既有规则照旧,见其 decisions.md D0)
+  const req27 = validateSpecFile(
+    `openspec/changes/archive/REQ-27/${DELTA_SPEC_FILE}`,
+    fs.readFileSync(path.join(archiveRoot, "REQ-27", DELTA_SPEC_FILE), "utf8"),
+  );
+  assert.deepEqual(req27.groups.flatMap((group) => group.group), ["MODIFIED", "ADDED"]);
+  assert.deepEqual(req27.groups[0].requirements, [
+    "当前发布版本指针与历史回滚",
+    "草稿可预览推进序",
+    "发布期校验节点引用与环境事实",
+  ]);
+  assert.deepEqual(req27.groups[1].requirements, ["设计器画布与文档互转"]);
 });

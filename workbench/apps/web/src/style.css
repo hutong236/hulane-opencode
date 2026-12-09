@@ -69,3 +69,176 @@ body { margin: 0; }
   .acceptance-cases[hidden] { display: block !important; }
 }
 
+/* Workflow designer (REQ-27 / WB-027 CP2): the canvas archetype's own tokens. All five group colors and
+   the chip backgrounds are the antd 5 preset ramp values the approved design names, held in tokens and
+   flipped by the shell's existing .theme-dark class — no dark overrides live inside the components. The
+   failure emphasis reuses the integration panel's red ramp token; node/card surface colors come from
+   the shell tokens (#172033 / #e8edf2 / #fff and their dark partners). */
+:root {
+  --wf-g-delegate: #1677ff;
+  --wf-g-delegate-chip: #e6f4ff;
+  --wf-g-collab: #722ed1;
+  --wf-g-collab-chip: #f9f0ff;
+  --wf-g-exec: #13c2c2;
+  --wf-g-exec-chip: #e6fffb;
+  --wf-g-control: #faad14;
+  --wf-g-control-chip: #fffbe6;
+  --wf-g-env: #8c8c8c;
+  --wf-g-env-chip: #f5f5f5;
+  --wf-env-badge-bg: #fff7e6;
+  --wf-env-badge-text: #d46b08;
+  --wf-node-bg: #ffffff;
+  --wf-node-border: #e8edf2;
+  --wf-node-text: #172033;
+  --wf-node-muted: #5b6472;
+  --wf-edge: #b9c2cf;
+  --wf-canvas-dot: #d3d9e0;
+}
+.theme-dark {
+  --wf-g-delegate: #1668dc;
+  --wf-g-delegate-chip: #111a2c;
+  --wf-g-collab: #642ab5;
+  --wf-g-collab-chip: #1a1325;
+  --wf-g-exec: #13a8a8;
+  --wf-g-exec-chip: #112123;
+  --wf-g-control: #d89614;
+  --wf-g-control-chip: #2b2111;
+  --wf-g-env: #6b6f76;
+  --wf-g-env-chip: #26282d;
+  --wf-env-badge-bg: #2b1d11;
+  --wf-env-badge-text: #e8a15a;
+  --wf-node-bg: #181b20;
+  --wf-node-border: #30343a;
+  --wf-node-text: #d9dce1;
+  --wf-node-muted: #9a9fa6;
+  --wf-edge: #3d434b;
+  --wf-canvas-dot: #2a2e34;
+}
+
+/* The designer route relaxes the content width (D3 deviation note: the canvas needs the horizontal room;
+   this class applies to this route only). */
+.app-content-wide { max-width: none; }
+
+.wf-designer-grid {
+  display: grid;
+  grid-template-columns: 156px minmax(0, 1fr) 300px;
+  gap: 12px;
+  align-items: stretch;
+}
+.wf-palette { display: flex; flex-direction: column; gap: 10px; }
+.wf-palette-group { border: 1px solid var(--wf-node-border); border-radius: 8px; padding: 8px; background: var(--wf-node-bg); }
+.wf-palette-group-title { font-size: 12px; font-weight: 600; color: var(--wf-node-text); margin-bottom: 6px; display: flex; align-items: center; gap: 6px; }
+.wf-chip { text-align: left; }
+.wf-chip .wf-dot { margin-right: 6px; }
+.wf-dot { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+.wf-dot-delegate { background: var(--wf-g-delegate); }
+.wf-dot-collab { background: var(--wf-g-collab); }
+.wf-dot-exec { background: var(--wf-g-exec); }
+.wf-dot-control { background: var(--wf-g-control); }
+.wf-dot-env { background: var(--wf-g-env); }
+
+.wf-canvas-area {
+  position: relative;
+  height: 560px;
+  border: 1px solid var(--wf-node-border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--wf-node-bg);
+}
+.wf-canvas-area .wf-canvas-overlay {
+  position: absolute; top: 8px; left: 8px; z-index: 5;
+  background: var(--wf-node-bg); border: 1px solid var(--wf-node-border);
+  border-radius: 6px; padding: 4px 8px; font-size: 12px; color: var(--wf-node-text);
+}
+.wf-cycle-alert { position: absolute; top: 8px; right: 8px; z-index: 6; max-width: 420px; }
+
+/* The instrument card: group spine, icon chip, title, mono key, summary. */
+.wf-node {
+  position: relative;
+  display: flex; gap: 8px; align-items: flex-start;
+  min-width: 196px; padding: 10px 12px 10px 14px;
+  background: var(--wf-node-bg);
+  border: 1px solid var(--wf-node-border);
+  border-radius: 8px;
+  box-shadow: inset 3px 0 0 var(--wf-current);
+  color: var(--wf-node-text);
+  cursor: grab;
+  transition: border-color .2s ease, box-shadow .2s ease;
+}
+.wf-node-delegate { --wf-current: var(--wf-g-delegate); }
+.wf-node-collab { --wf-current: var(--wf-g-collab); }
+.wf-node-exec { --wf-current: var(--wf-g-exec); }
+.wf-node-control { --wf-current: var(--wf-g-control); }
+.wf-node-env { --wf-current: var(--wf-g-env); }
+.wf-node:hover { border-color: var(--wf-current); }
+.wf-node:focus-visible,
+.wf-node-selected { outline: 2px solid var(--wf-current); outline-offset: 1px; }
+.wf-node-selected { box-shadow: inset 3px 0 0 var(--wf-current), 0 6px 16px rgba(23, 32, 51, .14); }
+.wf-node-invalid::after {
+  content: ''; position: absolute; left: 0; top: 6px; bottom: 6px; width: 2px;
+  background: var(--integration-run-fail-edge);
+}
+.wf-node-connecting { outline-style: dashed; }
+.wf-node-chip {
+  flex: none; width: 30px; height: 30px; border-radius: 6px;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--wf-current-chip, var(--wf-g-env-chip));
+  color: var(--wf-current); font-size: 16px;
+}
+.wf-node-delegate .wf-node-chip { --wf-current-chip: var(--wf-g-delegate-chip); background: var(--wf-g-delegate-chip); }
+.wf-node-collab .wf-node-chip { background: var(--wf-g-collab-chip); }
+.wf-node-exec .wf-node-chip { background: var(--wf-g-exec-chip); }
+.wf-node-control .wf-node-chip { background: var(--wf-g-control-chip); }
+.wf-node-env .wf-node-chip { background: var(--wf-g-env-chip); }
+.wf-node-body { min-width: 0; }
+.wf-node-title-row { display: flex; align-items: center; gap: 6px; }
+.wf-node-title { font-weight: 650; font-size: 13px; }
+.wf-node-badge {
+  font-size: 11px; border-radius: 4px; padding: 0 6px; line-height: 18px;
+  background: var(--wf-g-env-chip); color: var(--wf-node-muted);
+}
+.wf-node-badge-honest { background: var(--wf-env-badge-bg); color: var(--wf-env-badge-text); }
+.wf-node-key {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px; color: var(--wf-node-muted); margin-top: 2px;
+}
+.wf-node-summary { font-size: 12px; color: var(--wf-node-muted); margin-top: 4px; }
+
+.wf-handle { width: 9px; height: 9px; background: var(--wf-edge); border: 2px solid var(--wf-node-bg); transition: background .2s ease; }
+.wf-handle-delegate { background: var(--wf-g-delegate); }
+.wf-handle-collab { background: var(--wf-g-collab); }
+.wf-handle-exec { background: var(--wf-g-exec); }
+.wf-handle-control { background: var(--wf-g-control); }
+.wf-handle-env { background: var(--wf-g-env); }
+.react-flow__node:hover .wf-handle { transform: scale(1.25); }
+
+.wf-canvas .react-flow__edge-path { stroke: var(--wf-edge); stroke-width: 1.5; }
+.wf-canvas .react-flow__edge:hover .react-flow__edge-path { stroke-width: 2.5; }
+.wf-canvas .wf-edge-rejected .react-flow__edge-path {
+  stroke: var(--integration-run-fail-edge);
+  stroke-dasharray: 6 4;
+  stroke-width: 2;
+}
+
+.wf-sidebar {
+  border: 1px solid var(--wf-node-border); border-radius: 8px;
+  background: var(--wf-node-bg); padding: 12px; max-height: 560px; overflow: auto;
+}
+.wf-field { display: block; margin-bottom: 8px; }
+.wf-field-label { display: block; font-size: 12px; color: var(--wf-node-muted); margin-bottom: 4px; }
+.wf-field-error { display: block; font-size: 12px; color: var(--integration-run-fail-edge); margin-top: 4px; }
+.wf-dependency-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.wf-legend-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+
+.wf-statusbar {
+  min-height: 34px; display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+  border-top: 1px solid var(--wf-node-border); padding-top: 6px;
+  font-size: 12px; color: var(--wf-node-muted);
+}
+.wf-order-chips { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .wf-node, .wf-node:focus-visible, .wf-handle { transition: none !important; }
+  .wf-node-selected { box-shadow: inset 3px 0 0 var(--wf-current); }
+}
+

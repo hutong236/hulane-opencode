@@ -11,6 +11,7 @@
     "test": "tsx --test test/*.spec.ts"
   },
   "dependencies": {
+    "@xyflow/react": "13.0.3",
     "antd": "5.25.1",
     "react": "19.1.0",
     "react-dom": "19.1.0"

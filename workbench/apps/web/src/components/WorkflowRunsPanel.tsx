@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Button, Card, Input, Select, Space, Table, Tag, Typography } from 'antd';
 import {
-  ApiError, getHulaneTemplate, getWorkflowRun, listApprovals, listExecutionWorkItems, listWorkflowRuns,
-  startWorkflowRun, submitApprovalDecision, type ApprovalRowView, type ExecutionWorkItemRow,
+  ApiError, getHulaneTemplate, getWorkflowRun, listApprovals, listExecutionWorkItems,
+  listPublishedWorkflows, listWorkflowRuns, startWorkflowRun, submitApprovalDecision,
+  type ApprovalRowView, type ExecutionWorkItemRow, type WorkflowPointerView,
   type WorkflowRunRow, type WorkflowStepRow,
 } from '../api/client';
 import { ConfirmAction } from './UiPrimitives';
@@ -11,6 +12,9 @@ import { WorkItemDagPanel } from './WorkItemDagPanel';
 const { Text } = Typography;
 
 type LoadState = { status: 'loading' } | { status: 'error'; message: string } | { status: 'ready'; runs: WorkflowRunRow[] };
+
+/** The launcher's compat option: the built-in Hulane template by its definition id (the pre-REQ-27 path). */
+const TEMPLATE_CHOICE = '__hulane-template__';
 
 export const RUN_TAG: Record<string, { text: string; color: string }> = {
   pending: { text: '待执行', color: 'orange' },
@@ -45,6 +49,8 @@ export function WorkflowRunsPanel() {
   const [load, setLoad] = useState<LoadState>({ status: 'loading' });
   const [runs, setRuns] = useState<WorkflowRunRow[]>([]);
   const [workItems, setWorkItems] = useState<ExecutionWorkItemRow[]>([]);
+  const [published, setPublished] = useState<WorkflowPointerView[]>([]);
+  const [workflowChoice, setWorkflowChoice] = useState<string>(TEMPLATE_CHOICE);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState('');
   const [selection, setSelection] = useState<RunSelection | null>(null);
@@ -71,13 +77,18 @@ export function WorkflowRunsPanel() {
   useEffect(() => {
     const controller = new AbortController();
     void refresh(controller.signal);
-    // The template definition is get-or-created once; the launcher uses its real id.
+    // The template definition is get-or-created once; the launcher keeps it as the compat option.
     getHulaneTemplate(controller.signal).then(template => {
       if (mounted.current && !controller.signal.aborted) setDefinitionId(template.id);
     }).catch(() => undefined);
     // The start-face selector's options: the queued handovers (and anything else stored), read once.
     listExecutionWorkItems({}, controller.signal).then(items => {
       if (mounted.current && !controller.signal.aborted) setWorkItems(items);
+    }).catch(() => undefined);
+    // REQ-27 pointer wiring: the published manifest feeds the by-name launcher (the pointer is the
+    // default version; the response names the version it actually froze).
+    listPublishedWorkflows(controller.signal).then(pointers => {
+      if (mounted.current && !controller.signal.aborted) setPublished(pointers);
     }).catch(() => undefined);
     return () => controller.abort();
   }, [refresh]);
@@ -88,13 +99,25 @@ export function WorkflowRunsPanel() {
   }, [refresh]);
 
   const start = async (): Promise<void> => {
-    if (busy !== '' || definitionId === undefined || workItemId.trim() === '') return;
+    if (busy !== '' || workItemId.trim() === '') return;
+    if (workflowChoice === TEMPLATE_CHOICE && definitionId === undefined) return;
     setBusy('start');
     setMessage('');
     try {
-      const created = await startWorkflowRun({ definitionId, workItemId: workItemId.trim() });
+      // REQ-27 (WB-027 CP2): by-name starts freeze the name's pointer version; the built-in template
+      // keeps its definitionId path. Exactly one of the two reaches the API.
+      const input = workflowChoice === TEMPLATE_CHOICE
+        ? { definitionId: definitionId!, workItemId: workItemId.trim() }
+        : { name: workflowChoice, workItemId: workItemId.trim() };
+      const created = await startWorkflowRun(input);
       if (!mounted.current) return;
-      setSelection({ run: { ...created.run, created_at: '', definition_name: 'hulane-dev', definition_version: 0 } as WorkflowRunRow, steps: created.steps });
+      setSelection({
+        run: {
+          ...created.run, created_at: '',
+          definition_name: created.definition.name, definition_version: created.definition.version,
+        } as WorkflowRunRow,
+        steps: created.steps,
+      });
       await refresh();
     } catch (error) {
       if (mounted.current) setMessage(error instanceof ApiError ? error.message : '启动失败，请重试');
@@ -154,15 +177,35 @@ export function WorkflowRunsPanel() {
     }
   };
 
-  return <Card title="工作流运行" extra={<Button aria-label="刷新运行列表" onClick={() => void refresh()}>刷新</Button>}>
+  return <Card title="工作流运行" extra={
+    <Space size="small">
+      <Button href="/workflows/designer" aria-label="打开工作流设计器">设计器</Button>
+      <Button aria-label="刷新运行列表" onClick={() => void refresh()}>刷新</Button>
+    </Space>}>
     <Space direction="vertical" size="small" style={{ width: '100%' }}>
       <Text type="secondary">
-        启动内置 Hulane 开发模板（intake → design → 门禁 → worktree → code → test → review → PR 证据）。
-        模板按版本冻结：改动模板不影响已启动的运行。执行由队列推进，与本页面无关。
+        选择要启动的工作流：已发布工作流按名称启动，缺省冻结其当前指针版本；内置 Hulane 开发模板
+        （intake → design → 门禁 → worktree → code → test → review → PR 证据）保留兼容。模板按版本冻结：
+        改动模板不影响已启动的运行。执行由队列推进，与本页面无关。
       </Text>
       {load.status === 'error' && <Alert type="error" showIcon message={load.message} />}
       {message && <Alert type="warning" showIcon message={message} />}
       <Space size="small" wrap aria-label="启动工作流">
+        {/* REQ-27 pointer wiring: the published manifest (the pointer table) drives the by-name start;
+            the built-in template stays as the compat choice. */}
+        <Select
+          aria-label="选择已发布工作流"
+          style={{ width: 260 }}
+          value={workflowChoice}
+          onChange={value => setWorkflowChoice(value)}
+          options={[
+            ...published.map(pointer => ({
+              value: pointer.name,
+              label: `${pointer.name}（当前 v${pointer.definition.version}）`,
+            })),
+            { value: TEMPLATE_CHOICE, label: '内置 Hulane 模板（hulane-dev）' },
+          ]}
+        />
         <InputWorkItem value={workItemId} onChange={setWorkItemId} />
         {/* The selector offers the stored execution work items and fills the input above; the input and its
             own aria-label are the acceptance surface real-workflow.spec.ts fills and stay untouched. */}
@@ -181,7 +224,11 @@ export function WorkflowRunsPanel() {
           }))}
         />
         <Button type="primary" aria-label="启动工作流运行" loading={busy === 'start'}
-          disabled={workItemId.trim() === ''} onClick={() => void start()}>启动 Hulane 模板</Button>
+          disabled={workItemId.trim() === '' ||
+            (workflowChoice === TEMPLATE_CHOICE && definitionId === undefined)}
+          onClick={() => void start()}>
+          {workflowChoice === TEMPLATE_CHOICE ? '启动 Hulane 模板' : `启动 ${workflowChoice}`}
+        </Button>
       </Space>
       <Table aria-label="工作流运行列表" rowKey="id" size="small" dataSource={runs} pagination={{ pageSize: 8 }}
         onRow={record => ({ onClick: () => void open(record) })}

@@ -75,9 +75,16 @@ export function enqueueSchedulerRound(
  * `workflow.advance` job is enqueued to walk it. This is deliberately NOT a long-lived work-item job — a
  * dedicated running job per task would hold the queue's per-project mutex forever and starve the very
  * `workflow.advance` that has to do the walking.
+ *
+ * REQ-27 (WB-027 CP2) pointer wiring: once the channel has created or reused the default template
+ * definition, it backfills the name's current-version pointer row through the designer repository's own
+ * `upsertPointer` statement (idempotent, called inside this same deciding transaction, internals
+ * untouched) — so `publishedPointer('hulane-dev')` answers and the rollback panel sees the pointer.
+ * Everything else about the dispatch is unchanged.
  */
 function dispatchBinding(database: WorkbenchDatabase, task: SchedulerTaskRecord): DispatchBinding {
   const { definition } = database.workflows.createDefinition('hulane-dev', HULANE_DEV_TEMPLATE);
+  database.workflowDesigner.upsertPointer(definition, 'scheduler-round', new Date().toISOString());
   const { run } = database.workflows.createRun(definition.id, task.work_item_id);
   const { job } = enqueueWorkflowAdvance(database, run.id, task.project_id);
   return { runId: run.id, jobId: job.id };

@@ -538,3 +538,57 @@ test('high-priority tasks churn through the single slot; the low-priority task s
     assert.ok(rounds.length <= 30, `the churn needed a bounded number of rounds (${rounds.length})`);
   } finally { await f.dispose(); }
 });
+
+// REQ-27 (WB-027 CP2) pointer wiring: the scheduler channel backfills the hulane-dev pointer row
+// through the designer repository's own upsertPointer, unchanged dispatch behavior included.
+test('a dispatch backfills the hulane-dev pointer row to the definition the run freezes', { timeout: 60_000 }, async () => {
+  const f = fixture('wb-sched-w-pointer-');
+  try {
+    const project = f.newProject('host');
+    const itemId = f.seedItem(project.id);
+    f.submit(itemId);
+    const runtime = f.runtimeOf('pointer-worker', f.database);
+    enqueueSchedulerRound(f.database, { intervalMs: 20 });
+
+    const dispatched = await f.drive({
+      runtimes: [runtime],
+      until: () => f.database.workflowDesigner.publishedPointer('hulane-dev') !== null,
+    });
+    assert.equal(dispatched.deadlineHit, false, 'the pointer row landed inside the drive deadline');
+
+    const pointer = f.database.workflowDesigner.publishedPointer('hulane-dev');
+    assert.ok(pointer !== null, 'the pointer row exists after the first dispatch');
+    assert.equal(pointer!.name, 'hulane-dev');
+    // The pointer stands on the very definition the dispatched run froze its bytes from.
+    const run = f.database.connection.prepare(
+      'SELECT id, definition_id, frozen_sha256 FROM workflow_runs WHERE work_item_id = ?',
+    ).get(itemId) as { id: string; definition_id: string; frozen_sha256: string };
+    assert.equal(run.definition_id, pointer!.definition_id);
+    assert.equal(run.frozen_sha256, pointer!.definition.schema_sha256);
+
+    // The existing dispatch behavior is untouched: one submit+dispatch trace, exactly one run row,
+    // and the advance job that walks it is live on the queue.
+    const task = taskOfItem(f.database, itemId);
+    assert.deepEqual(eventsOf(f.database, task.id), ['submitted', 'dispatched']);
+    const runCount = (f.database.connection.prepare(
+      'SELECT COUNT(*) AS n FROM workflow_runs WHERE work_item_id = ?').get(itemId) as { n: number }).n;
+    assert.equal(runCount, 1);
+    const advanceJobs = f.database.jobs.list({ states: ['pending', 'running', 'waiting_approval'] })
+      .filter(job => job.kind === 'workflow.advance' && job.workflow_run_id === run.id);
+    assert.equal(advanceJobs.length, 1, 'the advance job rides the queue as before');
+
+    // A second dispatch of the same name replays the definition and keeps one idempotent pointer row.
+    f.submit(f.seedItem(project.id));
+    await f.drive({
+      runtimes: [runtime],
+      until: () => (f.database.connection.prepare(
+        'SELECT COUNT(*) AS n FROM workflow_runs WHERE work_item_id = ?',
+      ).get(itemId) as { n: number }).n === 2,
+    });
+    const pointers = (f.database.connection.prepare(
+      'SELECT COUNT(*) AS n FROM workflow_published WHERE name = ?').get('hulane-dev') as { n: number }).n;
+    assert.equal(pointers, 1);
+    const pointerAfter = f.database.workflowDesigner.publishedPointer('hulane-dev')!;
+    assert.equal(pointerAfter.definition_id, pointer!.definition_id, 'the same bytes keep the same pointer');
+  } finally { await f.dispose(); }
+});

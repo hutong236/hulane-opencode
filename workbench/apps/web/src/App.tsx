@@ -4,6 +4,9 @@ import {
   Menu, Space, Switch, Tag, Typography, message, theme,
 } from 'antd';
 import type { MenuProps } from 'antd';
+// The canvas library's base styles (REQ-27 / WB-027 CP2, D1): imported once at the shell, never by the
+// test-imported component modules, so the unit suites stay DOM-free.
+import '@xyflow/react/dist/style.css';
 import { getHealth, type ApiHealth } from './api/client';
 import { ProjectList } from './components/ProjectList';
 import { Requirements } from './components/Requirements';
@@ -11,12 +14,13 @@ import { RunMonitorPanel } from './components/RunMonitorPanel';
 import { SchedulerPanel } from './components/SchedulerPanel';
 import { RecoveryPanel } from './components/RecoveryPanel';
 import { WorkflowRunsPanel } from './components/WorkflowRunsPanel';
+import { WorkflowDesignerPanel } from './components/WorkflowDesignerPanel';
 import { ApprovalCenterPanel } from './components/ApprovalCenterPanel';
 import { ModelCatalogPanel } from './components/ModelCatalogPanel';
 import { ConfigManagementPanel } from './components/ConfigManagementPanel';
 import { IntegrationTestsPanel } from './components/IntegrationTestsPanel';
 import { ConfirmAction } from './components/UiPrimitives';
-import { sections, getSection, isSection, defaultSection, type Section } from './routes';
+import { sections, getSection, isSection, isDesignerPath, DESIGNER_PATH, defaultSection } from './routes';
 
 const { Header, Sider, Content } = Layout;
 const { Title, Text, Paragraph } = Typography;
@@ -60,7 +64,10 @@ function initialTheme(): boolean {
 }
 
 function WorkbenchShell() {
-  const [section, setSection] = useState<Section>(() => getSection(window.location.pathname));
+  // The exact route (REQ-27 D2): sub-routes like /workflows/designer keep their URL while the section
+  // (and the menu's selected item) resolves to the parent — the seven-part shell above is untouched.
+  const [route, setRoute] = useState(() => window.location.pathname);
+  const section = getSection(route);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [dark, setDark] = useState(initialTheme);
   const [messageApi, contextHolder] = message.useMessage();
@@ -69,7 +76,7 @@ function WorkbenchShell() {
 
   useEffect(() => {
     if (!isSection(window.location.pathname)) window.history.replaceState(null, '', defaultSection.path);
-    const syncHistory = () => setSection(getSection(window.location.pathname));
+    const syncHistory = () => setRoute(window.location.pathname);
     window.addEventListener('popstate', syncHistory);
     return () => window.removeEventListener('popstate', syncHistory);
   }, []);
@@ -79,8 +86,10 @@ function WorkbenchShell() {
   }, [dark]);
   const navigate = useCallback((path: string) => {
     const destination = getSection(path);
-    if (window.location.pathname !== destination.path) window.history.pushState(null, '', destination.path);
-    setSection(destination);
+    // The designer keeps its exact sub-route; every menu path lands on its section root as before.
+    const target = isDesignerPath(path) ? DESIGNER_PATH : destination.path;
+    if (window.location.pathname !== target) window.history.pushState(null, '', target);
+    setRoute(target);
     setMobileOpen(false);
   }, []);
 
@@ -105,7 +114,7 @@ function WorkbenchShell() {
           {health.status === 'ok' && <Tag color="success">API 已连接</Tag>}
           {health.status === 'error' && <Tag color="error">API 未连接</Tag>}
         </Header>
-        <Content className="app-content">
+        <Content className={isDesignerPath(route) ? 'app-content app-content-wide' : 'app-content'}>
           <Breadcrumb className="app-breadcrumb" items={[{ title: '工作台' }, { title: section.label }]} />
           <Title level={3}>{section.label}</Title>
           <Paragraph type="secondary">{section.description}</Paragraph>
@@ -121,7 +130,10 @@ function WorkbenchShell() {
                 dispositions, below the scheduler, no new route and no new dependency. */}
               <RecoveryPanel />
             </Space>
-            : section.path === '/workflows' ? <WorkflowRunsPanel />
+            // The workflow designer of REQ-27 (WB-027 CP2) rides the exact /workflows/designer sub-route:
+            // the section, the breadcrumb and the menu selection stay 工作流中心; only the panel swaps.
+            : section.path === '/workflows' ? (isDesignerPath(route)
+              ? <WorkflowDesignerPanel /> : <WorkflowRunsPanel />)
             : section.path === '/approvals' ? <ApprovalCenterPanel />
             // The integration test center of WB-023 replaces the placeholder card of the registered
             // /integration route — no new route, the page skeleton above stays untouched.

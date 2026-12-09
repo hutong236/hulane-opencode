@@ -140,25 +140,39 @@ export function registerJobRoutes(
   app.post<{ Body: unknown }>('/api/workflows/runs', async (request, reply) => {
     const body = bodyOf(request.body);
     try {
-      if (typeof body.definitionId !== 'string' || !UUID.test(body.definitionId)) {
-        throw new Error('definitionId is required');
+      // REQ-27 (WB-027 CP2) pointer wiring: a run starts by an explicit definition version or by the
+      // workflow name — exactly one of the two. The name path freezes the bytes the name's current
+      // publish pointer stands on (the pointer is read fresh here, never a stale caller copy); the
+      // definitionId path keeps its existing semantics untouched.
+      const hasDefinitionId = typeof body.definitionId === 'string' && UUID.test(body.definitionId);
+      const hasName = typeof body.name === 'string' && body.name.trim() !== '';
+      if (hasDefinitionId === hasName) {
+        throw new Error('启动需要 definitionId 或 name 二选一，且只能提供其一');
       }
       if (typeof body.workItemId !== 'string' || !UUID.test(body.workItemId)) {
         throw new Error('workItemId is required');
+      }
+      const definition = hasDefinitionId
+        ? database().workflows.findDefinition(body.definitionId as string)
+        : database().workflowDesigner.publishedPointer(body.name as string)?.definition ?? null;
+      if (definition === null) {
+        throw new Error(hasDefinitionId ? 'Workflow definition not found' : 'Workflow is not published');
       }
       // The work item must exist before the run is created (its project is the advance's project).
       const item = database().connection.prepare('SELECT id, project_id FROM work_items WHERE id = ?')
         .get(body.workItemId) as { id: string; project_id: string } | undefined;
       if (item === undefined) return reply.code(404).send({ error: 'Execution work item not found' });
-      const { run, steps } = database().workflows.createRun(body.definitionId, body.workItemId);
+      const { run, steps } = database().workflows.createRun(definition.id, body.workItemId);
       // The first advance rides the job queue; the page is never the owner of the walk.
       const { enqueueWorkflowAdvance } = await import('@hulane/workbench-worker');
       enqueueWorkflowAdvance(database(), run.id, item.project_id);
-      return reply.code(201).send({ run, steps });
+      // The response names the version it actually froze — the pointer may have moved since the picker read it.
+      return reply.code(201).send({ run, steps, definition });
     } catch (error) {
       // Every failure here carries its real reason: the page shows why a run could not start.
       const message = error instanceof Error ? error.message : '启动工作流失败';
-      const status = message === 'Workflow definition not found' || message === 'Execution work item not found' ? 404 : 400;
+      const status = message === 'Workflow definition not found' || message === 'Execution work item not found'
+        || message === 'Workflow is not published' ? 404 : 400;
       return reply.code(status).send({ error: message });
     }
   });
