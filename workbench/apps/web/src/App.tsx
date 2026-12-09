@@ -13,6 +13,7 @@ import { RecoveryPanel } from './components/RecoveryPanel';
 import { WorkflowRunsPanel } from './components/WorkflowRunsPanel';
 import { ApprovalCenterPanel } from './components/ApprovalCenterPanel';
 import { ModelCatalogPanel } from './components/ModelCatalogPanel';
+import { ConfigManagementPanel } from './components/ConfigManagementPanel';
 import { IntegrationTestsPanel } from './components/IntegrationTestsPanel';
 import { ConfirmAction } from './components/UiPrimitives';
 import { sections, getSection, isSection, defaultSection, type Section } from './routes';
@@ -142,10 +143,13 @@ function WorkbenchShell() {
               </Space>
             </Form>
             <Paragraph className="app-settings-hint" type="secondary">
-              模型与 Agent 目前只读发现与选择预校验；保存覆盖、Skill 和 MCP 管理尚未开放（WB-025、WB-026）。
+              模型与 Agent 只读发现与选择预校验已可用（WB-025）；配置发现面板提供 Skills/Commands/Agents/MCP
+              只读清单与受保护策略标记（WB-026 CP1）。保存覆盖、草稿与备份、启停与在线活性探测尚未开放
+              （WB-026 CP2/CP3）。
             </Paragraph>
           </Card>
           <ModelCatalogPanel />
+          <ConfigManagementPanel />
           </Space> : null}
         </Content>
       </Layout>

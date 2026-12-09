@@ -4216,3 +4216,444 @@ export async function linkAcceptanceRework(
     throw new ApiError('API 返回的数据结构不正确', response.status);
   }
 }
+
+/* ---------------- WB-026 CP1 read-only configuration discovery ---------------- */
+
+export interface ConfigScanPermissionRule {
+  action: string;
+  resource: string;
+  effect: string;
+}
+export interface ConfigScanArtifactEntry {
+  name: string;
+  kind: 'agent' | 'command' | 'skill';
+  form: 'file' | 'directory';
+  mode: string;
+  description: string;
+  frontmatter: 'parsed' | 'none' | 'unreadable';
+  permissions: ConfigScanPermissionRule[];
+  highRisk: boolean;
+}
+export interface ConfigScanInventory {
+  type: 'agents' | 'commands' | 'skills';
+  state: 'absent' | 'listed' | 'unreadable';
+  entries: ConfigScanArtifactEntry[];
+}
+export interface ConfigScanMcpCommand {
+  present: boolean;
+  form: 'argv' | 'string' | 'other';
+  program: string | null;
+  argc: number | null;
+}
+export interface ConfigScanMcpEntry {
+  name: string;
+  type: 'local' | 'remote' | 'unknown';
+  disabled: boolean;
+  remote: boolean;
+  url: boolean;
+  command: ConfigScanMcpCommand;
+  protectedEntry: boolean;
+}
+export interface ConfigScanProtection {
+  mcpDeny: boolean;
+  denyLast: boolean;
+  weakened: boolean;
+  shellAsk: boolean;
+  status: 'ok' | 'error' | 'unevaluable';
+  hulaneControl: 'ok' | 'conflict' | 'disabled' | 'missing';
+}
+export interface ConfigScanGlobalConfigSource {
+  type: 'config';
+  state: ModelCatalogConfigState;
+  mcpServerCount: number | null;
+}
+export interface ConfigScanGlobalArtifactSource {
+  type: 'agents' | 'commands' | 'skills';
+  state: 'absent' | 'listed' | 'unreadable';
+  count: number;
+}
+export type ConfigScanGlobalSource = ConfigScanGlobalConfigSource | ConfigScanGlobalArtifactSource;
+export interface ConfigScanView {
+  projectId: string;
+  project: {
+    config: { state: ModelCatalogConfigState; jsoncPresent: boolean };
+    artifacts: ConfigScanInventory[];
+    mcpServers: ConfigScanMcpEntry[];
+    protection: ConfigScanProtection;
+  };
+  global: {
+    scopeBasis: 'default_config_dir' | 'injected';
+    rootPresent: boolean;
+    sources: ConfigScanGlobalSource[];
+  };
+  catalog: {
+    configVersion: string;
+    config: {
+      state: ModelCatalogConfigState;
+      jsoncPresent: boolean;
+      schema: string | null;
+      defaultModel: string | null;
+      defaultAgent: string | null;
+    };
+    auth: { state: 'absent' | 'parsed' | 'malformed' | 'unreadable'; providers: string[] };
+    providers: Array<{ id: string; name: string; auth: ModelCatalogProvider['auth']; available: boolean;
+      models: Array<{ key: string; name: string; available: boolean }> }>;
+    agents: ModelCatalogAgent[];
+  };
+  hulane: {
+    status: string;
+    installer: { version: string | null; installedVersion: string | null; available: boolean };
+    artifacts: Record<'agents' | 'commands' | 'skills', {
+      expected: string[]; installed: string[]; missing: string[]; outdated: string[]; extra: string[];
+    }>;
+    config: {
+      plugin: { configured: boolean; current: boolean };
+      mcp: { present: boolean; matches: boolean; disabled: boolean };
+      permissions: { shellAsk: boolean; mcpDeny: boolean; denyLast: boolean; weakened: boolean };
+    };
+  };
+  checks: ModelCatalogCheck[];
+  declarations: {
+    mode: 'read_only';
+    mcpConnection: 'config_derived';
+    globalScope: 'calibrated' | 'unverified';
+    credentials: 'names_only';
+    notice: string;
+  };
+}
+
+const ARTIFACT_KIND_OF: Record<ConfigScanInventory['type'], ConfigScanArtifactEntry['kind']> = {
+  agents: 'agent', commands: 'command', skills: 'skill',
+};
+const GLOBAL_SOURCE_TYPES: readonly ConfigScanGlobalSource['type'][] = ['config', 'agents', 'commands', 'skills'];
+const ENTRY_NAME = /^[\w:-]{1,64}$/;
+const SKILL_NAME = /^[\w.:-]{1,128}$/;
+const MCP_NAME = /^[\w.:-]{1,128}$/;
+
+/** The high-risk rule itself; the decoder re-derives the marker instead of trusting it. */
+const isShellWildcardAllow = (rule: ConfigScanPermissionRule): boolean =>
+  rule.action === 'shell' && rule.resource === '*' && rule.effect === 'allow';
+
+function decodeScanPermissionRule(value: unknown): ConfigScanPermissionRule {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid permission rule');
+  const row = value as Record<string, unknown>;
+  if (typeof row.action !== 'string' || typeof row.resource !== 'string' || typeof row.effect !== 'string' ||
+      row.action.length === 0 || row.resource.length === 0 || row.effect.length === 0) {
+    throw new Error('Invalid permission rule');
+  }
+  return { action: row.action, resource: row.resource, effect: row.effect };
+}
+
+function decodeScanEntry(value: unknown, kind: ConfigScanArtifactEntry['kind']): ConfigScanArtifactEntry {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid scan entry');
+  const row = value as Record<string, unknown>;
+  const namePattern = kind === 'skill' ? SKILL_NAME : ENTRY_NAME;
+  if (typeof row.name !== 'string' || !namePattern.test(row.name) || row.kind !== kind ||
+      (row.form !== 'file' && row.form !== 'directory') ||
+      typeof row.mode !== 'string' || typeof row.description !== 'string' ||
+      !['parsed', 'none', 'unreadable'].includes(row.frontmatter as string) ||
+      !Array.isArray(row.permissions) || typeof row.highRisk !== 'boolean') {
+    throw new Error('Invalid scan entry');
+  }
+  const permissions = row.permissions.map(decodeScanPermissionRule);
+  const highRisk = permissions.some(isShellWildcardAllow);
+  if (row.highRisk !== highRisk) throw new Error('Invalid scan entry');
+  if (kind !== 'skill' && row.frontmatter === 'parsed' && row.form !== 'file') throw new Error('Invalid scan entry');
+  return {
+    name: row.name, kind, form: row.form, mode: row.mode, description: row.description,
+    frontmatter: row.frontmatter as ConfigScanArtifactEntry['frontmatter'], permissions, highRisk,
+  };
+}
+
+function decodeScanInventory(value: unknown): ConfigScanInventory {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid scan inventory');
+  const row = value as Record<string, unknown>;
+  if (row.type !== 'agents' && row.type !== 'commands' && row.type !== 'skills' ||
+      !['absent', 'listed', 'unreadable'].includes(row.state as string) || !Array.isArray(row.entries)) {
+    throw new Error('Invalid scan inventory');
+  }
+  const entries = row.entries.map(entry => decodeScanEntry(entry, ARTIFACT_KIND_OF[row.type as ConfigScanInventory['type']]));
+  if ((row.state === 'absent' || row.state === 'unreadable') && entries.length > 0) {
+    throw new Error('Invalid scan inventory');
+  }
+  return {
+    type: row.type as ConfigScanInventory['type'],
+    state: row.state as ConfigScanInventory['state'],
+    entries,
+  };
+}
+
+function decodeScanMcpEntry(value: unknown): ConfigScanMcpEntry {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid MCP entry');
+  const row = value as Record<string, unknown>;
+  if (typeof row.name !== 'string' || !MCP_NAME.test(row.name) ||
+      !['local', 'remote', 'unknown'].includes(row.type as string) ||
+      typeof row.disabled !== 'boolean' || typeof row.remote !== 'boolean' || typeof row.url !== 'boolean' ||
+      !row.command || typeof row.command !== 'object' || Array.isArray(row.command) ||
+      typeof row.protectedEntry !== 'boolean') {
+    throw new Error('Invalid MCP entry');
+  }
+  const command = row.command as Record<string, unknown>;
+  if (typeof command.present !== 'boolean' ||
+      !['argv', 'string', 'other'].includes(command.form as string) ||
+      !(command.program === null || typeof command.program === 'string') ||
+      !(command.argc === null || (Number.isSafeInteger(command.argc) && (command.argc as number) >= 0))) {
+    throw new Error('Invalid MCP entry');
+  }
+  const type = row.type as ConfigScanMcpEntry['type'];
+  if (row.remote !== (type === 'remote')) throw new Error('Invalid MCP entry');
+  return {
+    name: row.name, type, disabled: row.disabled, remote: row.remote, url: row.url,
+    command: {
+      present: command.present, form: command.form as ConfigScanMcpCommand['form'],
+      program: command.program as string | null, argc: command.argc as number | null,
+    },
+    protectedEntry: row.protectedEntry,
+  };
+}
+
+function decodeScanProtection(value: unknown): ConfigScanProtection {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid protection');
+  const row = value as Record<string, unknown>;
+  if (typeof row.mcpDeny !== 'boolean' || typeof row.denyLast !== 'boolean' ||
+      typeof row.weakened !== 'boolean' || typeof row.shellAsk !== 'boolean' ||
+      !['ok', 'error', 'unevaluable'].includes(row.status as string) ||
+      !['ok', 'conflict', 'disabled', 'missing'].includes(row.hulaneControl as string)) {
+    throw new Error('Invalid protection');
+  }
+  const complete = row.mcpDeny === true && row.shellAsk === true && row.weakened === false;
+  if (row.status === 'ok' && !complete) throw new Error('Invalid protection');
+  if (row.status === 'error' && complete) throw new Error('Invalid protection');
+  return {
+    mcpDeny: row.mcpDeny, denyLast: row.denyLast, weakened: row.weakened, shellAsk: row.shellAsk,
+    status: row.status as ConfigScanProtection['status'],
+    hulaneControl: row.hulaneControl as ConfigScanProtection['hulaneControl'],
+  };
+}
+
+function decodeScanGlobalSource(value: unknown): ConfigScanGlobalSource {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid global source');
+  const row = value as Record<string, unknown>;
+  if (!GLOBAL_SOURCE_TYPES.includes(row.type as ConfigScanGlobalSource['type'])) {
+    throw new Error('Invalid global source');
+  }
+  if (row.type === 'config') {
+    if (!CATALOG_STATES.includes(row.state as ModelCatalogConfigState) ||
+        !(row.mcpServerCount === null ||
+          (Number.isSafeInteger(row.mcpServerCount) && (row.mcpServerCount as number) >= 0))) {
+      throw new Error('Invalid global source');
+    }
+    return {
+      type: 'config', state: row.state as ModelCatalogConfigState,
+      mcpServerCount: row.mcpServerCount as number | null,
+    };
+  }
+  if (!['absent', 'listed', 'unreadable'].includes(row.state as string) ||
+      !Number.isSafeInteger(row.count) || (row.count as number) < 0 ||
+      (row.state === 'absent' && row.count !== 0)) {
+    throw new Error('Invalid global source');
+  }
+  return {
+    type: row.type as ConfigScanGlobalArtifactSource['type'],
+    state: row.state as ConfigScanGlobalArtifactSource['state'], count: row.count as number,
+  };
+}
+
+function decodeScanCatalog(value: unknown): ConfigScanView['catalog'] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid scan catalog');
+  const row = value as Record<string, unknown>;
+  if (typeof row.configVersion !== 'string' || !CATALOG_SHA256.test(row.configVersion) ||
+      !row.config || typeof row.config !== 'object' || Array.isArray(row.config) ||
+      !row.auth || typeof row.auth !== 'object' || Array.isArray(row.auth) ||
+      !Array.isArray(row.providers) || !Array.isArray(row.agents)) {
+    throw new Error('Invalid scan catalog');
+  }
+  const config = row.config as Record<string, unknown>;
+  if (!CATALOG_STATES.includes(config.state as ModelCatalogConfigState) ||
+      typeof config.jsoncPresent !== 'boolean' ||
+      !(config.schema === null || typeof config.schema === 'string') ||
+      !(config.defaultModel === null || typeof config.defaultModel === 'string') ||
+      !(config.defaultAgent === null || typeof config.defaultAgent === 'string')) {
+    throw new Error('Invalid scan catalog');
+  }
+  const auth = row.auth as Record<string, unknown>;
+  if (!['absent', 'parsed', 'malformed', 'unreadable'].includes(auth.state as string) ||
+      !Array.isArray(auth.providers) || auth.providers.some(id => typeof id !== 'string')) {
+    throw new Error('Invalid scan catalog');
+  }
+  const providers = (row.providers as unknown[]).map(item => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('Invalid scan catalog');
+    const provider = item as Record<string, unknown>;
+    if (typeof provider.id !== 'string' || !provider.id || typeof provider.name !== 'string' || !provider.name ||
+        !['configured', 'not_required', 'unverified', 'missing'].includes(provider.auth as string) ||
+        typeof provider.available !== 'boolean' || !Array.isArray(provider.models)) {
+      throw new Error('Invalid scan catalog');
+    }
+    const models = (provider.models as unknown[]).map(model => {
+      if (!model || typeof model !== 'object' || Array.isArray(model)) throw new Error('Invalid scan catalog');
+      const entry = model as Record<string, unknown>;
+      if (typeof entry.key !== 'string' || !MODEL_KEY.test(entry.key) ||
+          typeof entry.name !== 'string' || typeof entry.available !== 'boolean') {
+        throw new Error('Invalid scan catalog');
+      }
+      return { key: entry.key, name: entry.name, available: entry.available };
+    });
+    return {
+      id: provider.id, name: provider.name,
+      auth: provider.auth as ModelCatalogProvider['auth'], available: provider.available, models,
+    };
+  });
+  // The agent rows are the WB-025 catalog rows verbatim; the same strict decode applies.
+  const agents = (row.agents as unknown[]).map(decodeCatalogAgent);
+  return {
+    configVersion: row.configVersion,
+    config: {
+      state: config.state as ModelCatalogConfigState, jsoncPresent: config.jsoncPresent,
+      schema: config.schema as string | null,
+      defaultModel: config.defaultModel as string | null, defaultAgent: config.defaultAgent as string | null,
+    },
+    auth: { state: auth.state as ConfigScanView['catalog']['auth']['state'], providers: auth.providers as string[] },
+    providers, agents,
+  };
+}
+
+function decodeScanHulane(value: unknown): ConfigScanView['hulane'] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid scan diagnosis');
+  const row = value as Record<string, unknown>;
+  if (typeof row.status !== 'string' || !row.status ||
+      !row.installer || typeof row.installer !== 'object' || Array.isArray(row.installer) ||
+      !row.artifacts || typeof row.artifacts !== 'object' || Array.isArray(row.artifacts) ||
+      !row.config || typeof row.config !== 'object' || Array.isArray(row.config)) {
+    throw new Error('Invalid scan diagnosis');
+  }
+  const installer = row.installer as Record<string, unknown>;
+  if (!(installer.version === null || typeof installer.version === 'string') ||
+      !(installer.installedVersion === null || typeof installer.installedVersion === 'string') ||
+      typeof installer.available !== 'boolean') {
+    throw new Error('Invalid scan diagnosis');
+  }
+  const artifacts: ConfigScanView['hulane']['artifacts'] = {
+    agents: { expected: [], installed: [], missing: [], outdated: [], extra: [] },
+    commands: { expected: [], installed: [], missing: [], outdated: [], extra: [] },
+    skills: { expected: [], installed: [], missing: [], outdated: [], extra: [] },
+  };
+  const source = row.artifacts as Record<string, unknown>;
+  for (const type of ['agents', 'commands', 'skills'] as const) {
+    const entry = source[type];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error('Invalid scan diagnosis');
+    const lists = entry as Record<string, unknown>;
+    for (const field of ['expected', 'installed', 'missing', 'outdated', 'extra'] as const) {
+      if (!Array.isArray(lists[field]) || (lists[field] as unknown[]).some(name => typeof name !== 'string')) {
+        throw new Error('Invalid scan diagnosis');
+      }
+      artifacts[type][field] = lists[field] as string[];
+    }
+  }
+  const config = row.config as Record<string, unknown>;
+  const booleansOf = (value: unknown, fields: readonly string[]): void => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid scan diagnosis');
+    for (const field of fields) if (typeof (value as Record<string, unknown>)[field] !== 'boolean') {
+      throw new Error('Invalid scan diagnosis');
+    }
+  };
+  booleansOf(config.plugin, ['configured', 'current']);
+  booleansOf(config.mcp, ['present', 'matches', 'disabled']);
+  booleansOf(config.permissions, ['shellAsk', 'mcpDeny', 'denyLast', 'weakened']);
+  return {
+    status: row.status,
+    installer: {
+      version: installer.version as string | null,
+      installedVersion: installer.installedVersion as string | null,
+      available: installer.available,
+    },
+    artifacts,
+    config: config as unknown as ConfigScanView['hulane']['config'],
+  };
+}
+
+/** Strict scan decode: the read-only panel never renders unvalidated inventory, MCP or policy data. */
+export function decodeConfigScan(value: unknown): ConfigScanView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid scan');
+  const row = value as Record<string, unknown>;
+  if (typeof row.projectId !== 'string' || !UUID.test(row.projectId) ||
+      !row.project || typeof row.project !== 'object' || Array.isArray(row.project) ||
+      !row.global || typeof row.global !== 'object' || Array.isArray(row.global) ||
+      !row.catalog || typeof row.catalog !== 'object' || Array.isArray(row.catalog) ||
+      !row.hulane || typeof row.hulane !== 'object' || Array.isArray(row.hulane) ||
+      !Array.isArray(row.checks) ||
+      !row.declarations || typeof row.declarations !== 'object' || Array.isArray(row.declarations)) {
+    throw new Error('Invalid scan');
+  }
+  const project = row.project as Record<string, unknown>;
+  if (!project.config || typeof project.config !== 'object' || Array.isArray(project.config) ||
+      !Array.isArray(project.artifacts) || !Array.isArray(project.mcpServers) ||
+      !project.protection || typeof project.protection !== 'object' || Array.isArray(project.protection)) {
+    throw new Error('Invalid scan');
+  }
+  const config = project.config as Record<string, unknown>;
+  if (!CATALOG_STATES.includes(config.state as ModelCatalogConfigState) ||
+      typeof config.jsoncPresent !== 'boolean') {
+    throw new Error('Invalid scan');
+  }
+  const inventories = project.artifacts.map(decodeScanInventory);
+  const types = inventories.map(inventory => inventory.type).sort();
+  if (JSON.stringify(types) !== JSON.stringify(['agents', 'commands', 'skills'])) {
+    throw new Error('Invalid scan');
+  }
+  const mcpServers = project.mcpServers.map(decodeScanMcpEntry);
+  const names = new Set<string>();
+  for (const entry of mcpServers) {
+    if (names.has(entry.name)) throw new Error('Invalid scan');
+    names.add(entry.name);
+  }
+  const protection = decodeScanProtection(project.protection);
+  const global = row.global as Record<string, unknown>;
+  if (!['default_config_dir', 'injected'].includes(global.scopeBasis as string) ||
+      typeof global.rootPresent !== 'boolean' || !Array.isArray(global.sources)) {
+    throw new Error('Invalid scan');
+  }
+  const sources = (global.sources as unknown[]).map(decodeScanGlobalSource);
+  const sourceTypes = sources.map(source => source.type);
+  if (JSON.stringify([...sourceTypes].sort()) !== JSON.stringify([...GLOBAL_SOURCE_TYPES].sort())) {
+    throw new Error('Invalid scan');
+  }
+  const declarations = row.declarations as Record<string, unknown>;
+  if (declarations.mode !== 'read_only' || declarations.mcpConnection !== 'config_derived' ||
+      !['calibrated', 'unverified'].includes(declarations.globalScope as string) ||
+      declarations.credentials !== 'names_only' || typeof declarations.notice !== 'string' || !declarations.notice) {
+    throw new Error('Invalid scan');
+  }
+  const catalog = decodeScanCatalog(row.catalog);
+  const hulane = decodeScanHulane(row.hulane);
+  return {
+    projectId: row.projectId,
+    project: {
+      config: { state: config.state as ModelCatalogConfigState, jsoncPresent: config.jsoncPresent },
+      artifacts: inventories, mcpServers, protection,
+    },
+    global: {
+      scopeBasis: global.scopeBasis as ConfigScanView['global']['scopeBasis'],
+      rootPresent: global.rootPresent,
+      sources,
+    },
+    catalog, hulane,
+    checks: row.checks.map(decodeCatalogCheck),
+    declarations: declarations as unknown as ConfigScanView['declarations'],
+  };
+}
+
+function configScanPath(projectId: string): string {
+  if (!UUID.test(projectId)) throw new ApiError('项目 ID 无效', 400);
+  return `/api/projects/${projectId}/configuration/artifacts`;
+}
+
+/** The WB-026 CP1 read-only discovery request. The route takes no path and accepts no write body. */
+export function getConfigScan(projectId: string, signal?: AbortSignal): Promise<ConfigScanView> {
+  return requestJson(configScanPath(projectId), value => {
+    if (!value || typeof value !== 'object' || Array.isArray(value) ||
+        !(value as { scan?: unknown }).scan) {
+      throw new Error('Invalid scan answer');
+    }
+    return decodeConfigScan((value as { scan: unknown }).scan);
+  }, signal);
+}
