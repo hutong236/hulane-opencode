@@ -1,11 +1,14 @@
 import type {
-  ConfigBackupEntryView, ConfigDiffChangeView, ConfigScanInventory, ConfigScanView, ModelCatalogCheck,
+  ConfigBackupEntryView, ConfigDiffChangeView, ConfigScanInventory, ConfigScanView, McpHostStatus,
+  McpProbeView, ModelCatalogCheck,
 } from '../api/client';
 
 /**
- * The WB-026 CP1 panel's pure logic: a small read-only state machine, the check→alert mapping and the
- * source grouping the settings page renders. No function here mutates anything and no write affordance
- * exists in this module — the panel's only action is re-reading.
+ * The WB-026 panel's pure logic: a small read-only state machine, the check→alert mapping and the source
+ * grouping the settings page renders, plus the CP3 increments — the host-layer probe view joined onto
+ * each MCP row, and the pure toggle helper that turns a start/stop click into an edit of the draft text.
+ * No function here touches the network or the disk: the toggle only ever rewrites draft text, and the
+ * draft's own create/update/diff/save chain stays the one and only way anything reaches a file.
  */
 
 export type ConfigPanelState =
@@ -29,8 +32,8 @@ export function reduceConfigPanel(state: ConfigPanelState, event: ConfigPanelEve
   }
 }
 
-/** The only actions the read-only panel offers; every one of them is a read. */
-export const PANEL_ACTIONS = ['rescan'] as const;
+/** The actions the panel offers at its own level; every one of them is a read. */
+export const PANEL_ACTIONS = ['rescan', 'probe-liveness'] as const;
 export type PanelAction = typeof PANEL_ACTIONS[number];
 
 export const alertTypeOf = (check: ModelCatalogCheck): 'error' | 'warning' | 'success' =>
@@ -60,19 +63,108 @@ export interface McpRow {
   entry: ConfigScanView['project']['mcpServers'][number];
   baseline: ConfigScanView['project']['protection']['hulaneControl'] | 'external';
   shape: string;
+  /**
+   * The host-layer status joined from the probe answer, kept strictly apart from `entry.disabled` (the
+   * configuration-derived state). `not_probed` until a probe was read, `not_held` when the probe said
+   * the Workbench holds no OpenCode server for the project.
+   */
+  host: { kind: McpHostStatus | 'not_probed' | 'not_held' | 'query_failed'; label: string };
 }
 
-/** One row per configured MCP entry; the hulane-control row carries the installer baseline verdict. */
-export function mcpRows(scan: ConfigScanView): McpRow[] {
-  return scan.project.mcpServers.map(entry => ({
-    key: entry.name,
-    name: entry.name,
-    entry,
-    baseline: entry.protectedEntry ? scan.project.protection.hulaneControl : 'external',
-    shape: entry.command.form === 'argv'
-      ? `${entry.command.program ?? '?'} ×${entry.command.argc ?? 0}`
-      : entry.command.form === 'string' ? '命令字符串' : '未声明命令',
-  }));
+/** The fixed Chinese wording of each host-layer state; the status kind is the contract, this is its face. */
+export const MCP_HOST_STATUS_LABELS: Record<McpRow['host']['kind'], string> = {
+  connected: '宿主 connected',
+  pending: '宿主 pending',
+  disabled: '宿主 disabled',
+  failed: '宿主 failed',
+  needs_auth: '宿主 needs_auth',
+  not_probed: '未探测',
+  not_held: '未持有',
+  query_failed: '查询失败',
+};
+
+/**
+ * One row per configured MCP entry; the hulane-control row carries the installer baseline verdict and
+ * never a start/stop affordance. The probe answer, when one was read, is joined by entry name.
+ */
+export function mcpRows(scan: ConfigScanView, probe: McpProbeView | null): McpRow[] {
+  const hostStatuses = new Map(
+    (probe?.held && probe.servers !== null ? probe.servers : []).map(server => [server.name, server.status]),
+  );
+  return scan.project.mcpServers.map(entry => {
+    let kind: McpRow['host']['kind'] = 'not_probed';
+    const hostStatus = hostStatuses.get(entry.name);
+    if (probe !== null && probe.reason === 'no_server') kind = 'not_held';
+    else if (probe !== null && probe.reason === 'host_query_failed') kind = 'query_failed';
+    else if (hostStatus !== undefined) kind = hostStatus;
+    return {
+      key: entry.name,
+      name: entry.name,
+      entry,
+      baseline: entry.protectedEntry ? scan.project.protection.hulaneControl : 'external',
+      shape: entry.command.form === 'argv'
+        ? `${entry.command.program ?? '?'} ×${entry.command.argc ?? 0}`
+        : entry.command.form === 'string' ? '命令字符串' : '未声明命令',
+      host: { kind, label: MCP_HOST_STATUS_LABELS[kind] },
+    };
+  });
+}
+
+/**
+ * The start/stop click, as a pure edit of the draft text: set `disabled` on one non-protected MCP entry.
+ * The entry must already be in the draft — a click never fabricates a partial entry out of the scan (that
+ * would make the draft's diff look like a rewrite of the whole entry, and saving it would drop the
+ * entry's other fields). Everything else in the draft text is preserved value-for-value by re-stringifying
+ * the parsed object (layout/whitespace may normalize); the draft's create/update → diff → save chain does the rest.
+ */
+export function applyMcpDisabled(
+  draftText: string, name: string, disabled: boolean,
+): { ok: true; text: string } | { ok: false; message: string } {
+  // The protected entry has no start/stop control anywhere; the helper refuses it too, so the refusal
+  // does not depend on which row a caller thought it was rendering.
+  if (name === 'hulane-control') return { ok: false, message: PROTECTED_TAG_HINT };
+  let content: unknown;
+  try { content = JSON.parse(draftText); } catch { return { ok: false, message: '草稿文本不是合法的 JSON 对象，无法切换启停' }; }
+  if (content === null || typeof content !== 'object' || Array.isArray(content)) {
+    return { ok: false, message: '草稿文本不是 JSON 对象，无法切换启停' };
+  }
+  const root = content as Record<string, unknown>;
+  const mcp = root.mcp;
+  const servers = mcp !== null && typeof mcp === 'object' && !Array.isArray(mcp)
+    ? (mcp as Record<string, unknown>).servers : undefined;
+  if (servers === null || typeof servers !== 'object' || Array.isArray(servers) ||
+      !(name in (servers as Record<string, unknown>))) {
+    return { ok: false, message: `草稿中没有 ${name} 条目；请先在草稿文本中包含该条目再切换启停` };
+  }
+  const entry = (servers as Record<string, unknown>)[name];
+  if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+    return { ok: false, message: `草稿中的 ${name} 条目不是 JSON 对象，无法切换启停` };
+  }
+  const next = { ...root, mcp: { ...(mcp as Record<string, unknown>), servers: {
+    ...(servers as Record<string, unknown>), [name]: { ...(entry as Record<string, unknown>), disabled },
+  } } };
+  return { ok: true, text: JSON.stringify(next, null, 2) };
+}
+
+/**
+ * What the draft text currently says about each MCP entry's `disabled`, for the switch's checked state.
+ * Null when the text is not a JSON object; entries without their own object are left out. A pure read.
+ */
+export function draftDisabledOf(draftText: string): Record<string, boolean> | null {
+  let content: unknown;
+  try { content = JSON.parse(draftText); } catch { return null; }
+  if (content === null || typeof content !== 'object' || Array.isArray(content)) return null;
+  const mcp = (content as Record<string, unknown>).mcp;
+  const servers = mcp !== null && typeof mcp === 'object' && !Array.isArray(mcp)
+    ? (mcp as Record<string, unknown>).servers : undefined;
+  if (servers === null || typeof servers !== 'object' || Array.isArray(servers)) return null;
+  const disabled: Record<string, boolean> = {};
+  for (const [name, entry] of Object.entries(servers as Record<string, unknown>)) {
+    if (entry !== null && typeof entry === 'object' && !Array.isArray(entry)) {
+      disabled[name] = (entry as Record<string, unknown>).disabled === true;
+    }
+  }
+  return disabled;
 }
 
 export interface GlobalSourceRow {

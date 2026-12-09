@@ -63,6 +63,10 @@ export interface MockOpenCode {
   permissions: Map<string, PermissionRow>;
   /** When `malformed`, a message list answers an entry that is not a message. */
   messageShape: 'ok' | 'malformed';
+  /** The configured MCP servers the list route answers, in the shape the real 2.2.7 server gives. */
+  mcpServers: Array<Record<string, unknown>>;
+  /** When `malformed`, the MCP list answers an entry that is not a server description; `not_list`: no list at all. */
+  mcpShape: 'ok' | 'malformed' | 'not_list';
   /** When set, every prompt gets this text as the assistant's reply plus a succeeded idle — a deterministic model. */
   autoAnswer: string | null;
   /** When set, the session list answers one entry that is not a session, bound to this directory. */

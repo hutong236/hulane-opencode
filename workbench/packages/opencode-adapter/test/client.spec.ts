@@ -336,6 +336,42 @@ test('the agents of the project are listed, and one is read by name once its lis
   } finally { await server.close(); }
 });
 
+test('the configured MCP servers are listed as the host sees them, and nothing is acted on', async () => {
+  const { server, adapter } = await fixture();
+  try {
+    // An empty configuration is an empty list, and the read named the project's directory.
+    assert.deepEqual(await adapter(ONE).listMcpServers(), []);
+    assert.deepEqual([server.requests.at(-1)?.method, server.requests.at(-1)?.path, server.requests.at(-1)?.directory],
+      ['GET', '/api/mcp', ONE]);
+    // The five states of @opencode/schema 2.2.7, with the host's own error text where it carries one.
+    server.mcpServers = [
+      { name: 'hulane-control', status: { status: 'connected' } },
+      { name: 'starting', status: { status: 'pending' } },
+      { name: 'off', status: { status: 'disabled' } },
+      { name: 'broken', status: { status: 'failed', error: 'spawn node ENOENT' } },
+      { name: 'locked', status: { status: 'needs_auth', error: 'OAuth required' } },
+    ];
+    const listed = await adapter(ONE).listMcpServers();
+    assert.deepEqual(listed.map(one => one.name), ['hulane-control', 'starting', 'off', 'broken', 'locked']);
+    assert.deepEqual(listed.map(one => one.status.status), ['connected', 'pending', 'disabled', 'failed', 'needs_auth']);
+    assert.deepEqual(listed[3].status, { status: 'failed', error: 'spawn node ENOENT' });
+    assert.deepEqual(listed[4].status, { status: 'needs_auth', error: 'OAuth required' });
+    // The reads were all there was: no connect or disconnect call, nothing posted.
+    assert.equal(server.requests.filter(one => one.path === '/api/mcp').length, 2);
+    assert.equal(server.requests.some(one => one.method !== 'GET'), false, 'only reads were made');
+
+    // An entry that is not a server description is not taken for one, and neither is a non-list.
+    server.mcpShape = 'malformed';
+    await assert.rejects(adapter(ONE).listMcpServers(), (error: unknown) => kindOf(error) === 'protocol');
+    server.mcpShape = 'not_list';
+    await assert.rejects(adapter(ONE).listMcpServers(), (error: unknown) => kindOf(error) === 'protocol');
+    server.mcpShape = 'ok';
+    // A half-read status (a failed one without its error text) is refused, not guessed.
+    server.mcpServers = [{ name: 'broken', status: { status: 'failed' } }];
+    await assert.rejects(adapter(ONE).listMcpServers(), (error: unknown) => kindOf(error) === 'protocol');
+  } finally { await server.close(); }
+});
+
 test('the read-only agent comes back with the rules the server computed, and is proven by them', async () => {
   const server = await startMockOpenCode({ configContent: managedConfigContent(undefined) });
   try {

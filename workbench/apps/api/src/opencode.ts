@@ -46,6 +46,14 @@ export class NoServer extends Error {
 /** The server has no such session in this project. */
 export class SessionAbsent extends Error {}
 
+/** The states the MCP probe answers with, in the shape the route sends. `servers` is null unless `held`. */
+export interface McpProbe {
+  held: boolean;
+  reason: 'held' | 'no_server' | 'host_query_failed';
+  /** The host's own per-entry status kinds, without any error text, credential or local path. */
+  servers: Array<{ name: string; status: string }> | null;
+}
+
 export interface OpenCodeOptions {
   /** The program that starts a managed server. From the Workbench's own environment, never from a request. */
   command?: readonly string[];
@@ -398,6 +406,34 @@ export class OpenCodeServers {
     const session = await adapter.getSession(sessionId);
     if (!session) throw new SessionAbsent();
     return adapter.sessionEvents(sessionId, signal);
+  }
+
+  /**
+   * The MCP liveness probe of the project (WB-026 CP3, REQ-35): a pure read of the held server's own MCP
+   * list. Only a server this process holds is asked — nothing is started for the probe, and acting on any
+   * entry has no code path here at all. A query that fails against a held server is said so, not dressed
+   * up as a state.
+   */
+  async mcpProbe(projectId: string): Promise<McpProbe> {
+    await this.lookedOnce();
+    this.project(projectId);
+    const entry = this.held.get(projectId);
+    if (!entry) return { held: false, reason: 'no_server', servers: null };
+    const adapter = entry.kind === 'managed' ? entry.server.adapter : entry.adapter;
+    try {
+      return {
+        held: true, reason: 'held',
+        servers: (await adapter.listMcpServers()).map(server => ({
+          name: server.name,
+          // The host's own error text stays behind: a failure message may carry anything, and this answer
+          // never carries a credential value or a local path (the D2 ruling).
+          status: server.status.status,
+        })),
+      };
+    } catch (error) {
+      if (error instanceof OpenCodeError) return { held: true, reason: 'host_query_failed', servers: null };
+      throw error;
+    }
   }
 
   /**

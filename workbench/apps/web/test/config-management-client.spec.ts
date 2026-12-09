@@ -2,13 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   ApiError, CONFIG_REFUSAL_MESSAGES, createConfigDraft, decodeConfigScan, discardConfigDraft,
-  getConfigBackups, getConfigDiff, getConfigDraft, getConfigScan, restoreConfiguration,
+  getConfigBackups, getConfigDiff, getConfigDraft, getMcpProbe, getConfigScan, restoreConfiguration,
   saveConfiguration, type ConfigScanView,
 } from '../src/api/client.ts';
 import {
-  PROTECTED_TAG_HINT, PANEL_ACTIONS, alertTypeOf, artifactGroups, backupRows, diffRows,
-  formatDiffValue, globalSourceRows, mcpRows, parseDraftText, protectionLine, reduceConfigPanel,
-  reduceDraftEditor, type ConfigPanelState, type DraftEditorEvent, type DraftEditorState,
+  PROTECTED_TAG_HINT, PANEL_ACTIONS, alertTypeOf, applyMcpDisabled, artifactGroups, backupRows,
+  diffRows, draftDisabledOf, formatDiffValue, globalSourceRows, mcpRows, parseDraftText, protectionLine,
+  reduceConfigPanel, reduceDraftEditor, type ConfigPanelState, type DraftEditorEvent, type DraftEditorState,
 } from '../src/components/config-management.ts';
 
 const PROJECT_ID = '12345678-1234-4234-8234-123456789abc';
@@ -218,11 +218,12 @@ test('checks map to alert levels and the group helpers project inventories and m
   assert.deepEqual(groups.map(group => group.key), ['skills', 'commands', 'agents']);
   assert.equal(groups[2].inventory?.entries.length, 2);
 
-  const rows = mcpRows(scan);
+  const rows = mcpRows(scan, null);
   assert.equal(rows.length, 2);
   assert.equal(rows[0].baseline, 'ok', 'the protected entry carries the baseline verdict');
   assert.equal(rows[1].baseline, 'external');
   assert.equal(rows[1].shape, '未声明命令');
+  assert.equal(rows[1].host.kind, 'not_probed', 'no probe was read yet');
 
   const globalRows = globalSourceRows(scan);
   assert.deepEqual(globalRows.map(row => row.state), ['parsed', 'absent', 'listed', 'listed']);
@@ -230,7 +231,8 @@ test('checks map to alert levels and the group helpers project inventories and m
 });
 
 test('the panel action surface has no write action: reading is the only thing it can do', () => {
-  assert.deepEqual([...PANEL_ACTIONS], ['rescan']);
+  // CP3 (REQ-35) adds the liveness probe — a read — and nothing else: no process action exists.
+  assert.deepEqual([...PANEL_ACTIONS], ['rescan', 'probe-liveness']);
 });
 
 /* -------------------------- WB-026 CP2 additions (REQ-34) -------------------------- */
@@ -451,4 +453,106 @@ test('the protection summary line and the tag hint carry the no-override wording
     assert.ok(line.includes('不得经普通 UI 覆盖'), `${status} line carries the hint`);
   }
   assert.ok(PROTECTED_TAG_HINT.includes('不得经普通 UI 覆盖'));
+});
+
+/* ------------------------- REQ-35 (WB-026 CP3) additions ------------------------- */
+
+/** A probe answer exactly the shape the API emits, held with two host statuses. */
+function probePayload(): Record<string, unknown> {
+  return {
+    probe: {
+      held: true, reason: 'held',
+      servers: [
+        { name: 'hulane-control', status: 'connected' },
+        { name: 'weather', status: 'failed' },
+      ],
+      declarations: {
+        mode: 'read_only', hostLayer: 'opencode_mcp_list', configDerivedState: 'separate_surface',
+        processEffects: 'none', commandExecution: 'none', credentials: 'none', notice: '只读探测声明。',
+      },
+    },
+  };
+}
+
+test('the probe decoder accepts the contract shape, joins host statuses, and refuses broken answers', async () => {
+  const oldFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => new Response(JSON.stringify(probePayload()), { status: 200 });
+    const probe = await getMcpProbe(PROJECT_ID);
+    assert.equal(probe.held, true);
+    assert.deepEqual(probe.servers, [
+      { name: 'hulane-control', status: 'connected' }, { name: 'weather', status: 'failed' },
+    ]);
+    assert.equal(probe.declarations.processEffects, 'none');
+
+    // The host statuses join the rows; the entry the host does not name stays not probed.
+    const scan = decodeConfigScan(scanPayload());
+    scan.project.mcpServers.push({
+      name: 'unprobed-entry', type: 'local', disabled: false, remote: false, url: false,
+      command: { present: false, form: 'other', program: null, argc: null }, protectedEntry: false,
+    } as never);
+    const joined = mcpRows(scan, probe);
+    assert.deepEqual(joined.map(row => row.host.kind), ['connected', 'failed', 'not_probed']);
+
+    // Not-held and query-failed answers map to their row-level kinds, not to a host status.
+    const notHeld = mcpRows(scan, { ...probe, held: false, reason: 'no_server', servers: null });
+    assert.deepEqual(notHeld.map(row => row.host.kind), ['not_held', 'not_held', 'not_held']);
+    const failedQuery = mcpRows(scan, { ...probe, reason: 'host_query_failed', servers: null });
+    assert.deepEqual(failedQuery.map(row => row.host.kind), ['query_failed', 'query_failed', 'query_failed']);
+
+    // A probe that does not declare the boundary is not rendered.
+    for (const broken of [
+      { ...probePayload(), probe: { ...probePayload().probe as Record<string, unknown>, held: 'yes' } },
+      { probe: { ...probePayload().probe as Record<string, unknown>, servers: [{ name: 'x', status: 'zombie' }] } },
+      { probe: { ...probePayload().probe as Record<string, unknown>,
+        declarations: { ...(probePayload().probe as Record<string, unknown>).declarations,
+          processEffects: 'spawns' } } },
+      { probe: { ...probePayload().probe as Record<string, unknown>, servers: 'all-good' } },
+    ] as unknown[]) {
+      globalThis.fetch = async () => new Response(JSON.stringify(broken), { status: 200 });
+      await assert.rejects(getMcpProbe(PROJECT_ID), /结构不正确/);
+    }
+  } finally { globalThis.fetch = oldFetch; }
+});
+
+test('the toggle helper edits exactly the named disabled flag of the draft text', () => {
+  const draftText = JSON.stringify({
+    model: 'keep',
+    mcp: {
+      servers: {
+        weather: { type: 'remote', url: 'https://mcp.example.invalid/v1', disabled: false },
+        other: { type: 'local', command: ['node', 'x.js'] },
+      },
+    },
+    permissions: [{ action: 'shell', resource: '*', effect: 'ask' }],
+  });
+  // Disabling: only the one flag moves; every other byte of the object survives the round trip.
+  const disabled = applyMcpDisabled(draftText, 'weather', true);
+  assert.ok(disabled.ok);
+  if (!disabled.ok) throw new Error('unreachable');
+  const parsed = JSON.parse(disabled.text) as { mcp: { servers: Record<string, Record<string, unknown>> } };
+  assert.equal(parsed.mcp.servers.weather.disabled, true);
+  assert.equal(parsed.mcp.servers.other.disabled, undefined);
+  assert.deepEqual(parsed.permissions, [{ action: 'shell', resource: '*', effect: 'ask' }]);
+  assert.equal(parsed.model, 'keep');
+  // The disabled state reads back for the switch.
+  assert.deepEqual(draftDisabledOf(disabled.text), { weather: true, other: false });
+
+  // Re-enabling writes false, not a deletion.
+  const enabled = applyMcpDisabled(disabled.text, 'weather', false);
+  assert.ok(enabled.ok);
+  assert.deepEqual(draftDisabledOf((enabled as { text: string }).text), { weather: false, other: false });
+
+  // Refusals: broken text, a missing entry, a non-object entry, and the protected entry anywhere.
+  assert.equal(applyMcpDisabled('{ broken', 'weather', true).ok, false);
+  assert.equal(applyMcpDisabled('[]', 'weather', true).ok, false);
+  const noEntry = applyMcpDisabled(JSON.stringify({ mcp: { servers: { other: {} } } }), 'weather', true);
+  assert.equal(noEntry.ok, false);
+  if (!noEntry.ok) assert.ok(noEntry.message.includes('weather'));
+  const badEntry = applyMcpDisabled(JSON.stringify({ mcp: { servers: { weather: 'text' } } }), 'weather', true);
+  assert.equal(badEntry.ok, false);
+  const protectedEntry = applyMcpDisabled(draftText, 'hulane-control', true);
+  assert.equal(protectedEntry.ok, false, 'the protected entry has no toggle anywhere');
+  if (!protectedEntry.ok) assert.equal(protectedEntry.message, PROTECTED_TAG_HINT);
+  assert.equal(draftDisabledOf('not json'), null);
 });

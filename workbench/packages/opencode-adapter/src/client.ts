@@ -88,6 +88,24 @@ export interface OpenCodeAgent {
 }
 
 /**
+ * How a configured MCP server is doing on the host, as the server itself sees it. The five states and their
+ * shapes were read from @opencode/schema 2.2.7 (`Mcp.Status`); a failure and a missing authorization carry
+ * the host's own error text.
+ */
+export type OpenCodeMcpStatus =
+  | { status: 'connected' }
+  | { status: 'pending' }
+  | { status: 'disabled' }
+  | { status: 'failed'; error: string }
+  | { status: 'needs_auth'; error: string };
+
+/** One configured MCP server as the host reports it: its name and how it is doing. Nothing else is read. */
+export interface OpenCodeMcpServer {
+  name: string;
+  status: OpenCodeMcpStatus;
+}
+
+/**
  * A text for the session. The agent that runs it is the session's, switched with `setSessionAgent`: the `agent` and
  * `model` fields this route also accepts were read to do nothing on the real server.
  */
@@ -137,6 +155,12 @@ export interface OpenCodeAdapter {
   listAgents(): Promise<OpenCodeAgent[]>;
   /** One agent with the permissions the server computed for this project, or null when there is none. */
   getAgent(id: string): Promise<OpenCodeAgent | null>;
+  /**
+   * The configured MCP servers of this project with how the host sees each one. A pure read of the server's own
+   * list route (`GET /api/mcp`, read from @opencode/client 2.2.7 `mcp.list`): it starts no process, stops none,
+   * and executes nothing an entry declares.
+   */
+  listMcpServers(): Promise<OpenCodeMcpServer[]>;
 }
 
 export interface OpenCodeClientOptions {
@@ -370,6 +394,23 @@ export class OpenCodeHttpAdapter implements OpenCodeAdapter {
     const agent = readAgent(answer.data);
     if (!agent || agent.id !== id) throw new OpenCodeError('protocol', 'The answer is not that agent');
     return agent;
+  }
+
+  /** The configured MCP servers with how the host sees them: the server's own list, read, never acted on. */
+  async listMcpServers(): Promise<OpenCodeMcpServer[]> {
+    const servers = await this.request('GET', '/api/mcp', value => {
+      if (!Array.isArray(value)) return null;
+      const list: OpenCodeMcpServer[] = [];
+      for (const item of value) {
+        // One entry that does not decode is not passed over: a half-read status would look like a state.
+        const server = readMcpServer(item);
+        if (!server) return null;
+        list.push(server);
+      }
+      return list;
+    });
+    if (!servers) throw new OpenCodeError('protocol', 'The answer of /api/mcp is not a list of MCP servers');
+    return servers;
   }
 
   /**
@@ -677,6 +718,26 @@ function readAgent(value: unknown): OpenCodeAgent | null {
   return {
     id: row.id, name: row.name, mode: row.mode, hidden: row.hidden, description, permissions,
   };
+}
+
+/**
+ * One entry of the server's MCP list, in the shape read from @opencode/schema 2.2.7 (`Mcp.Server`): a name,
+ * a status of exactly the five states the schema names, and of a failed or unauthorized one the host's own
+ * error text. The optional `title` and `integrationID` the schema allows are not read.
+ */
+function readMcpServer(value: unknown): OpenCodeMcpServer | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const row = value as Record<string, unknown>;
+  if (typeof row.name !== 'string' || !row.name) return null;
+  const status = row.status;
+  if (!status || typeof status !== 'object' || Array.isArray(status)) return null;
+  const state = (status as Record<string, unknown>).status;
+  const error = (status as Record<string, unknown>).error;
+  if (state === 'connected' || state === 'pending' || state === 'disabled') return { name: row.name, status: { status: state } };
+  if ((state === 'failed' || state === 'needs_auth') && typeof error === 'string') {
+    return { name: row.name, status: { status: state, error } };
+  }
+  return null;
 }
 
 /** The answer envelope of the server: most routes wrap what they return in `data`; a few answer bare. */

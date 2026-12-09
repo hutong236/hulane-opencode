@@ -23,6 +23,7 @@ import { EnvironmentManager, registerEnvironmentRoutes, type EnvironmentOptions 
 import { registerModelCatalogRoutes, type ModelCatalogOptions } from './model-catalog.js';
 import { registerConfigScanRoutes, type ConfigScanOptions } from './config-scan.js';
 import { registerConfigDraftRoutes } from './config-draft.js';
+import { registerMcpProbeRoutes } from './mcp-probe.js';
 import { registerWorkflowDesignerRoutes } from './workflow-designer.js';
 import { registerTestRunRoutes, type IntegrationTestOptions } from './test-runs.js';
 import { registerOriginGuard, type OriginGuardOptions } from './origin-guard.js';
@@ -217,6 +218,9 @@ export function buildApp(options: {
   // baseline conflict check and the protected-key refusal matrix, and backs the file up first. The
   // draft store is in-process and takes no path from any request.
   registerConfigDraftRoutes(app, database);
+  // WB-026 CP3: the MCP liveness probe. A pure GET against a server this process already holds; it
+  // starts nothing, executes nothing, and answers a fixed not-held state when nothing is held.
+  registerMcpProbeRoutes(app, database, () => opencode);
   // REQ-31 WB-027 CP1: the workflow designer's draft/publish surface. It shares the config-scan options —
   // the publish-time environment facts come from the same read-only discovery — and its only door to a
   // runnable definition is the repository's own publish transaction.

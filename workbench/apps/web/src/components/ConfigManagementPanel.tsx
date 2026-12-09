@@ -1,16 +1,17 @@
 import { useCallback, useEffect, useReducer, useState } from 'react';
-import { Alert, Button, Card, Empty, Input, Select, Space, Table, Tag, Typography } from 'antd';
+import { Alert, Button, Card, Empty, Input, Select, Space, Switch, Table, Tag, Typography } from 'antd';
 import type { TableColumnsType } from 'antd';
 import {
   ApiError, createConfigDraft, discardConfigDraft, getConfigBackups, getConfigDiff, getConfigDraft,
-  getConfigScan, getProjects, restoreConfiguration, saveConfiguration, updateConfigDraft,
+  getConfigScan, getMcpProbe, getProjects, restoreConfiguration, saveConfiguration, updateConfigDraft,
   type ConfigBackupEntryView, type ConfigBackupListView, type ConfigDiffView, type ConfigScanArtifactEntry,
-  type RegisteredProject,
+  type McpProbeView, type RegisteredProject,
 } from '../api/client';
 import {
-  PROTECTED_TAG_HINT, alertTypeOf, artifactGroups, backupRows, diffRows, globalSourceRows, mcpRows,
-  parseDraftText, protectionLine, reduceConfigPanel, reduceDraftEditor, type ConfigPanelEvent,
-  type ConfigPanelState, type DraftEditorEvent, type DraftEditorState, type McpRow,
+  PROTECTED_TAG_HINT, alertTypeOf, applyMcpDisabled, artifactGroups, backupRows, diffRows,
+  draftDisabledOf, globalSourceRows, mcpRows, parseDraftText, protectionLine, reduceConfigPanel,
+  reduceDraftEditor, type ConfigPanelEvent, type ConfigPanelState, type DraftEditorEvent,
+  type DraftEditorState, type McpRow,
 } from './config-management';
 
 const { Text } = Typography;
@@ -53,7 +54,22 @@ const skippedColumn = (inventory: { skipped: Array<{ name: string; reason: strin
           ? '位于子目录' : entry.reason === 'not_markdown' ? '不是顶层 .md 文件' : '文件名不合法'}</div>)} />
     : undefined;
 
-const mcpColumns: TableColumnsType<McpRow> = [
+/** The host-layer tag color per state; preset palette only, no custom colors. */
+const HOST_TAG_COLOR: Record<McpRow['host']['kind'], string | undefined> = {
+  connected: 'green', pending: 'gold', disabled: 'default', failed: 'red', needs_auth: 'gold',
+  not_probed: 'default', not_held: 'default', query_failed: 'orange',
+};
+
+/**
+ * The MCP table: the configuration-derived state, the host-layer state and the start/stop control live
+ * in separate columns. The protected row renders no switch anywhere — probing is all it ever gets (D1).
+ * The switch's checked state follows the draft text when a draft exists, so the control shows the
+ * pending intent, not a state on disk.
+ */
+const buildMcpColumns = (
+  toggleAction: (row: McpRow, disabled: boolean) => void,
+  draftDisabled: Record<string, boolean> | null,
+): TableColumnsType<McpRow> => [
   { title: '条目', dataIndex: 'name', key: 'name', render: (value: string) => <Text code>{value}</Text> },
   {
     title: '类型', key: 'type',
@@ -66,9 +82,28 @@ const mcpColumns: TableColumnsType<McpRow> = [
     render: (value: string) => <Text code>{value}</Text>,
   },
   {
-    title: '状态', key: 'disabled',
+    title: '配置派生状态', key: 'disabled',
     render: (_value: unknown, row: McpRow) => row.entry.disabled
-      ? <Tag color="orange">disabled 已停用</Tag> : <Tag color="green">启用（配置派生）</Tag>,
+      ? <Tag color="orange" aria-label={`配置派生 disabled ${row.name}`}>disabled 已停用</Tag>
+      : <Tag color="green" aria-label={`配置派生 启用 ${row.name}`}>启用（配置派生）</Tag>,
+  },
+  {
+    title: '宿主状态', key: 'host',
+    render: (_value: unknown, row: McpRow) => <Tag color={HOST_TAG_COLOR[row.host.kind]}
+      aria-label={`宿主状态 ${row.name} ${row.host.label}`}>{row.host.label}</Tag>,
+  },
+  {
+    title: '启停', key: 'toggle',
+    render: (_value: unknown, row: McpRow) => {
+      if (row.entry.protectedEntry) {
+        return <Text type="secondary" aria-label={`受保护条目无启停控件 ${row.name}`}>无启停控件</Text>;
+      }
+      const checked = draftDisabled !== null && row.name in draftDisabled
+        ? draftDisabled[row.name] : row.entry.disabled;
+      return <Switch size="small" aria-label={`启停 ${row.name}`} checked={checked}
+        checkedChildren="停用" unCheckedChildren="启用"
+        onChange={(next: boolean) => toggleAction(row, next)} />;
+    },
   },
   {
     title: '保护', key: 'protection',
@@ -110,6 +145,8 @@ export function ConfigManagementPanel() {
   const [diffLoading, setDiffLoading] = useState(false);
   const [backups, setBackups] = useState<ConfigBackupListView | null>(null);
   const [backupsLoading, setBackupsLoading] = useState(false);
+  const [probe, setProbe] = useState<McpProbeView | null>(null);
+  const [probeLoading, setProbeLoading] = useState(false);
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
   useEffect(() => {
@@ -147,6 +184,7 @@ export function ConfigManagementPanel() {
   useEffect(() => {
     setDiff(null);
     setBackups(null);
+    setProbe(null);
     setNotice(null);
     dispatchDraft({ type: 'reset' });
     if (!projectId) return;
@@ -162,6 +200,42 @@ export function ConfigManagementPanel() {
   }, [projectId]);
 
   const rescan = useCallback(() => setReloadKey(value => value + 1), []);
+
+  // The host-layer liveness probe (CP3): one GET, no body, no path from the page. It starts nothing —
+  // if the Workbench holds no OpenCode server, the answer says so and nothing is started to ask one.
+  const probeAction = useCallback(() => {
+    if (!projectId) return;
+    const controller = new AbortController();
+    setProbeLoading(true);
+    setNotice(null);
+    getMcpProbe(projectId, controller.signal).then(answer => {
+      if (controller.signal.aborted) return;
+      setProbe(answer);
+    }).catch(error => {
+      if (controller.signal.aborted) return;
+      setNotice({ type: 'error', message: error instanceof ApiError ? error.message : '宿主活性探测失败' });
+    }).finally(() => {
+      if (!controller.signal.aborted) setProbeLoading(false);
+    });
+  }, [projectId]);
+
+  // The start/stop click edits the draft text and nothing else: the draft's own create/update →
+  // diff → save chain is the only way it can reach the file, with every guard of that chain intact.
+  const toggleMcpAction = useCallback((row: McpRow, disabled: boolean) => {
+    if (!projectId) return;
+    if (draft.status === 'idle') {
+      setNotice({ type: 'error', message: '启停经配置草稿生效：请先创建草稿或在草稿文本中包含该条目后再切换' });
+      return;
+    }
+    const applied = applyMcpDisabled(draft.text, row.name, disabled);
+    if (!applied.ok) {
+      setNotice({ type: 'error', message: applied.message });
+      return;
+    }
+    dispatchDraft({ type: 'edit', text: applied.text });
+    setNotice({ type: 'success', message:
+      `已把 ${row.name} 的 disabled 改为 ${disabled}（仅草稿）；保存前请先读取差异并确认无拒绝` });
+  }, [projectId, draft]);
 
   const refusalOf = (error: unknown, fallback: string): { message: string; reason: string } => {
     if (error instanceof ApiError && error.reason !== undefined) return { message: error.message, reason: error.reason };
@@ -290,9 +364,13 @@ export function ConfigManagementPanel() {
   const scan = state.status === 'ready' ? state.scan : null;
   const errorChecks = scan?.checks.filter(check => check.level !== 'ok') ?? [];
   const groups = scan ? artifactGroups(scan) : [];
-  const rows = scan ? mcpRows(scan) : [];
   const draftText = draft.text;
   const draftParse = parseDraftText(draftText);
+  // What the draft text says about each entry's disabled flag; null while there is no readable draft,
+  // in which case the switch shows the configuration-derived state of the last scan instead.
+  const draftDisabled = draft.status === 'idle' ? null : draftDisabledOf(draftText);
+  const rows = scan ? mcpRows(scan, probe) : [];
+  const mcpColumns = buildMcpColumns(toggleMcpAction, draftDisabled);
   const draftEditable = draft.status !== 'idle';
   const diffCurrent = diff !== null && draft.status !== 'idle' && diff.forRevision === draft.revision ? diff.diff : null;
   const saveAllowed = draftEditable && diffCurrent !== null && !diffCurrent.conflict &&
@@ -359,14 +437,38 @@ export function ConfigManagementPanel() {
           <InventoryBody group={groups[2]} />
           {skippedColumn(groups[2].inventory)}
         </Card>
-        <Card size="small" title={`MCP 连接状态（${rows.length}，配置派生，非在线探测）`}>
-          {rows.length === 0
-            ? <Empty description="项目配置中没有声明 MCP 条目" />
-            : <Table<McpRow> size="small" rowKey="key" pagination={false} columns={mcpColumns} dataSource={rows} />}
-          <Text type="secondary" aria-label="受保护条目提示">{PROTECTED_TAG_HINT}；改动 mcp.servers.hulane-control
-            条目本体、删除 hulane-control_* 最终 deny 或 shell-ask 基线的草稿一律被保存引擎拒绝。</Text>
-          <Alert style={{ marginTop: 12 }} type={scan.project.protection.status === 'ok' ? 'success' : 'warning'}
-            showIcon message={protectionLine(scan)} />
+        <Card size="small" title={<Space wrap><span>MCP 条目（{rows.length}）</span>
+          <Tag aria-label="状态边界声明">配置派生状态 ≠ 宿主活性状态</Tag></Space>}>
+          <Space direction="vertical" size="small" style={{ width: '100%' }}>
+            <Space wrap>
+              <Button aria-label="探测宿主活性（只读）" onClick={probeAction} loading={probeLoading}>
+                探测宿主活性（只读）</Button>
+              {probe === null
+                ? <Tag aria-label="探测状态">未探测</Tag>
+                : probe.reason === 'held'
+                  ? <Tag color="green" aria-label="探测状态">已探测 · 持有 OpenCode 服务（{(probe.servers ?? []).length} 条）</Tag>
+                  : probe.reason === 'no_server'
+                    ? <Tag color="orange" aria-label="探测状态">已探测 · 未持有 OpenCode 服务</Tag>
+                    : <Tag color="orange" aria-label="探测状态">已探测 · 持有但宿主查询失败</Tag>}
+            </Space>
+            <Text type="secondary" aria-label="探测边界声明">
+              活性探测为宿主层只读查询，仅在工作台持有该项目 OpenCode 服务时逐条目返回宿主状态；
+              未持有时如实呈现未持有状态，不会为探测启动 OpenCode 服务或任何 MCP 进程，不执行任何条目声明的命令，
+              响应不含凭据与本地路径。下表「配置派生状态」来自 CP1 配置扫描，与「宿主状态」分开呈现、互不替代。
+            </Text>
+            {rows.length === 0
+              ? <Empty description="项目配置中没有声明 MCP 条目" />
+              : <Table<McpRow> size="small" rowKey="key" pagination={false} columns={mcpColumns} dataSource={rows} />}
+            <Text type="secondary" aria-label="受保护条目提示">{PROTECTED_TAG_HINT}；改动 mcp.servers.hulane-control
+              条目本体、删除 hulane-control_* 最终 deny 或 shell-ask 基线的草稿一律被保存引擎拒绝；
+              受保护条目仅探测呈现，不提供启停控件。</Text>
+            <Text type="secondary" aria-label="启停生效路径说明">
+              非保护条目启停 = 切换后修改配置草稿文本中的 disabled 字段，经「创建/更新草稿 → 读取差异 → 受控保存」
+              链生效并留备份；切换本身不写盘、不启停任何进程。
+            </Text>
+            <Alert type={scan.project.protection.status === 'ok' ? 'success' : 'warning'}
+              showIcon message={protectionLine(scan)} />
+          </Space>
         </Card>
         <Card size="small" title="全局来源">
           <Table size="small" rowKey="key" pagination={false}

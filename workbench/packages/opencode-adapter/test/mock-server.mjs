@@ -121,6 +121,10 @@ export async function startMockOpenCode(options = {}) {
     permissions: new Map(),
     /** When `malformed`, a message list answers an entry that is not a message. */
     messageShape: 'ok',
+    /** The configured MCP servers the list route answers, in the shape the real 2.2.7 server gives. */
+    mcpServers: [],
+    /** When `malformed`, the MCP list answers an entry that is not a server description. */
+    mcpShape: 'ok',
     /** When set, every prompt gets this text as the assistant's reply plus a succeeded idle — a deterministic model. */
     autoAnswer: options.autoAnswer ?? null,
     /** When set above zero, the auto answer lands this many milliseconds after the prompt, like a real model's. */
@@ -244,6 +248,15 @@ export async function startMockOpenCode(options = {}) {
       return agent
         ? json(response, 200, { location, data: shaped([agent], state.agentShape)[0] })
         : json(response, 404, { _tag: 'AgentNotFoundError', agentID, message: `Agent not found: ${agentID}` });
+    }
+    if (method === 'GET' && path === '/api/mcp') {
+      // The real server answers the configured servers with how it sees each one; the directory header scopes
+      // the answer. An answer that is not a list, or an entry that is not a server description, is answered
+      // as such when the test asks for one.
+      const servers = state.mcpShape === 'malformed'
+        ? [...state.mcpServers, { name: 'broken', status: { status: 'connected' } }, 'not-a-server']
+        : state.mcpServers;
+      return json(response, 200, state.mcpShape === 'not_list' ? { data: 'not a list' } : { data: servers });
     }
     if (method === 'GET' && path === '/api/event') {
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
