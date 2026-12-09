@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 
 const project = {
   id: '12345678-1234-4234-8234-123456789abc',
@@ -16,7 +16,7 @@ const scan = {
     config: { state: 'parsed', jsoncPresent: false },
     artifacts: [
       {
-        type: 'agents', state: 'listed',
+        type: 'agents', state: 'listed', skipped: [{ name: 'draft scratch.md', reason: 'invalid_name' }],
         entries: [
           {
             name: 'hulane-coder', kind: 'agent', form: 'file', mode: 'subagent', description: 'Coder',
@@ -36,14 +36,14 @@ const scan = {
         ],
       },
       {
-        type: 'commands', state: 'listed',
+        type: 'commands', state: 'listed', skipped: [],
         entries: [{
           name: 'review', kind: 'command', form: 'file', mode: '', description: 'Review',
           frontmatter: 'parsed', permissions: [], highRisk: false,
         }],
       },
       {
-        type: 'skills', state: 'listed',
+        type: 'skills', state: 'listed', skipped: [],
         entries: [{
           name: 'deploy-kit', kind: 'skill', form: 'directory', mode: '', description: '',
           frontmatter: 'none', permissions: [], highRisk: false,
@@ -95,7 +95,8 @@ const scan = {
     },
   },
   checks: [
-    { code: 'cfg.protection.ok', level: 'ok', message: '受保护策略基线完整。' },
+    { code: 'cfg.protection.ok', level: 'ok', message: '受保护策略基线完整。受保护策略不得经普通 UI 覆盖。' },
+    { code: 'cfg.artifacts.skipped', level: 'warning', message: '条目 draft scratch.md 未列入清单：文件名不合法。' },
     { code: 'cfg.mcp.remote_entry', level: 'warning', message: 'MCP 条目 weather 为 remote 类型。' },
     { code: 'cfg.permissions.high_risk_shell_allow', level: 'warning', message: 'risky-helper 高危。' },
   ],
@@ -105,41 +106,159 @@ const scan = {
   },
 };
 
-test('settings shows the read-only configuration panel with inventories, markers and no write controls', async ({ page }) => {
+const draft = (revision: number, content: Record<string, unknown>) => ({
+  projectId: project.id, revision, content,
+  baselineSha256: 'b'.repeat(64),
+  createdAt: '2026-12-09T10:00:00.000Z', updatedAt: '2026-12-09T10:05:00.000Z',
+  persistence: 'in_process_restart_discards',
+});
+
+const cleanDiff = {
+  baselineSha256: 'b'.repeat(64),
+  currentSha256: 'c'.repeat(64),
+  conflict: false,
+  changes: [{ op: 'updated', path: '/model', before: 'old-model', after: 'new-model' }],
+  summary: { added: 0, updated: 1, removed: 0 },
+  protection: { evaluable: true, refusalReasons: [] },
+};
+
+const backups = {
+  backups: [
+    { file: 'opencode.json.hulane-opencode.bak.1733740000000', timestamp: 1733740000000, sha256: 'd'.repeat(64) },
+    { file: 'opencode.json.hulane-opencode.bak.1733730000000', timestamp: 1733730000000, sha256: 'e'.repeat(64) },
+  ],
+  currentSha256: 'c'.repeat(64),
+};
+
+const draftJson = JSON.stringify({ model: 'new-model' });
+
+async function mockDiscovery(page: Page): Promise<void> {
   await page.route('**/api/projects', route => route.fulfill({
     status: 200, contentType: 'application/json', body: JSON.stringify({ projects: [project] }),
   }));
   await page.route('**/api/projects/*/configuration/artifacts', route => route.fulfill({
     status: 200, contentType: 'application/json', body: JSON.stringify({ scan }),
   }));
+}
+
+test('settings shows the discovery panel with protection hints and the guarded CP2 write controls', async ({ page }) => {
+  await mockDiscovery(page);
+  await page.route('**/api/projects/*/configuration/draft', route => route.fulfill({
+    status: 404, contentType: 'application/json', body: JSON.stringify({ error: 'no draft', reason: 'no_draft' }),
+  }));
+  await page.route('**/api/projects/*/configuration/backups', route => route.fulfill({
+    status: 200, contentType: 'application/json', body: JSON.stringify(backups),
+  }));
 
   await page.goto('/settings');
-  await expect(page.getByText('配置管理（只读发现）')).toBeVisible();
-  await expect(page.getByText('本面板只读，不提供任何写入控件')).toBeVisible();
+  await expect(page.getByText('配置管理', { exact: true }).first()).toBeVisible();
   await expect(page.getByText('Agents（2）')).toBeVisible();
-  await expect(page.getByText('Commands（1）')).toBeVisible();
-  await expect(page.getByText('Skills（1）')).toBeVisible();
   await expect(page.getByText('hulane-coder').first()).toBeVisible();
 
-  // The markers: protected baseline, remote source, high-risk shell allow.
-  await expect(page.getByText('受保护 · 基线一致')).toBeVisible();
-  await expect(page.getByText('remote 远端').first()).toBeVisible();
-  await expect(page.getByText('高危', { exact: true }).first()).toBeVisible();
-  await expect(page.getByText('cfg.mcp.remote_entry')).toBeVisible();
-  await expect(page.getByText('MCP 连接状态（2，配置派生，非在线探测）')).toBeVisible();
-  await expect(page.getByText('全局来源')).toBeVisible();
+  // C1: the skipped entry is named, not silently dropped.
+  await expect(page.getByText('draft scratch.md').first()).toBeVisible();
+  // C2: the no-override hint is visible in every protection state the page renders.
+  await expect(page.getByText('受保护条目不得经普通 UI 覆盖').first()).toBeVisible();
+  await expect(page.getByText(
+    '受保护策略基线完整：hulane-control_* 最终 deny 与 shell-ask 齐备，无削弱规则。受保护策略不得经普通 UI 覆盖。')).toBeVisible();
+  await expect(page.getByLabel(/受保护 · 基线一致/)).toBeVisible();
 
   // A hidden credential in the mock payload must never reach the DOM.
   await expect(page.getByText(SECRET)).toHaveCount(0);
 
-  // The zero-write contract: the only action the panel offers is re-reading.
-  await expect(page.getByRole('button', { name: '重新扫描（只读）' })).toBeVisible();
-  for (const forbidden of ['保存配置', '启停', '删除', '恢复配置']) {
-    await expect(page.getByRole('button', { name: forbidden })).toHaveCount(0);
+  // CP2 is delivered: the guarded draft/save controls exist; CP3 (start/stop) stays absent.
+  const panel = page.locator('.config-management-panel');
+  await expect(panel.getByText('配置草稿与受控保存（WB-026 CP2）')).toBeVisible();
+  for (const name of ['创建配置草稿', '读取配置差异', '受控保存到磁盘', '丢弃配置草稿', '读取备份列表']) {
+    await expect(panel.getByRole('button', { name })).toBeVisible();
   }
+  await expect(page.getByRole('button', { name: '启停' })).toHaveCount(0);
 
-  await page.getByRole('button', { name: '重新扫描（只读）' }).click();
-  await expect(page.getByText('配置管理（只读发现）')).toBeVisible();
+  // The save button starts disabled: the diff must be presented before a save is even offered.
+  await expect(panel.getByRole('button', { name: '受控保存到磁盘' })).toBeDisabled();
+
+  // The backup list renders timestamp, bare file name and content hash.
+  await panel.getByRole('button', { name: '读取备份列表' }).click();
+  await expect(panel.getByText('opencode.json.hulane-opencode.bak.1733740000000')).toBeVisible();
+  await expect(panel.getByText(`${'d'.repeat(12)}…`)).toBeVisible();
+});
+
+test('the draft flow runs create, diff presentation and a refused save with its fixed reason', async ({ page }) => {
+  await mockDiscovery(page);
+  let revision = 0;
+  await page.route('**/api/projects/*/configuration/draft', async (route) => {
+    if (route.request().method() === 'POST') {
+      revision = 1;
+      return route.fulfill({ status: 201, contentType: 'application/json',
+        body: JSON.stringify({ draft: draft(1, JSON.parse(draftJson)) }) });
+    }
+    if (route.request().method() === 'GET') {
+      return route.fulfill({ status: revision === 0 ? 404 : 200, contentType: 'application/json',
+        body: JSON.stringify(revision === 0 ? { error: 'no draft', reason: 'no_draft' }
+          : { draft: draft(revision, JSON.parse(draftJson)) }) });
+    }
+    return route.fulfill({ status: 405, contentType: 'application/json', body: '{}' });
+  });
+  await page.route('**/api/projects/*/configuration/diff', route => route.fulfill({
+    status: 200, contentType: 'application/json', body: JSON.stringify({ diff: cleanDiff }),
+  }));
+  // The save engine refuses: the fixed reason must be presented, and the page must not break.
+  await page.route('**/api/projects/*/configuration/save', route => route.fulfill({
+    status: 400, contentType: 'application/json',
+    body: JSON.stringify({ error: 'The hulane-control_* final deny rule must not be deleted',
+      reason: 'protected_deny_deleted' }),
+  }));
+
+  await page.goto('/settings');
+  const panel = page.locator('.config-management-panel');
+  await expect(panel.getByText('无草稿', { exact: true })).toBeVisible();
+
+  await page.getByLabel('配置草稿内容').fill(draftJson);
+  await panel.getByRole('button', { name: '创建配置草稿' }).click();
+  await expect(panel.getByText('草稿已创建；保存前请先读取差异')).toBeVisible();
+  await expect(panel.getByText('草稿（未改动）', { exact: true })).toBeVisible();
+
+  // A local edit flips the state to dirty.
+  await page.getByLabel('配置草稿内容').fill(JSON.stringify({ model: 'edited-model' }));
+  await expect(panel.getByText('草稿（本地改动）', { exact: true })).toBeVisible();
+
+  // The diff is presented path by path before a save is possible.
+  await panel.getByRole('button', { name: '读取配置差异' }).click();
+  await expect(panel.getByText('/model')).toBeVisible();
+  await expect(panel.getByText('old-model')).toBeVisible();
+  await expect(panel.getByText('new-model')).toBeVisible();
+  const save = panel.getByRole('button', { name: '受控保存到磁盘' });
+  await expect(save).toBeEnabled();
+
+  await save.click();
+  await expect(panel.getByText('操作被拒绝（固定原因）')).toBeVisible();
+  await expect(panel.getByText('保护键拒绝：不得删除 hulane-control_* 最终 deny 规则')).toBeVisible();
+  // The refusal leaves the page intact and the draft session usable.
+  await expect(panel.getByText('已被拒绝', { exact: true })).toBeVisible();
+  await expect(page.getByText('配置管理', { exact: true }).first()).toBeVisible();
+});
+
+test('the restore flow presents a conflict refusal with its fixed reason and keeps the page intact', async ({ page }) => {
+  await mockDiscovery(page);
+  await page.route('**/api/projects/*/configuration/draft', route => route.fulfill({
+    status: 404, contentType: 'application/json', body: JSON.stringify({ error: 'no draft', reason: 'no_draft' }),
+  }));
+  await page.route('**/api/projects/*/configuration/backups', route => route.fulfill({
+    status: 200, contentType: 'application/json', body: JSON.stringify(backups),
+  }));
+  await page.route('**/api/projects/*/configuration/restore', route => route.fulfill({
+    status: 409, contentType: 'application/json',
+    body: JSON.stringify({ error: 'The configuration file changed since it was read', reason: 'baseline_conflict' }),
+  }));
+
+  await page.goto('/settings');
+  const panel = page.locator('.config-management-panel');
+  await panel.getByRole('button', { name: '读取备份列表' }).click();
+  await expect(panel.getByText('opencode.json.hulane-opencode.bak.1733740000000')).toBeVisible();
+  await panel.getByRole('button', { name: /恢复备份/ }).first().click();
+  await expect(panel.getByText('配置文件在基线之后被外部修改；请重新读取差异后再操作')).toBeVisible();
+  await expect(page.getByText('配置管理', { exact: true }).first()).toBeVisible();
+  await expect(panel.getByText('配置草稿与受控保存（WB-026 CP2）')).toBeVisible();
 });
 
 test('a failing scan is an error state, not a broken page', async ({ page }) => {
@@ -147,6 +266,13 @@ test('a failing scan is an error state, not a broken page', async ({ page }) => 
     status: 200, contentType: 'application/json', body: JSON.stringify({ projects: [project] }),
   }));
   await page.route('**/api/projects/*/configuration/artifacts', route => route.fulfill({
+    status: 409, contentType: 'application/json',
+    body: JSON.stringify({ error: 'Registered repository is unavailable', reason: 'repository_unavailable' }),
+  }));
+  await page.route('**/api/projects/*/configuration/draft', route => route.fulfill({
+    status: 404, contentType: 'application/json', body: JSON.stringify({ error: 'no draft', reason: 'no_draft' }),
+  }));
+  await page.route('**/api/projects/*/configuration/backups', route => route.fulfill({
     status: 409, contentType: 'application/json',
     body: JSON.stringify({ error: 'Registered repository is unavailable', reason: 'repository_unavailable' }),
   }));

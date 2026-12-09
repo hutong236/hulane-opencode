@@ -1,0 +1,550 @@
+import { createHash } from 'node:crypto';
+import { copyFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { FastifyInstance, FastifyReply } from 'fastify';
+import type { WorkbenchDatabase } from '@hulane/workbench-database';
+
+/**
+ * WB-026 CP2: the in-process configuration draft engine and its controlled write surface for one
+ * registered project — at most one draft per project, a content-hash CAS against the disk file, a
+ * path-by-path diff preview, a controlled save that refuses any protected-key change with a fixed
+ * reason, and a timestamped backup list with a guarded restore. The red lines this module enforces:
+ * drafts never write anything (the baseline is always the disk file itself), every write to
+ * `opencode.json` passes format validation, the baseline conflict check and the protected-key
+ * refusal matrix, and every overwrite first copies the existing file to
+ * `<file>.hulane-opencode.bak.<timestamp>` (the `bin/install.mjs` layout). Drafts live in this
+ * process only: an API restart discards them, and every draft answer says so. The protected-key
+ * predicate is re-implemented here from the WB-011 semantics (hulane-diagnostics.ts:166-181) —
+ * that module stays untouched. Routes take no path from any request: the target file is only ever
+ * a registered project's `opencode.json`.
+ */
+
+type JsonObject = Record<string, unknown>;
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SHA256 = /^[0-9a-f]{64}$/;
+/** The installer's backup layout: `<file>.hulane-opencode.bak.<Date.now()>`, beside the file. */
+const BACKUP_PATTERN = /^opencode\.json\.hulane-opencode\.bak\.(\d{1,15})$/;
+/** The protected MCP entry the installer owns; the draft engine refuses every change to it. */
+const PROTECTED_MCP = 'hulane-control';
+/** The final deny rule the installer appends; its presence, lastness and un-weakened state are protected. */
+const DENY_RULE: JsonObject = { action: 'hulane-control_*', resource: '*', effect: 'deny' };
+const SHELL_ASK_RULE: JsonObject = { action: 'shell', resource: '*', effect: 'ask' };
+
+export interface ConfigDraftRecord {
+  projectId: string;
+  /** The house CAS counter: 1 at creation, +1 per accepted update. A stale revision is refused. */
+  revision: number;
+  content: JsonObject;
+  /** Content hash of the disk file the draft was created against; the save conflict check re-reads it. */
+  baselineSha256: string;
+  createdAt: string;
+  updatedAt: string;
+  /** Drafts are in-process by design; this string is echoed in every answer so the UI can declare it. */
+  persistence: 'in_process_restart_discards';
+}
+
+export interface ConfigDiffChange {
+  op: 'added' | 'updated' | 'removed';
+  /** RFC 6901 JSON Pointer into the configuration object, e.g. `/mcp/servers/weather`. */
+  path: string;
+  before?: unknown;
+  after?: unknown;
+}
+
+export interface ConfigDiff {
+  baselineSha256: string;
+  currentSha256: string;
+  /** True when the disk file changed after the draft baseline: the save will be refused with 409. */
+  conflict: boolean;
+  changes: ConfigDiffChange[];
+  summary: { added: number; updated: number; removed: number };
+  protection: {
+    evaluable: boolean;
+    /** Reasons the save engine would refuse this draft right now, in check order. */
+    refusalReasons: ProtectionReason[];
+  };
+}
+
+export interface ConfigBackupEntry {
+  /** The bare file name beside `opencode.json`; never an absolute path. */
+  file: string;
+  timestamp: number;
+  sha256: string;
+}
+
+/**
+ * The fixed protected-key refusal reasons. Each matrix case has exactly one code; the save and
+ * restore engines return them in this check order and never write on refusal.
+ */
+export type ProtectionReason =
+  | 'protected_mcp_deleted'
+  | 'protected_mcp_disabled'
+  | 'protected_mcp_modified'
+  | 'protected_deny_deleted'
+  | 'protected_deny_added'
+  | 'protected_shell_ask_deleted'
+  | 'protected_shell_ask_added'
+  | 'protected_policy_weakened'
+  | 'protected_policy_modified'
+  | 'protected_deny_not_last';
+
+/** The fixed error text per refusal reason; the reason field is the contract, this is its wording. */
+export const PROTECTION_REJECTION_TEXT: Record<ProtectionReason, string> = {
+  protected_mcp_deleted: 'The protected mcp.servers.hulane-control entry must not be deleted',
+  protected_mcp_disabled: 'The protected mcp.servers.hulane-control entry must not be disabled',
+  protected_mcp_modified: 'The protected mcp.servers.hulane-control entry must not be modified',
+  protected_deny_deleted: 'The hulane-control_* final deny rule must not be deleted',
+  protected_deny_added: 'The protected permission baseline must not be changed; the installer owns the deny rule',
+  protected_deny_not_last: 'The hulane-control_* final deny rule must stay the last permission entry',
+  protected_shell_ask_deleted: 'The shell "ask" baseline rule must not be deleted',
+  protected_shell_ask_added: 'The protected permission baseline must not be changed; the installer owns the shell ask baseline',
+  protected_policy_weakened: 'A generic allow or ask after the final deny weakens the protected policy',
+  protected_policy_modified: 'The weakening state of the protected policy must not be changed',
+};
+
+function isObject(value: unknown): value is JsonObject {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function deepEquals(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (Array.isArray(left) && Array.isArray(right)) {
+    return left.length === right.length && left.every((item, index) => deepEquals(item, right[index]));
+  }
+  if (isObject(left) && isObject(right)) {
+    const leftKeys = Object.keys(left).sort();
+    const rightKeys = Object.keys(right).sort();
+    return leftKeys.length === rightKeys.length &&
+      leftKeys.every((key, index) => key === rightKeys[index] && deepEquals(left[key], right[key]));
+  }
+  return false;
+}
+
+const escapePointerToken = (token: string): string => token.replace(/~/g, '~0').replace(/\//g, '~1');
+
+/**
+ * The path-by-path diff of two configuration values: objects recurse into their keys, arrays into
+ * their indices, and every other difference is one update with both values. Pure — nothing here
+ * touches a file — and deterministic: keys and indices are walked in sorted/index order.
+ */
+export function diffConfigValues(before: unknown, after: unknown, pointer = ''): ConfigDiffChange[] {
+  if (isObject(before) && isObject(after)) {
+    const keys = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort();
+    const changes: ConfigDiffChange[] = [];
+    for (const key of keys) {
+      const child = `${pointer}/${escapePointerToken(key)}`;
+      const inBefore = Object.prototype.hasOwnProperty.call(before, key);
+      const inAfter = Object.prototype.hasOwnProperty.call(after, key);
+      if (!inBefore) changes.push({ op: 'added', path: child, after: after[key] });
+      else if (!inAfter) changes.push({ op: 'removed', path: child, before: before[key] });
+      else changes.push(...diffConfigValues(before[key], after[key], child));
+    }
+    return changes;
+  }
+  if (Array.isArray(before) && Array.isArray(after)) {
+    const changes: ConfigDiffChange[] = [];
+    for (let index = 0; index < Math.max(before.length, after.length); index++) {
+      const child = `${pointer}/${index}`;
+      if (index >= before.length) changes.push({ op: 'added', path: child, after: after[index] });
+      else if (index >= after.length) changes.push({ op: 'removed', path: child, before: before[index] });
+      else changes.push(...diffConfigValues(before[index], after[index], child));
+    }
+    return changes;
+  }
+  return deepEquals(before, after) ? [] : [{ op: 'updated', path: pointer || '/', before, after }];
+}
+
+interface ProtectedPolicyEval {
+  mcpDeny: boolean;
+  denyLast: boolean;
+  weakened: boolean;
+  shellAsk: boolean;
+}
+
+/**
+ * The WB-011 protected-policy predicate (hulane-diagnostics.ts:166-181), re-implemented on an
+ * arbitrary configuration object so the WB-011 module itself stays untouched: deny existence,
+ * deny-last among matching rules, the weakened flag and the shell-ask baseline.
+ */
+export function evaluateProtectedPolicy(config: JsonObject): ProtectedPolicyEval {
+  const rules = Array.isArray(config.permissions) ? config.permissions.filter(isObject) : [];
+  const shellAsk = rules.some((rule) =>
+    rule.action === 'shell' && rule.resource === '*' && rule.effect === 'ask');
+  const mcpDeny = rules.some((rule) =>
+    rule.action === 'hulane-control_*' && rule.resource === '*' && rule.effect === 'deny');
+  const matchingRules = rules.filter((rule) =>
+    rule.resource === '*' && typeof rule.action === 'string' &&
+    (rule.action === '*' || rule.action.startsWith('hulane-control')));
+  const lastMatching = matchingRules[matchingRules.length - 1];
+  const denyLast = lastMatching !== undefined && lastMatching.effect === 'deny';
+  const weakened = mcpDeny && lastMatching !== undefined && lastMatching.effect !== 'deny';
+  return { mcpDeny, denyLast, weakened, shellAsk };
+}
+
+interface ProtectedEntryState {
+  present: boolean;
+  disabled: boolean;
+  value: unknown;
+}
+
+const protectedEntryState = (config: JsonObject): ProtectedEntryState => {
+  const servers = isObject(config.mcp) && isObject((config.mcp as JsonObject).servers)
+    ? (config.mcp as JsonObject).servers as JsonObject : {};
+  const present = Object.prototype.hasOwnProperty.call(servers, PROTECTED_MCP);
+  const value = servers[PROTECTED_MCP];
+  return { present, value, disabled: isObject(value) && value.disabled === true };
+};
+
+/** The deny rule is "last" when it is the final element of the permissions array itself. */
+const denyIsLastEntry = (config: JsonObject): boolean => {
+  if (!Array.isArray(config.permissions)) return false;
+  const entries = config.permissions as unknown[];
+  const last = entries[entries.length - 1];
+  return entries.length > 0 && isObject(last) && deepEquals(last, DENY_RULE);
+};
+
+/**
+ * The protected-key refusal matrix: every change a draft makes to a protected key, in check order,
+ * each with its fixed reason and whether the change weakens the protection. The save engine refuses
+ * every finding; the restore engine refuses only the weakening ones (restoring more protection is
+ * recovery, and its approved scenario scopes the refusal to weakening differences).
+ */
+export function protectedKeyFindings(disk: JsonObject, draft: JsonObject): Array<{
+  reason: ProtectionReason; weakening: boolean;
+}> {
+  const findings: Array<{ reason: ProtectionReason; weakening: boolean }> = [];
+  const diskEntry = protectedEntryState(disk);
+  const draftEntry = protectedEntryState(draft);
+  if (diskEntry.present && !draftEntry.present) {
+    findings.push({ reason: 'protected_mcp_deleted', weakening: true });
+  } else if (draftEntry.present && diskEntry.present) {
+    if (draftEntry.disabled && !diskEntry.disabled) {
+      findings.push({ reason: 'protected_mcp_disabled', weakening: true });
+    } else if (!deepEquals(diskEntry.value, draftEntry.value)) {
+      findings.push({ reason: 'protected_mcp_modified', weakening: true });
+    }
+  } else if (draftEntry.present && !diskEntry.present) {
+    findings.push({ reason: 'protected_mcp_modified', weakening: false });
+  }
+  const diskPolicy = evaluateProtectedPolicy(disk);
+  const draftPolicy = evaluateProtectedPolicy(draft);
+  if (diskPolicy.mcpDeny && !draftPolicy.mcpDeny) {
+    findings.push({ reason: 'protected_deny_deleted', weakening: true });
+  } else if (!diskPolicy.mcpDeny && draftPolicy.mcpDeny) {
+    findings.push({ reason: 'protected_deny_added', weakening: false });
+  }
+  if (diskPolicy.shellAsk && !draftPolicy.shellAsk) {
+    findings.push({ reason: 'protected_shell_ask_deleted', weakening: true });
+  } else if (!diskPolicy.shellAsk && draftPolicy.shellAsk) {
+    findings.push({ reason: 'protected_shell_ask_added', weakening: false });
+  }
+  if (draftPolicy.weakened && !diskPolicy.weakened) {
+    findings.push({ reason: 'protected_policy_weakened', weakening: true });
+  } else if (diskPolicy.weakened && !draftPolicy.weakened) {
+    findings.push({ reason: 'protected_policy_modified', weakening: false });
+  }
+  const diskDenyLast = denyIsLastEntry(disk);
+  const draftDenyLast = denyIsLastEntry(draft);
+  if (diskDenyLast && !draftDenyLast) {
+    findings.push({ reason: 'protected_deny_not_last', weakening: true });
+  } else if (!diskDenyLast && draftDenyLast) {
+    findings.push({ reason: 'protected_deny_not_last', weakening: false });
+  }
+  return findings;
+}
+
+/** The save-engine policy: any protected-key change is refused. */
+export const saveRefusalReasons = (disk: JsonObject, draft: JsonObject): ProtectionReason[] =>
+  protectedKeyFindings(disk, draft).map(finding => finding.reason);
+
+/** The restore-engine policy: only weakening differences are refused; strengthening is recovery. */
+export const restoreRefusalReasons = (disk: JsonObject, backup: JsonObject): ProtectionReason[] =>
+  protectedKeyFindings(disk, backup).filter(finding => finding.weakening).map(finding => finding.reason);
+
+/* ------------------------------ The draft engine ---------------------------- */
+
+interface DiskConfigRead {
+  state: 'absent' | 'parsed' | 'malformed' | 'not_object' | 'unreadable';
+  text: string | null;
+  value: JsonObject;
+}
+
+/** Read `opencode.json` only, exactly the states the CP1 scan reports; JSONC is never guessed at. */
+function readDiskConfig(repoRoot: string): DiskConfigRead {
+  const jsonPath = join(repoRoot, 'opencode.json');
+  if (!existsSync(jsonPath)) return { state: 'absent', text: null, value: {} };
+  let text: string;
+  try { text = readFileSync(jsonPath, 'utf8'); }
+  catch { return { state: 'unreadable', text: null, value: {} }; }
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); }
+  catch { return { state: 'malformed', text, value: {} }; }
+  if (!isObject(parsed)) return { state: 'not_object', text, value: {} };
+  return { state: 'parsed', text, value: parsed };
+}
+
+/** An absent or unreadable file hashes the empty string: both refuse at the format step anyway. */
+function hashDiskState(disk: DiskConfigRead): string {
+  return createHash('sha256').update(disk.text ?? '').digest('hex');
+}
+
+interface RegisteredProject {
+  id: string;
+  repo_root: string;
+}
+
+/** The registeredProject precedent of the CP1 scan: 400 invalid ID, 404 unknown, 409 unavailable repo. */
+function registeredProject(reply: FastifyReply, database: () => WorkbenchDatabase, id: string): RegisteredProject | null {
+  if (!UUID.test(id)) {
+    reply.code(400).send({ error: 'Invalid project ID' });
+    return null;
+  }
+  const project = database().projects.find(id);
+  if (project === null) {
+    reply.code(404).send({ error: 'Project not found' });
+    return null;
+  }
+  if (!existsSync(project.repo_root)) {
+    reply.code(409).send({ error: 'Registered repository is unavailable', reason: 'repository_unavailable' });
+    return null;
+  }
+  return { id: project.id, repo_root: project.repo_root };
+}
+
+/** The fixed refusal answer: the reason field is the contract, the text never echoes a local path. */
+const refuse = (reply: FastifyReply, status: 400 | 404 | 409, error: string, reason: string): FastifyReply =>
+  reply.code(status).send({ error, reason });
+
+const draftOf = (record: ConfigDraftRecord): ConfigDraftRecord => ({ ...record, content: { ...record.content } });
+
+/**
+ * Register the WB-026 CP2 routes. Every write to the disk goes through the same guard sequence:
+ * baseline conflict, then format validation, then the protected-key matrix, then backup, then write.
+ * The draft store is a plain in-process map — one draft per project, discarded on restart, declared
+ * as such everywhere.
+ */
+export function registerConfigDraftRoutes(app: FastifyInstance, database: () => WorkbenchDatabase): void {
+  const drafts = new Map<string, ConfigDraftRecord>();
+
+  app.get<{ Params: { id: string } }>('/api/projects/:id/configuration/draft', async (request, reply) => {
+    const project = registeredProject(reply, database, request.params.id);
+    if (project === null) return reply;
+    const record = drafts.get(project.id);
+    if (record === undefined) {
+      return refuse(reply, 404, 'No configuration draft exists for this project', 'no_draft');
+    }
+    return { draft: draftOf(record) };
+  });
+
+  app.post<{ Params: { id: string }; Body: { content?: unknown } }>('/api/projects/:id/configuration/draft',
+    async (request, reply) => {
+      const project = registeredProject(reply, database, request.params.id);
+      if (project === null) return reply;
+      if (!isObject(request.body?.content)) {
+        return refuse(reply, 400, 'Draft content must be a JSON object', 'format_invalid_content');
+      }
+      if (drafts.has(project.id)) {
+        return refuse(reply, 409, 'A configuration draft already exists for this project', 'draft_exists');
+      }
+      const disk = readDiskConfig(project.repo_root);
+      const now = new Date().toISOString();
+      const record: ConfigDraftRecord = {
+        projectId: project.id,
+        revision: 1,
+        content: request.body.content,
+        baselineSha256: hashDiskState(disk),
+        createdAt: now,
+        updatedAt: now,
+        persistence: 'in_process_restart_discards',
+      };
+      drafts.set(project.id, record);
+      return reply.code(201).send({ draft: draftOf(record) });
+    });
+
+  app.put<{ Params: { id: string }; Body: { content?: unknown; expectedRevision?: unknown } }>(
+    '/api/projects/:id/configuration/draft', async (request, reply) => {
+      const project = registeredProject(reply, database, request.params.id);
+      if (project === null) return reply;
+      const record = drafts.get(project.id);
+      if (record === undefined) {
+        return refuse(reply, 404, 'No configuration draft exists for this project', 'no_draft');
+      }
+      const body = request.body;
+      if (!isObject(body?.content) || !Number.isSafeInteger(body.expectedRevision) ||
+          (body.expectedRevision as number) < 1) {
+        return refuse(reply, 400, 'Draft update requires JSON object content and the expected revision',
+          'format_invalid_content');
+      }
+      if ((body.expectedRevision as number) !== record.revision) {
+        return refuse(reply, 409, 'The draft changed since it was loaded', 'draft_revision_conflict');
+      }
+      record.content = body.content;
+      record.revision += 1;
+      record.updatedAt = new Date().toISOString();
+      return { draft: draftOf(record) };
+    });
+
+  app.delete<{ Params: { id: string } }>('/api/projects/:id/configuration/draft', async (request, reply) => {
+    const project = registeredProject(reply, database, request.params.id);
+    if (project === null) return reply;
+    if (!drafts.delete(project.id)) {
+      return refuse(reply, 404, 'No configuration draft exists for this project', 'no_draft');
+    }
+    return reply.code(204).send();
+  });
+
+  app.get<{ Params: { id: string } }>('/api/projects/:id/configuration/diff', async (request, reply) => {
+    const project = registeredProject(reply, database, request.params.id);
+    if (project === null) return reply;
+    const record = drafts.get(project.id);
+    if (record === undefined) {
+      return refuse(reply, 404, 'No configuration draft exists for this project', 'no_draft');
+    }
+    const disk = readDiskConfig(project.repo_root);
+    const currentSha256 = hashDiskState(disk);
+    const changes = diffConfigValues(disk.value, record.content);
+    const evaluable = disk.state === 'parsed' || disk.state === 'absent';
+    return {
+      diff: {
+        baselineSha256: record.baselineSha256,
+        currentSha256,
+        conflict: currentSha256 !== record.baselineSha256,
+        changes,
+        summary: {
+          added: changes.filter(change => change.op === 'added').length,
+          updated: changes.filter(change => change.op === 'updated').length,
+          removed: changes.filter(change => change.op === 'removed').length,
+        },
+        protection: {
+          evaluable,
+          refusalReasons: evaluable ? saveRefusalReasons(disk.value, record.content) : [],
+        },
+      },
+    };
+  });
+
+  app.post<{ Params: { id: string } }>('/api/projects/:id/configuration/save', async (request, reply) => {
+    const project = registeredProject(reply, database, request.params.id);
+    if (project === null) return reply;
+    const record = drafts.get(project.id);
+    if (record === undefined) {
+      return refuse(reply, 404, 'No configuration draft exists for this project', 'no_draft');
+    }
+    const disk = readDiskConfig(project.repo_root);
+    // 1. Baseline conflict: the disk file changed after the draft baseline — never overwrite that.
+    if (hashDiskState(disk) !== record.baselineSha256) {
+      return refuse(reply, 409, 'The configuration file changed since the draft baseline', 'baseline_conflict');
+    }
+    // 2. Format guards: JSONC co-existence and an existing file that is not a JSON object.
+    if (existsSync(join(project.repo_root, 'opencode.jsonc'))) {
+      return refuse(reply, 400,
+        'opencode.jsonc exists; the workbench only writes opencode.json and refuses ambiguous layouts',
+        'format_jsonc_conflict');
+    }
+    if (disk.state === 'malformed' || disk.state === 'not_object' || disk.state === 'unreadable') {
+      return refuse(reply, 400, 'The existing opencode.json is not a readable JSON object', 'format_invalid_existing');
+    }
+    // 3. The protected-key matrix: any protected change refuses with its fixed reason, zero writes.
+    const [reason] = saveRefusalReasons(disk.value, record.content);
+    if (reason !== undefined) {
+      return refuse(reply, 400, PROTECTION_REJECTION_TEXT[reason], reason);
+    }
+    // 4. Backup before write (the installer layout), then write the draft as the installer would.
+    const jsonPath = join(project.repo_root, 'opencode.json');
+    let backupName: string | null = null;
+    if (disk.state === 'parsed') {
+      backupName = `opencode.json.hulane-opencode.bak.${Date.now()}`;
+      copyFileSync(jsonPath, join(project.repo_root, backupName));
+    }
+    const written = `${JSON.stringify(record.content, null, 2)}\n`;
+    writeFileSync(jsonPath, written, { mode: 0o600 });
+    const contentSha256 = createHash('sha256').update(written).digest('hex');
+    // 5. The draft served its purpose: saving ends it, and the answer says so.
+    drafts.delete(project.id);
+    return { saved: true, contentSha256, backupFile: backupName, draftDiscarded: true };
+  });
+
+  app.get<{ Params: { id: string } }>('/api/projects/:id/configuration/backups', async (request, reply) => {
+    const project = registeredProject(reply, database, request.params.id);
+    if (project === null) return reply;
+    const backups: ConfigBackupEntry[] = [];
+    let names: string[];
+    try { names = readdirSync(project.repo_root); }
+    catch {
+      return reply.code(409).send({ error: 'Registered repository cannot be read', reason: 'repository_unavailable' });
+    }
+    for (const name of names) {
+      const match = BACKUP_PATTERN.exec(name);
+      if (match === null) continue;
+      try {
+        backups.push({
+          file: name, timestamp: Number(match[1]),
+          sha256: createHash('sha256').update(readFileSync(join(project.repo_root, name))).digest('hex'),
+        });
+      } catch { /* a backup that vanished between listing and reading is skipped */ }
+    }
+    backups.sort((left, right) => right.timestamp - left.timestamp);
+    return { backups, currentSha256: hashDiskState(readDiskConfig(project.repo_root)) };
+  });
+
+  app.post<{ Params: { id: string }; Body: { timestamp?: unknown; expectedContentSha256?: unknown } }>(
+    '/api/projects/:id/configuration/restore', async (request, reply) => {
+      const project = registeredProject(reply, database, request.params.id);
+      if (project === null) return reply;
+      const body = request.body;
+      if (!Number.isSafeInteger(body?.timestamp) || (body.timestamp as number) < 0 ||
+          typeof body.expectedContentSha256 !== 'string' || !SHA256.test(body.expectedContentSha256)) {
+        return refuse(reply, 400, 'Restore requires a backup timestamp and the content hash the caller saw',
+          'format_invalid_request');
+      }
+      const backupName = `opencode.json.hulane-opencode.bak.${body.timestamp}`;
+      const backupPath = join(project.repo_root, backupName);
+      if (!existsSync(backupPath)) {
+        return refuse(reply, 404, 'No configuration backup exists for this timestamp', 'backup_not_found');
+      }
+      let backupText: string;
+      try { backupText = readFileSync(backupPath, 'utf8'); }
+      catch {
+        return refuse(reply, 400, 'The backup content is not readable', 'format_invalid_backup');
+      }
+      let backupValue: unknown;
+      try { backupValue = JSON.parse(backupText); }
+      catch {
+        return refuse(reply, 400, 'The backup content is not a valid JSON object', 'format_invalid_backup');
+      }
+      if (!isObject(backupValue)) {
+        return refuse(reply, 400, 'The backup content is not a valid JSON object', 'format_invalid_backup');
+      }
+      const disk = readDiskConfig(project.repo_root);
+      // The same guards as the save, against the hash the caller saw when listing the backups.
+      if (hashDiskState(disk) !== body.expectedContentSha256) {
+        return refuse(reply, 409, 'The configuration file changed since it was read', 'baseline_conflict');
+      }
+      if (existsSync(join(project.repo_root, 'opencode.jsonc'))) {
+        return refuse(reply, 400,
+          'opencode.jsonc exists; the workbench only writes opencode.json and refuses ambiguous layouts',
+          'format_jsonc_conflict');
+      }
+      if (disk.state === 'malformed' || disk.state === 'not_object' || disk.state === 'unreadable') {
+        return refuse(reply, 400, 'The existing opencode.json is not a readable JSON object', 'format_invalid_existing');
+      }
+      const [reason] = restoreRefusalReasons(disk.value, backupValue);
+      if (reason !== undefined) {
+        return refuse(reply, 400, PROTECTION_REJECTION_TEXT[reason], reason);
+      }
+      // Backup the current file before the restore overwrites it, then write the backup verbatim so
+      // the restored bytes hash exactly like the chosen backup's listed hash.
+      let preRestoreBackup: string | null = null;
+      if (disk.state !== 'absent') {
+        preRestoreBackup = `opencode.json.hulane-opencode.bak.${Date.now()}`;
+        copyFileSync(join(project.repo_root, 'opencode.json'), join(project.repo_root, preRestoreBackup));
+      }
+      writeFileSync(join(project.repo_root, 'opencode.json'), backupText, { mode: 0o600 });
+      return {
+        restored: true,
+        contentSha256: createHash('sha256').update(backupText).digest('hex'),
+        backupFile: preRestoreBackup,
+      };
+    });
+}

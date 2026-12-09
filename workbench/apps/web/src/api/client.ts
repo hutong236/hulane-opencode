@@ -4,7 +4,7 @@ export interface ApiHealth {
 }
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status = 0) {
+  constructor(message: string, readonly status = 0, readonly reason?: string) {
     super(message);
     this.name = 'ApiError';
   }
@@ -4234,10 +4234,16 @@ export interface ConfigScanArtifactEntry {
   permissions: ConfigScanPermissionRule[];
   highRisk: boolean;
 }
+export interface ConfigScanSkippedEntry {
+  name: string;
+  reason: 'subdirectory' | 'not_markdown' | 'invalid_name';
+}
 export interface ConfigScanInventory {
   type: 'agents' | 'commands' | 'skills';
   state: 'absent' | 'listed' | 'unreadable';
   entries: ConfigScanArtifactEntry[];
+  /** C1 (REQ-34): the entries the scan filtered out, named with their skip reason. */
+  skipped: ConfigScanSkippedEntry[];
 }
 export interface ConfigScanMcpCommand {
   present: boolean;
@@ -4369,17 +4375,30 @@ function decodeScanInventory(value: unknown): ConfigScanInventory {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid scan inventory');
   const row = value as Record<string, unknown>;
   if (row.type !== 'agents' && row.type !== 'commands' && row.type !== 'skills' ||
-      !['absent', 'listed', 'unreadable'].includes(row.state as string) || !Array.isArray(row.entries)) {
+      !['absent', 'listed', 'unreadable'].includes(row.state as string) || !Array.isArray(row.entries) ||
+      !Array.isArray(row.skipped)) {
     throw new Error('Invalid scan inventory');
   }
   const entries = row.entries.map(entry => decodeScanEntry(entry, ARTIFACT_KIND_OF[row.type as ConfigScanInventory['type']]));
-  if ((row.state === 'absent' || row.state === 'unreadable') && entries.length > 0) {
+  if ((row.state === 'absent' || row.state === 'unreadable') && (entries.length > 0 || row.skipped.length > 0)) {
     throw new Error('Invalid scan inventory');
   }
+  const skipped = (row.skipped as unknown[]).map((item): ConfigScanSkippedEntry => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('Invalid scan inventory');
+    const entry = item as Record<string, unknown>;
+    // A skipped name is a raw file name (spaces and dots allowed), only ever displayed, never a path:
+    // no separators and no relative traversal may pass.
+    if (typeof entry.name !== 'string' || entry.name.length === 0 || entry.name.length > 255 ||
+        /[\\/]/.test(entry.name) || entry.name === '.' || entry.name === '..' ||
+        !['subdirectory', 'not_markdown', 'invalid_name'].includes(entry.reason as string)) {
+      throw new Error('Invalid scan inventory');
+    }
+    return { name: entry.name, reason: entry.reason as ConfigScanSkippedEntry['reason'] };
+  });
   return {
     type: row.type as ConfigScanInventory['type'],
     state: row.state as ConfigScanInventory['state'],
-    entries,
+    entries, skipped,
   };
 }
 
@@ -4656,4 +4675,342 @@ export function getConfigScan(projectId: string, signal?: AbortSignal): Promise<
     }
     return decodeConfigScan((value as { scan: unknown }).scan);
   }, signal);
+}
+
+/* ------------ WB-026 CP2 configuration draft / diff / controlled save / backups ------------ */
+
+/**
+ * The fixed refusal reasons of the CP2 routes. The API maps each refusal matrix case to exactly one
+ * code; the page renders the Chinese wording below. Codes are the contract, never displayed raw.
+ */
+export type ConfigDraftRefusalReason =
+  | 'no_draft' | 'draft_exists' | 'draft_revision_conflict' | 'baseline_conflict'
+  | 'format_invalid_content' | 'format_invalid_request' | 'format_jsonc_conflict'
+  | 'format_invalid_existing' | 'format_invalid_backup' | 'backup_not_found'
+  | 'repository_unavailable'
+  | 'protected_mcp_deleted' | 'protected_mcp_disabled' | 'protected_mcp_modified'
+  | 'protected_deny_deleted' | 'protected_deny_added' | 'protected_shell_ask_deleted'
+  | 'protected_shell_ask_added' | 'protected_policy_weakened' | 'protected_policy_modified'
+  | 'protected_deny_not_last';
+
+export const CONFIG_REFUSAL_MESSAGES: Record<ConfigDraftRefusalReason, string> = {
+  no_draft: '该项目当前没有配置草稿',
+  draft_exists: '该项目已有一份配置草稿；每个项目至多一份',
+  draft_revision_conflict: '草稿已被其他操作修改，请刷新草稿后重试',
+  baseline_conflict: '配置文件在基线之后被外部修改；请重新读取差异后再操作',
+  format_invalid_content: '草稿内容必须是严格的 JSON 对象',
+  format_invalid_request: '请求缺少必要字段',
+  format_jsonc_conflict: '存在 opencode.jsonc；工作台只写 opencode.json，拒绝含混布局',
+  format_invalid_existing: '现有 opencode.json 不是可读的 JSON 对象；请先手工修复',
+  format_invalid_backup: '所选备份内容不是可读的 JSON 对象',
+  backup_not_found: '该时间戳的备份不存在',
+  repository_unavailable: '已登记的仓库不可用',
+  protected_mcp_deleted: '保护键拒绝：不得删除 mcp.servers.hulane-control 条目',
+  protected_mcp_disabled: '保护键拒绝：不得停用 mcp.servers.hulane-control 条目',
+  protected_mcp_modified: '保护键拒绝：不得改动 mcp.servers.hulane-control 条目本体',
+  protected_deny_deleted: '保护键拒绝：不得删除 hulane-control_* 最终 deny 规则',
+  protected_deny_added: '保护键拒绝：deny 规则由安装器维护，不得经配置界面增删',
+  protected_deny_not_last: '保护键拒绝：hulane-control_* 最终 deny 必须保持在末位',
+  protected_shell_ask_deleted: '保护键拒绝：不得删除 shell "ask" 基线规则',
+  protected_shell_ask_added: '保护键拒绝：shell ask 基线由安装器维护，不得经配置界面增删',
+  protected_policy_weakened: '保护键拒绝：在最终 deny 之后追加通用 allow/ask 会削弱受保护策略',
+  protected_policy_modified: '保护键拒绝：受保护策略的削弱状态不得经配置界面改动',
+};
+
+const CONFIG_REFUSAL_REASONS = new Set(Object.keys(CONFIG_REFUSAL_MESSAGES));
+
+/** The in-process configuration draft, exactly what the API stores and echoes. */
+export interface ConfigDraftView {
+  projectId: string;
+  revision: number;
+  content: Record<string, unknown>;
+  baselineSha256: string;
+  createdAt: string;
+  updatedAt: string;
+  persistence: 'in_process_restart_discards';
+}
+
+export interface ConfigDiffChangeView {
+  op: 'added' | 'updated' | 'removed';
+  path: string;
+  before?: unknown;
+  after?: unknown;
+}
+
+export interface ConfigDiffView {
+  baselineSha256: string;
+  currentSha256: string;
+  conflict: boolean;
+  changes: ConfigDiffChangeView[];
+  summary: { added: number; updated: number; removed: number };
+  protection: { evaluable: boolean; refusalReasons: string[] };
+}
+
+export interface ConfigBackupEntryView {
+  file: string;
+  timestamp: number;
+  sha256: string;
+}
+
+export interface ConfigBackupListView {
+  backups: ConfigBackupEntryView[];
+  currentSha256: string;
+}
+
+export interface ConfigSaveResult {
+  saved: true;
+  contentSha256: string;
+  backupFile: string | null;
+  draftDiscarded: true;
+}
+
+export interface ConfigRestoreResult {
+  restored: true;
+  contentSha256: string;
+  backupFile: string | null;
+}
+
+const CONFIG_BACKUP_FILE = /^opencode\.json\.hulane-opencode\.bak\.(\d{1,15})$/;
+
+function decodeConfigDraft(value: unknown): ConfigDraftView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid draft');
+  const row = value as Record<string, unknown>;
+  const content = row.content;
+  if (!content || typeof content !== 'object' || Array.isArray(content)) throw new Error('Invalid draft');
+  if (typeof row.projectId !== 'string' || !UUID.test(row.projectId) ||
+      !Number.isSafeInteger(row.revision) || (row.revision as number) < 1 ||
+      typeof row.baselineSha256 !== 'string' || !SHA256.test(row.baselineSha256) ||
+      typeof row.createdAt !== 'string' || !row.createdAt.trim() ||
+      typeof row.updatedAt !== 'string' || !row.updatedAt.trim() ||
+      row.persistence !== 'in_process_restart_discards') {
+    throw new Error('Invalid draft');
+  }
+  return {
+    projectId: row.projectId, revision: row.revision as number,
+    content: content as Record<string, unknown>,
+    baselineSha256: row.baselineSha256, createdAt: row.createdAt, updatedAt: row.updatedAt,
+    persistence: 'in_process_restart_discards',
+  };
+}
+
+const DIFF_OPS_CP2 = new Set(['added', 'updated', 'removed']);
+
+function decodeConfigDiff(value: unknown): ConfigDiffView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid diff');
+  const row = value as Record<string, unknown>;
+  if (typeof row.baselineSha256 !== 'string' || !SHA256.test(row.baselineSha256) ||
+      typeof row.currentSha256 !== 'string' || !SHA256.test(row.currentSha256) ||
+      typeof row.conflict !== 'boolean' || !Array.isArray(row.changes) ||
+      !row.protection || typeof row.protection !== 'object' || Array.isArray(row.protection)) {
+    throw new Error('Invalid diff');
+  }
+  const summary = row.summary as Record<string, unknown> | undefined;
+  if (!summary || !Number.isSafeInteger(summary.added) || !Number.isSafeInteger(summary.updated) ||
+      !Number.isSafeInteger(summary.removed)) {
+    throw new Error('Invalid diff');
+  }
+  const counted = { added: 0, updated: 0, removed: 0 };
+  const changes = (row.changes as unknown[]).map((item): ConfigDiffChangeView => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('Invalid diff');
+    const change = item as Record<string, unknown>;
+    if (typeof change.path !== 'string' || !change.path.startsWith('/') ||
+        !DIFF_OPS_CP2.has(change.op as string)) {
+      throw new Error('Invalid diff');
+    }
+    const has = (key: string): boolean => Object.hasOwn(change, key);
+    if (change.op === 'added' && (!has('after') || has('before'))) throw new Error('Invalid diff');
+    if (change.op === 'removed' && (!has('before') || has('after'))) throw new Error('Invalid diff');
+    if (change.op === 'updated' && (!has('before') || !has('after'))) throw new Error('Invalid diff');
+    counted[change.op as 'added' | 'updated' | 'removed'] += 1;
+    return { op: change.op as ConfigDiffChangeView['op'], path: change.path,
+      ...(has('before') ? { before: change.before } : {}),
+      ...(has('after') ? { after: change.after } : {}) };
+  });
+  if (counted.added !== summary.added || counted.updated !== summary.updated ||
+      counted.removed !== summary.removed) {
+    throw new Error('Invalid diff');
+  }
+  const protection = row.protection as Record<string, unknown>;
+  if (typeof protection.evaluable !== 'boolean' || !Array.isArray(protection.refusalReasons) ||
+      protection.refusalReasons.some(reason => typeof reason !== 'string')) {
+    throw new Error('Invalid diff');
+  }
+  return {
+    baselineSha256: row.baselineSha256, currentSha256: row.currentSha256, conflict: row.conflict,
+    changes, summary: { added: summary.added as number, updated: summary.updated as number,
+      removed: summary.removed as number },
+    protection: { evaluable: protection.evaluable,
+      refusalReasons: protection.refusalReasons as string[] },
+  };
+}
+
+function decodeBackupList(value: unknown): ConfigBackupListView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid backup list');
+  const row = value as Record<string, unknown>;
+  if (!Array.isArray(row.backups) || typeof row.currentSha256 !== 'string' ||
+      !SHA256.test(row.currentSha256)) {
+    throw new Error('Invalid backup list');
+  }
+  const seen = new Set<number>();
+  const backups = (row.backups as unknown[]).map((item): ConfigBackupEntryView => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('Invalid backup list');
+    const entry = item as Record<string, unknown>;
+    if (typeof entry.file !== 'string' || !CONFIG_BACKUP_FILE.test(entry.file) ||
+        typeof entry.sha256 !== 'string' || !SHA256.test(entry.sha256) ||
+        !Number.isSafeInteger(entry.timestamp) || (entry.timestamp as number) <= 0) {
+      throw new Error('Invalid backup list');
+    }
+    if (Number(CONFIG_BACKUP_FILE.exec(entry.file)![1]) !== entry.timestamp || seen.has(entry.timestamp)) {
+      throw new Error('Invalid backup list');
+    }
+    seen.add(entry.timestamp);
+    return { file: entry.file, timestamp: entry.timestamp as number, sha256: entry.sha256 };
+  });
+  for (let index = 1; index < backups.length; index++) {
+    if (backups[index - 1].timestamp <= backups[index].timestamp) throw new Error('Invalid backup list');
+  }
+  return { backups, currentSha256: row.currentSha256 };
+}
+
+function decodeSaveResult(value: unknown): ConfigSaveResult {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid save result');
+  const row = value as Record<string, unknown>;
+  if (row.saved !== true || row.draftDiscarded !== true ||
+      typeof row.contentSha256 !== 'string' || !SHA256.test(row.contentSha256) ||
+      !(row.backupFile === null || (typeof row.backupFile === 'string' &&
+        CONFIG_BACKUP_FILE.test(row.backupFile)))) {
+    throw new Error('Invalid save result');
+  }
+  return { saved: true, contentSha256: row.contentSha256,
+    backupFile: row.backupFile as string | null, draftDiscarded: true };
+}
+
+function decodeRestoreResult(value: unknown): ConfigRestoreResult {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid restore result');
+  const row = value as Record<string, unknown>;
+  if (row.restored !== true || typeof row.contentSha256 !== 'string' || !SHA256.test(row.contentSha256) ||
+      !(row.backupFile === null || (typeof row.backupFile === 'string' &&
+        CONFIG_BACKUP_FILE.test(row.backupFile)))) {
+    throw new Error('Invalid restore result');
+  }
+  return { restored: true, contentSha256: row.contentSha256,
+    backupFile: row.backupFile as string | null };
+}
+
+function configDraftPath(projectId: string, suffix = ''): string {
+  if (!UUID.test(projectId)) throw new ApiError('项目 ID 无效', 400);
+  return `/api/projects/${projectId}/configuration${suffix}`;
+}
+
+/** One write-ish call to the CP2 routes: refusals come back as ApiError with the fixed reason. */
+async function configDraftRequest<T>(
+  path: string, method: 'POST' | 'PUT' | 'DELETE', body: unknown, decode: (value: unknown) => T,
+  signal?: AbortSignal,
+): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method, signal, cache: 'no-store',
+      headers: { Accept: 'application/json', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new ApiError('无法连接本地 API，请确认服务已启动');
+  }
+  if (!response.ok) {
+    let reason = '';
+    try {
+      const payload = (await response.json()) as { reason?: unknown } | null;
+      if (typeof payload?.reason === 'string' && CONFIG_REFUSAL_REASONS.has(payload.reason)) {
+        reason = payload.reason;
+      }
+    } catch { /* the failure is the status */ }
+    if (reason) throw new ApiError(CONFIG_REFUSAL_MESSAGES[reason as ConfigDraftRefusalReason], response.status,
+      reason);
+    throw new ApiError(`API 请求失败：HTTP ${response.status}`, response.status);
+  }
+  if (response.status === 204) return undefined as T;
+  let json: unknown;
+  try { json = await response.json(); }
+  catch { throw new ApiError('API 返回无效 JSON', response.status); }
+  try { return decode(json); }
+  catch (error) {
+    if (error instanceof ApiError) throw error;
+    throw new ApiError('API 返回的数据结构不正确', response.status);
+  }
+}
+
+async function configDraftRead<T>(path: string, decode: (value: unknown) => T, signal?: AbortSignal): Promise<T> {
+  try {
+    return await requestJson(path, decode, signal);
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) {
+      throw new ApiError(CONFIG_REFUSAL_MESSAGES.no_draft, 404, 'no_draft');
+    }
+    throw error;
+  }
+}
+
+export function getConfigDraft(projectId: string, signal?: AbortSignal): Promise<ConfigDraftView> {
+  return configDraftRead(configDraftPath(projectId, '/draft'),
+    value => {
+      if (!value || typeof value !== 'object' || Array.isArray(value) ||
+          !(value as { draft?: unknown }).draft) throw new Error('Invalid draft answer');
+      return decodeConfigDraft((value as { draft: unknown }).draft);
+    }, signal);
+}
+
+export function createConfigDraft(
+  projectId: string, content: Record<string, unknown>, signal?: AbortSignal,
+): Promise<ConfigDraftView> {
+  return configDraftRequest(configDraftPath(projectId, '/draft'), 'POST', { content },
+    value => decodeConfigDraft((value as { draft: unknown }).draft), signal);
+}
+
+export function updateConfigDraft(
+  projectId: string, input: { content: Record<string, unknown>; expectedRevision: number }, signal?: AbortSignal,
+): Promise<ConfigDraftView> {
+  return configDraftRequest(configDraftPath(projectId, '/draft'), 'PUT', input,
+    value => decodeConfigDraft((value as { draft: unknown }).draft), signal);
+}
+
+export async function discardConfigDraft(projectId: string, signal?: AbortSignal): Promise<void> {
+  try {
+    await configDraftRequest(configDraftPath(projectId, '/draft'), 'DELETE', undefined,
+      () => undefined, signal);
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) {
+      throw new ApiError(CONFIG_REFUSAL_MESSAGES.no_draft, 404, 'no_draft');
+    }
+    throw error;
+  }
+}
+
+export function getConfigDiff(projectId: string, signal?: AbortSignal): Promise<ConfigDiffView> {
+  return configDraftRead(configDraftPath(projectId, '/diff'),
+    value => {
+      if (!value || typeof value !== 'object' || Array.isArray(value) ||
+          !(value as { diff?: unknown }).diff) throw new Error('Invalid diff answer');
+      return decodeConfigDiff((value as { diff: unknown }).diff);
+    }, signal);
+}
+
+/** The controlled save. Refusals (protection/format/conflict) carry their fixed reason on the ApiError. */
+export function saveConfiguration(projectId: string, signal?: AbortSignal): Promise<ConfigSaveResult> {
+  return configDraftRequest(configDraftPath(projectId, '/save'), 'POST', {}, decodeSaveResult, signal);
+}
+
+export function getConfigBackups(projectId: string, signal?: AbortSignal): Promise<ConfigBackupListView> {
+  return configDraftRead(configDraftPath(projectId, '/backups'), decodeBackupList, signal);
+}
+
+export function restoreConfiguration(
+  projectId: string, input: { timestamp: number; expectedContentSha256: string }, signal?: AbortSignal,
+): Promise<ConfigRestoreResult> {
+  if (!Number.isSafeInteger(input.timestamp) || input.timestamp <= 0 ||
+      !/^[0-9a-f]{64}$/.test(input.expectedContentSha256)) {
+    return Promise.reject(new ApiError('请选择有效备份并先读取备份列表', 400));
+  }
+  return configDraftRequest(configDraftPath(projectId, '/restore'), 'POST', input, decodeRestoreResult, signal);
 }

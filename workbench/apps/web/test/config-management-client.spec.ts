@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  ApiError, decodeConfigScan, getConfigScan, type ConfigScanView,
+  ApiError, CONFIG_REFUSAL_MESSAGES, createConfigDraft, decodeConfigScan, discardConfigDraft,
+  getConfigBackups, getConfigDiff, getConfigDraft, getConfigScan, restoreConfiguration,
+  saveConfiguration, type ConfigScanView,
 } from '../src/api/client.ts';
 import {
-  PANEL_ACTIONS, alertTypeOf, artifactGroups, globalSourceRows, mcpRows,
-  reduceConfigPanel, type ConfigPanelState,
+  PROTECTED_TAG_HINT, PANEL_ACTIONS, alertTypeOf, artifactGroups, backupRows, diffRows,
+  formatDiffValue, globalSourceRows, mcpRows, parseDraftText, protectionLine, reduceConfigPanel,
+  reduceDraftEditor, type ConfigPanelState, type DraftEditorEvent, type DraftEditorState,
 } from '../src/components/config-management.ts';
 
 const PROJECT_ID = '12345678-1234-4234-8234-123456789abc';
@@ -16,40 +19,40 @@ function scanPayload(): Record<string, unknown> {
     projectId: PROJECT_ID,
     project: {
       config: { state: 'parsed', jsoncPresent: false },
-      artifacts: [
-        {
-          type: 'agents', state: 'listed',
-          entries: [
-            {
-              name: 'hulane-coder', kind: 'agent', form: 'file', mode: 'subagent',
-              description: 'Coder', frontmatter: 'parsed',
-              permissions: [
-                { action: '*', resource: '*', effect: 'deny' },
-                { action: 'shell', resource: '*', effect: 'ask' },
-              ],
-              highRisk: false,
-            },
-            {
-              name: 'risky-helper', kind: 'agent', form: 'file', mode: 'subagent',
-              description: 'Risky', frontmatter: 'parsed',
-              permissions: [{ action: 'shell', resource: '*', effect: 'allow' }],
-              highRisk: true,
-            },
-          ],
-        },
-        {
-          type: 'commands', state: 'listed',
-          entries: [{
-            name: 'review', kind: 'command', form: 'file', mode: '', description: 'Review',
-            frontmatter: 'parsed', permissions: [], highRisk: false,
-          }],
-        },
-        {
-          type: 'skills', state: 'listed',
-          entries: [{ name: 'deploy-kit', kind: 'skill', form: 'directory', mode: '', description: '',
-            frontmatter: 'none', permissions: [], highRisk: false }],
-        },
-      ],
+    artifacts: [
+      {
+        type: 'agents', state: 'listed', skipped: [{ name: 'bad name.md', reason: 'invalid_name' }],
+        entries: [
+          {
+            name: 'hulane-coder', kind: 'agent', form: 'file', mode: 'subagent',
+            description: 'Coder', frontmatter: 'parsed',
+            permissions: [
+              { action: '*', resource: '*', effect: 'deny' },
+              { action: 'shell', resource: '*', effect: 'ask' },
+            ],
+            highRisk: false,
+          },
+          {
+            name: 'risky-helper', kind: 'agent', form: 'file', mode: 'subagent',
+            description: 'Risky', frontmatter: 'parsed',
+            permissions: [{ action: 'shell', resource: '*', effect: 'allow' }],
+            highRisk: true,
+          },
+        ],
+      },
+      {
+        type: 'commands', state: 'listed', skipped: [],
+        entries: [{
+          name: 'review', kind: 'command', form: 'file', mode: '', description: 'Review',
+          frontmatter: 'parsed', permissions: [], highRisk: false,
+        }],
+      },
+      {
+        type: 'skills', state: 'listed', skipped: [],
+        entries: [{ name: 'deploy-kit', kind: 'skill', form: 'directory', mode: '', description: '',
+          frontmatter: 'none', permissions: [], highRisk: false }],
+      },
+    ],
       mcpServers: [
         {
           name: 'hulane-control', type: 'local', disabled: false, remote: false, url: false,
@@ -228,4 +231,224 @@ test('checks map to alert levels and the group helpers project inventories and m
 
 test('the panel action surface has no write action: reading is the only thing it can do', () => {
   assert.deepEqual([...PANEL_ACTIONS], ['rescan']);
+});
+
+/* -------------------------- WB-026 CP2 additions (REQ-34) -------------------------- */
+
+const draftPayload = (): Record<string, unknown> => ({
+  projectId: PROJECT_ID,
+  revision: 2,
+  content: { model: 'anthropic/haiku-4' },
+  baselineSha256: 'b'.repeat(64),
+  createdAt: '2026-12-09T10:00:00.000Z',
+  updatedAt: '2026-12-09T10:05:00.000Z',
+  persistence: 'in_process_restart_discards',
+});
+
+const diffPayload = (): Record<string, unknown> => ({
+  baselineSha256: 'b'.repeat(64),
+  currentSha256: 'c'.repeat(64),
+  conflict: false,
+  changes: [
+    { op: 'updated', path: '/model', before: 'anthropic/claude-sonnet-4', after: 'anthropic/haiku-4' },
+    { op: 'added', path: '/sandbox', after: { enabled: true } },
+    { op: 'removed', path: '/mcp/servers/weather', before: { type: 'remote' } },
+  ],
+  summary: { added: 1, updated: 1, removed: 1 },
+  protection: { evaluable: true, refusalReasons: [] },
+});
+
+const backupsPayload = (): Record<string, unknown> => ({
+  backups: [
+    { file: 'opencode.json.hulane-opencode.bak.1733740000000', timestamp: 1733740000000, sha256: 'd'.repeat(64) },
+    { file: 'opencode.json.hulane-opencode.bak.1733730000000', timestamp: 1733730000000, sha256: 'e'.repeat(64) },
+  ],
+  currentSha256: 'f'.repeat(64),
+});
+
+type DraftEvent = Parameters<typeof reduceDraftEditor>[1];
+
+function feedDraft(state: DraftEditorState, ...events: DraftEvent[]): DraftEditorState {
+  return events.reduce(reduceDraftEditor, state);
+}
+
+test('every refusal reason has a fixed message and the reasons stay in sync with the API set', () => {
+  const expected = ['no_draft', 'draft_exists', 'draft_revision_conflict', 'baseline_conflict',
+    'format_invalid_content', 'format_invalid_request', 'format_jsonc_conflict', 'format_invalid_existing',
+    'format_invalid_backup', 'backup_not_found', 'repository_unavailable', 'protected_mcp_deleted',
+    'protected_mcp_disabled', 'protected_mcp_modified', 'protected_deny_deleted', 'protected_deny_added',
+    'protected_shell_ask_deleted', 'protected_shell_ask_added', 'protected_policy_weakened',
+    'protected_policy_modified', 'protected_deny_not_last'];
+  for (const reason of expected) {
+    assert.ok(Object.hasOwn(CONFIG_REFUSAL_MESSAGES, reason), `${reason} has a message`);
+    assert.ok(CONFIG_REFUSAL_MESSAGES[reason as keyof typeof CONFIG_REFUSAL_MESSAGES].length > 5);
+  }
+  assert.equal(Object.keys(CONFIG_REFUSAL_MESSAGES).length, expected.length);
+});
+
+test('the draft decoders accept the contract shape and refuse broken answers', async () => {
+  const oldFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => new Response(JSON.stringify({ draft: draftPayload() }), { status: 200 });
+    const draft = await getConfigDraft(PROJECT_ID);
+    assert.equal(draft.revision, 2);
+    assert.equal(draft.persistence, 'in_process_restart_discards');
+    assert.equal(draft.content.model, 'anthropic/haiku-4');
+
+    globalThis.fetch = async () => new Response(JSON.stringify({ draft: { ...draftPayload(), revision: 0 } }),
+      { status: 200 });
+    await assert.rejects(getConfigDraft(PROJECT_ID), /结构不正确/);
+    globalThis.fetch = async () => new Response(JSON.stringify({ draft: draftPayload(), extra: 'no' }), { status: 200 });
+    const strict = await getConfigDraft(PROJECT_ID);
+    assert.equal(JSON.stringify(strict).includes('extra'), false, 'unknown fields are dropped');
+
+    globalThis.fetch = async () => new Response(JSON.stringify({ diff: diffPayload() }), { status: 200 });
+    const diff = await getConfigDiff(PROJECT_ID);
+    assert.equal(diff.conflict, false);
+    assert.deepEqual(diff.summary, { added: 1, updated: 1, removed: 1 });
+    assert.equal(diff.changes[1].before, undefined, 'an added change has no before value');
+
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ diff: { ...diffPayload(), conflict: 'yes' } }), { status: 200 });
+    await assert.rejects(getConfigDiff(PROJECT_ID), /结构不正确/);
+
+    // A summary that disagrees with the changes is refused as a whole.
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      diff: { ...diffPayload(), summary: { added: 2, updated: 1, removed: 1 } },
+    }), { status: 200 });
+    await assert.rejects(getConfigDiff(PROJECT_ID), /结构不正确/);
+
+    globalThis.fetch = async () => new Response(JSON.stringify(backupsPayload()), { status: 200 });
+    const backups = await getConfigBackups(PROJECT_ID);
+    assert.equal(backups.backups.length, 2);
+    assert.ok(backups.backups[0].timestamp > backups.backups[1].timestamp, 'newest first');
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      backups: [{ file: 'other.txt', timestamp: 1, sha256: 'd'.repeat(64) }], currentSha256: 'f'.repeat(64),
+    }), { status: 200 });
+    await assert.rejects(getConfigBackups(PROJECT_ID), /结构不正确/);
+  } finally { globalThis.fetch = oldFetch; }
+});
+
+test('the CP2 requests map refusals to ApiError with the fixed Chinese message and reason', async () => {
+  const oldFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => new Response(
+      JSON.stringify({ error: 'x', reason: 'protected_mcp_deleted' }), { status: 400 });
+    const refused = await saveConfiguration(PROJECT_ID).then(() => null, (error: unknown) => error);
+    assert.ok(refused instanceof ApiError);
+    assert.equal((refused as ApiError).status, 400);
+    assert.equal((refused as ApiError).reason, 'protected_mcp_deleted');
+    assert.equal((refused as ApiError).message, CONFIG_REFUSAL_MESSAGES.protected_mcp_deleted);
+
+    globalThis.fetch = async () => new Response(JSON.stringify({ error: 'x', reason: 'baseline_conflict' }),
+      { status: 409 });
+    const conflict = await restoreConfiguration(PROJECT_ID, {
+      timestamp: 1, expectedContentSha256: 'f'.repeat(64),
+    }).then(() => null, (error: unknown) => error);
+    assert.ok(conflict instanceof ApiError);
+    assert.equal((conflict as ApiError).message, CONFIG_REFUSAL_MESSAGES.baseline_conflict);
+
+    // An unknown reason keeps the generic status message.
+    globalThis.fetch = async () => new Response(JSON.stringify({ error: 'x', reason: 'something_new' }),
+      { status: 400 });
+    await assert.rejects(saveConfiguration(PROJECT_ID), /HTTP 400/);
+
+    // A 404 draft read is the no_draft message, and a discard refuses the same way.
+    globalThis.fetch = async () => new Response(JSON.stringify({ error: 'x' }), { status: 404 });
+    const missing = await getConfigDraft(PROJECT_ID).then(() => null, (error: unknown) => error);
+    assert.ok(missing instanceof ApiError);
+    assert.equal((missing as ApiError).message, CONFIG_REFUSAL_MESSAGES.no_draft);
+    globalThis.fetch = async () => new Response(JSON.stringify({ error: 'x', reason: 'no_draft' }), { status: 404 });
+    await assert.rejects(discardConfigDraft(PROJECT_ID), (error: unknown) =>
+      error instanceof ApiError && error.reason === 'no_draft');
+
+    // The happy paths decode: create returns the draft; save returns the write-back contract.
+    globalThis.fetch = async () => new Response(JSON.stringify({ draft: draftPayload() }), { status: 201 });
+    const created = await createConfigDraft(PROJECT_ID, { model: 'x' });
+    assert.equal(created.revision, 2);
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      saved: true, contentSha256: 'a'.repeat(64),
+      backupFile: 'opencode.json.hulane-opencode.bak.1733740000000', draftDiscarded: true,
+    }), { status: 200 });
+    const saved = await saveConfiguration(PROJECT_ID);
+    assert.equal(saved.saved, true);
+    assert.equal(saved.draftDiscarded, true);
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      saved: true, contentSha256: 'a'.repeat(64), backupFile: 'not-a-backup.txt', draftDiscarded: true,
+    }), { status: 200 });
+    await assert.rejects(saveConfiguration(PROJECT_ID), /结构不正确/);
+  } finally { globalThis.fetch = oldFetch; }
+});
+
+test('the draft editor state machine moves draft/dirty/conflict/refused as the API does', () => {
+  assert.deepEqual(feedDraft({ status: 'idle', text: '' }, { type: 'reset' }), { status: 'idle', text: '' });
+  // While idle the typed text is the create-button input.
+  const typed = feedDraft({ status: 'idle', text: '' }, { type: 'edit', text: '{ "model": "x" }' });
+  assert.deepEqual(typed, { status: 'idle', text: '{ "model": "x" }' });
+  const created = feedDraft(typed, { type: 'created', text: '{\n  "model": "x"\n}', revision: 1 });
+  assert.equal(created.status, 'draft');
+  if (created.status !== 'draft') throw new Error('unreachable');
+  const dirty = feedDraft(created, { type: 'edit', text: '{ "model": "y" }' });
+  assert.equal(dirty.status, 'dirty');
+  // Editing back to the clean text returns to draft, not dirty.
+  const backToClean = feedDraft(dirty, { type: 'edit', text: '{\n  "model": "x"\n}' });
+  assert.equal(backToClean.status, 'draft');
+  const conflict = feedDraft(dirty, { type: 'conflict', message: '基线冲突', reason: 'baseline_conflict' });
+  assert.equal(conflict.status, 'conflict');
+  if (conflict.status !== 'conflict') throw new Error('unreachable');
+  assert.equal(conflict.message, '基线冲突');
+  assert.equal(conflict.reason, 'baseline_conflict');
+  // Editing out of a conflict returns to dirty with the same clean text.
+  const recovered = feedDraft(conflict, { type: 'edit', text: '{ "model": "z" }' });
+  assert.equal(recovered.status, 'dirty');
+  if (recovered.status !== 'dirty') throw new Error('unreachable');
+  assert.equal(recovered.cleanText, '{\n  "model": "x"\n}');
+  const refused = feedDraft(recovered, { type: 'refused', message: '保护键拒绝', reason: 'protected_mcp_deleted' });
+  assert.equal(refused.status, 'refused');
+  // Saving to the server clears dirty and bumps the revision.
+  const savedToServer = feedDraft(refused, { type: 'saved_to_server', text: '{ "model": "z" }', revision: 3 });
+  assert.deepEqual(savedToServer, { status: 'draft', text: '{ "model": "z" }',
+    cleanText: '{ "model": "z" }', revision: 3 });
+  assert.deepEqual(feedDraft(savedToServer, { type: 'discarded' }), { status: 'idle', text: '' });
+  // A conflict event without a draft is ignored instead of inventing one.
+  assert.deepEqual(feedDraft({ status: 'idle', text: '' },
+    { type: 'conflict', message: 'x', reason: 'baseline_conflict' }), { status: 'idle', text: '' });
+});
+
+test('diff and backup row helpers project the diff table and the restore list', () => {
+  const rows = diffRows([
+    { op: 'updated', path: '/model', before: 'a', after: 'b' },
+    { op: 'added', path: '/x', after: { k: 1 } },
+    { op: 'removed', path: '/y', before: 'old' },
+  ]);
+  assert.deepEqual(rows.map(row => row.opLabel), ['修改', '新增', '删除']);
+  assert.equal(rows[0].before, '"a"');
+  assert.equal(rows[0].after, '"b"');
+  assert.equal(rows[1].before, '—');
+  assert.equal(rows[2].after, '—');
+  assert.equal(formatDiffValue({ long: 'x'.repeat(200) }).length, 120, 'long values are truncated');
+  const backup = backupRows([
+    { file: 'opencode.json.hulane-opencode.bak.1733740000000', timestamp: 1733740000000, sha256: 'd'.repeat(64) },
+  ]);
+  assert.equal(backup[0].timestampLabel, '2024-12-09 10:26:40 UTC');
+  assert.equal(backup[0].sha256, 'd'.repeat(64), 'the row keeps the full hash; the table cell truncates');
+});
+
+test('parseDraftText accepts strict JSON objects only', () => {
+  assert.equal(parseDraftText('{ "a": 1 }').valid, true);
+  assert.deepEqual(parseDraftText('{ "a": 1 }').value, { a: 1 });
+  assert.equal(parseDraftText('[1, 2]').valid, false, 'an array is not a draft');
+  assert.equal(parseDraftText('"text"').valid, false);
+  assert.equal(parseDraftText('null').valid, false);
+  assert.equal(parseDraftText('{ broken').valid, false);
+});
+
+test('the protection summary line and the tag hint carry the no-override wording (C2)', () => {
+  const scan = decodeConfigScan(scanPayload());
+  for (const status of ['ok', 'error', 'unevaluable'] as const) {
+    const line = protectionLine({ ...scan, project: { ...scan.project,
+      protection: { ...scan.project.protection, status } } });
+    assert.ok(line.includes('不得经普通 UI 覆盖'), `${status} line carries the hint`);
+  }
+  assert.ok(PROTECTED_TAG_HINT.includes('不得经普通 UI 覆盖'));
 });

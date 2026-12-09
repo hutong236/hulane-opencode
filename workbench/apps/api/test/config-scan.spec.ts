@@ -309,13 +309,13 @@ test('credential values never appear in the answer: the store contributes provid
   try {
     const authFile = join(repo, '..', 'auth-fixture.json');
     writeFileSync(authFile, JSON.stringify({
-      anthropic: { type: 'api', key: 'sk-secret-credential-value-xyz' },
-      openai: { type: 'api', key: 'sk-openai-secret-123' },
+      anthropic: { type: 'api', key: 'fixture-secret-credential-value-xyz' },
+      openai: { type: 'api', key: 'fixture-openai-secret-123' },
     }));
     const configPath = join(repo, 'opencode.json');
     writeFileSync(configPath, JSON.stringify({
       provider: {
-        anthropic: { options: { apiKey: 'sk-in-config-secret-456' } },
+        anthropic: { options: { apiKey: '<fixture-config-key>' } },
       },
     }, null, 2) + '\n');
     // A dedicated app whose catalog reads the injected credential fixture.
@@ -341,7 +341,7 @@ test('credential values never appear in the answer: the store contributes provid
       assert.equal(result.catalog.providers[0].auth, 'configured');
       assert.equal(result.catalog.providers[0].models.length, 0);
       assert.equal(result.declarations.credentials, 'names_only');
-      for (const secret of ['sk-secret-credential-value-xyz', 'sk-openai-secret-123', 'sk-in-config-secret-456']) {
+      for (const secret of ['fixture-secret-credential-value-xyz', 'fixture-openai-secret-123', '<fixture-config-key>']) {
         assert.ok(!body.includes(secret), `the credential value ${secret} never leaves the scan`);
       }
     } finally {
@@ -448,5 +448,78 @@ test('the route rejects an invalid or unknown project ID and a missing repositor
     assert.equal(unavailable.json().reason, 'repository_unavailable');
     assert.ok(!unavailable.body.includes('/tmp'), 'no local path is echoed');
     assert.ok(!unavailable.body.includes(repo), 'the repository path is never echoed');
+  } finally { await dispose(); }
+});
+
+// C1 (REQ-34): an entry the scan filters out is named with its skip reason instead of vanishing
+// silently; the remaining entries are listed as usual.
+test('filtered-out agents/commands entries are named with cfg.artifacts.skipped', async () => {
+  const { app, repo, id, dispose } = await setup('wb-api-configscan-skipped-');
+  try {
+    mkdirSync(join(repo, '.opencode', 'agents', 'nested'), { recursive: true });
+    mkdirSync(join(repo, '.opencode', 'commands'), { recursive: true });
+    writeFileSync(join(repo, '.opencode', 'agents', 'worker-a.md'),
+      '---\ndescription: "Kept"\nmode: subagent\n---\nkept\n');
+    writeFileSync(join(repo, '.opencode', 'agents', 'bad name.md'), 'badly named\n');
+    writeFileSync(join(repo, '.opencode', 'agents', 'legacy.txt'), 'not markdown\n');
+    writeFileSync(join(repo, '.opencode', 'agents', 'nested', 'extra.md'), 'nested\n');
+    const result = await scan(app, id);
+    const skippedCodes = result.checks.filter((entry: { code: string }) => entry.code === 'cfg.artifacts.skipped');
+    assert.equal(skippedCodes.length, 3, 'each skipped top-level entry is named');
+    const messages = skippedCodes.map((entry: { message: string }) => entry.message).join('\n');
+    assert.ok(messages.includes('bad name.md'), 'the invalid name is named');
+    assert.ok(messages.includes('legacy.txt'), 'the non-markdown entry is named');
+    assert.ok(messages.includes('nested'), 'the subdirectory entry is named');
+    const agents = result.project.artifacts.find((entry: { type: string }) => entry.type === 'agents');
+    assert.deepEqual(agents.skipped.map((entry: { name: string }) => entry.name).sort(),
+      ['bad name.md', 'legacy.txt', 'nested']);
+    assert.deepEqual(agents.skipped.map((entry: { reason: string }) => entry.reason).sort(),
+      ['invalid_name', 'not_markdown', 'subdirectory']);
+    assert.deepEqual(agents.entries.map((entry: { name: string }) => entry.name), ['worker-a'],
+      'the remaining entries are listed as usual');
+    const commands = result.project.artifacts.find((entry: { type: string }) => entry.type === 'commands');
+    assert.deepEqual(commands.skipped, []);
+  } finally { await dispose(); }
+});
+
+// C2 (REQ-34): every protection-related check carries the no-override hint in every state.
+test('protection checks carry the no-override hint in ok, conflict, disabled and missing states', async () => {
+  const { app, repo, id, dispose } = await setup('wb-api-configscan-hint-');
+  try {
+    const hint = (result: { checks: Array<{ code: string; message: string }> }): void => {
+      const protection = result.checks.filter((entry: { code: string }) =>
+        entry.code.startsWith('cfg.protection') || entry.code.startsWith('cfg.mcp.protected'));
+      assert.ok(protection.length > 0, 'protection checks are present');
+      for (const entry of protection) {
+        assert.ok(entry.message.includes('不得经普通 UI 覆盖'),
+          `${entry.code} carries the no-override hint`);
+      }
+    };
+    // Empty repository: deny missing, shell ask missing, protected entry missing, protection error.
+    hint(await scan(app, id));
+    // Protected baseline intact: cfg.protection.ok and cfg.mcp.protected_ok, both with the hint.
+    writeFileSync(join(repo, 'opencode.json'), JSON.stringify({
+      $schema: 'https://opencode.ai/config.json',
+      mcp: { servers: { 'hulane-control': { type: 'local', command: ['node', 'c.js'], cwd: '.',
+        codemode: false, disabled: false } } },
+      permissions: [
+        { action: 'shell', resource: '*', effect: 'ask' },
+        { action: 'hulane-control_*', resource: '*', effect: 'deny' },
+      ],
+    }, null, 2));
+    hint(await scan(app, id));
+    // Disabled protected entry: cfg.mcp.protected_disabled, with the hint.
+    writeFileSync(join(repo, 'opencode.json'), JSON.stringify({
+      $schema: 'https://opencode.ai/config.json',
+      mcp: { servers: { 'hulane-control': { type: 'local', command: ['node', 'c.js'], cwd: '.',
+        codemode: false, disabled: true } } },
+      permissions: [
+        { action: 'shell', resource: '*', effect: 'ask' },
+        { action: 'hulane-control_*', resource: '*', effect: 'deny' },
+      ],
+    }, null, 2));
+    const disabled = await scan(app, id);
+    assert.ok(codesOf(disabled.checks).includes('cfg.mcp.protected_disabled'));
+    hint(disabled);
   } finally { await dispose(); }
 });

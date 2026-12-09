@@ -143,9 +143,10 @@ function WorkbenchShell() {
               </Space>
             </Form>
             <Paragraph className="app-settings-hint" type="secondary">
-              模型与 Agent 只读发现与选择预校验已可用（WB-025）；配置发现面板提供 Skills/Commands/Agents/MCP
-              只读清单与受保护策略标记（WB-026 CP1）。保存覆盖、草稿与备份、启停与在线活性探测尚未开放
-              （WB-026 CP2/CP3）。
+              模型与 Agent 只读发现与选择预校验已可用（WB-025）；配置管理面板提供 Skills/Commands/Agents/MCP
+              只读清单与受保护策略标记（WB-026 CP1），并已支持配置草稿、差异预览、受控保存与备份恢复
+              （WB-026 CP2）：保存与恢复先呈现差异，保护键改动与基线冲突以固定原因拒绝且零写入，
+              受保护条目不得经普通 UI 覆盖。MCP 条目启停与在线活性探测尚未开放（WB-026 CP3）。
             </Paragraph>
           </Card>
           <ModelCatalogPanel />
