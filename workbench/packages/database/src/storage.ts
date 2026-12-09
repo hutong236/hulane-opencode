@@ -15,6 +15,7 @@ import { WorkItemRepository } from './work-items.js';
 import { JobRepository } from './jobs.js';
 import { ExecutionEventRepository } from './execution-events.js';
 import { WorkflowRepository } from './workflows.js';
+import { WorkflowDesignerRepository } from './workflow-designer.js';
 import { OpenCodeSessionRepository } from './opencode-sessions.js';
 import { ProjectRepository } from './projects.js';
 import { RequirementDiffRepository } from './requirement-diffs.js';
@@ -75,6 +76,7 @@ export class WorkbenchDatabase {
   readonly jobs: JobRepository;
   readonly executionEvents: ExecutionEventRepository;
   readonly workflows: WorkflowRepository;
+  readonly workflowDesigner: WorkflowDesignerRepository;
   readonly workspaces: WorkspaceRepository;
   readonly scheduler: SchedulerRepository;
   readonly recovery: RecoveryRepository;
@@ -112,6 +114,7 @@ export class WorkbenchDatabase {
     this.jobs = new JobRepository(this.connection, this.projects);
     this.executionEvents = new ExecutionEventRepository(this.connection);
     this.workflows = new WorkflowRepository(this.connection);
+    this.workflowDesigner = new WorkflowDesignerRepository(this.connection);
     this.workspaces = new WorkspaceRepository(this.connection);
     this.scheduler = new SchedulerRepository(this.connection, this.jobs);
     this.recovery = new RecoveryRepository(this.connection);
