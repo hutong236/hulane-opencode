@@ -93,13 +93,19 @@ export class ProjectRepository {
    * Removes the registration row together with the project-scoped execution domain: its jobs (and attempts),
    * execution work items, their workflow runs (steps, events, approvals, gate decisions), the per-project
    * subtask and work-item-link rows, and the dispatch edges into them — all in one transaction, children
-   * first. Requirement-domain data (requirements, versions, diffs) is never touched: a requirement outlives
-   * any one project. Never accesses the repository filesystem.
+   * first. Bound workflow drafts are unbound (`project_id = NULL`), never deleted: a draft is a global user
+   * asset and its project reference is only a publish-time environment seed. Requirement-domain data
+   * (requirements, versions, diffs) is never touched: a requirement outlives any one project. Never accesses
+   * the repository filesystem.
    */
   delete(id: string): boolean {
     const exists = this.db.prepare('SELECT id FROM projects WHERE id = ?').get(id);
     if (exists === undefined) return false;
     this.db.transaction((): void => {
+      // U5 (REQ-34): workflow_drafts.project_id 是 RESTRICT（schema 迁移 20），删除前必须在此事务内
+      // 解绑，否则删除带绑定草稿的项目会 500。CASCADE 被明确排除：草稿是全局用户资产，project_id
+      // 仅作发布期环境发现种子，静默删除用户草稿违反 fail-closed 取向——解绑保留草稿。
+      this.db.prepare('UPDATE workflow_drafts SET project_id = NULL WHERE project_id = ?').run(id);
       // 项目自己的执行工作项上的审批与运行（含步骤/事件）：先删子表，再删运行
       this.db.prepare(`
         DELETE FROM approvals WHERE run_id IN (

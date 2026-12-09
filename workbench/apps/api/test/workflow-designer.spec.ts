@@ -343,3 +343,44 @@ test('the preview route returns the validation and the order and the run-side ta
   assert.equal(countOf(f.db, 'workflow_steps'), before.steps);
   assert.equal(countOf(f.db, 'jobs'), before.jobs);
 });
+
+// U5 regression (REQ-34): `workflow_drafts.project_id` is ON DELETE RESTRICT, so unregistering a project
+// whose draft is bound to it used to fail with 500. The delete transaction now unbinds the drafts first —
+// they survive as the global user assets they are, never silently deleted (CASCADE was rejected on purpose).
+test('unregistering a project with a bound draft unbinds the draft instead of failing', async (t) => {
+  const f = await setup('wb-api-designer-u5-');
+  t.after(() => f.dispose());
+  const created = await f.createDraft({ name: 'bound-flow', projectId: f.projectId });
+  assert.equal(created.statusCode, 201, created.body);
+  const draftId = created.json().id as string;
+
+  const removed = await f.app.inject({ method: 'DELETE', url: `/api/projects/${f.projectId}` });
+  assert.equal(removed.statusCode, 204, removed.body);
+
+  const row = f.db.connection.prepare('SELECT name, project_id, document_json FROM workflow_drafts WHERE id = ?')
+    .get(draftId) as { name: string; project_id: string | null; document_json: string } | undefined;
+  assert.ok(row, 'the bound draft survives the project deletion');
+  assert.equal(row.name, 'bound-flow');
+  assert.equal(row.project_id, null, 'the draft is unbound, its document intact');
+  assert.ok(JSON.parse(row.document_json));
+});
+
+// The unbound-draft shape stays untouched: a project without bound drafts deletes as before, and a global
+// (never bound) draft is not part of the project's delete transaction at all.
+test('unregistering a project leaves unbound drafts and their global rows untouched', async (t) => {
+  const f = await setup('wb-api-designer-u5-unbound-');
+  t.after(() => f.dispose());
+  const created = await f.createDraft({ name: 'global-flow' });
+  assert.equal(created.statusCode, 201, created.body);
+  const draftId = created.json().id as string;
+
+  const removed = await f.app.inject({ method: 'DELETE', url: `/api/projects/${f.projectId}` });
+  assert.equal(removed.statusCode, 204, removed.body);
+
+  const row = f.db.connection.prepare('SELECT project_id FROM workflow_drafts WHERE id = ?').get(draftId) as
+    { project_id: string | null } | undefined;
+  assert.ok(row, 'the unbound draft survives the project deletion');
+  assert.equal(row.project_id, null);
+  const count = f.db.connection.prepare('SELECT COUNT(*) AS n FROM projects').get() as { n: number };
+  assert.equal(count.n, 0, 'the project itself is gone');
+});
