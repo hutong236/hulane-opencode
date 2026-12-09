@@ -1,3 +1,12 @@
+### REQ-25 安装升级/回滚演练 — 2026-12-09: macOS ARM + Linux 容器双环境四阶段实跑(运维批次,编排者自实现,GitHub Issue #131 → 达标)
+
+- Step: work item REQ-25(运维批次,GitHub Issue #131;Gate A auto_intake,包评论 7542332583;业主「继续」指令)。docs/04 §5 第二行:代表性 macOS ARM + Linux 机器上,新装/二次安装/升级/回退,标准=未覆盖用户原有配置、备份可恢复、Agent/MCP/权限一致。对象:`bin/install.mjs --project <dir> [--force]`(19 文件:8 agents/10 commands/skills/opencode.json)。
+- 环境:①macOS ARM 本机(git 2.51.2,Node 24.3.0);②Linux 代表=Docker `node:24-bookworm` 容器(image digest `sha256:9a870218441ce75f25e49dff2ab2a8eefd47004b77da810b4b51986adf4cffcc`,主仓 :ro 挂载 + 项目目录挂载)。代表项目:全新临时仓,预置用户自有 opencode.json(`user_custom_setting` 含嵌套 `myOwnServer`、顶层 `my_own_note`)。
+- 四阶段结果(**双环境一致,达标**):①新装 exit 0——19 文件、8 agents、10 commands、skills=hulane-development、`mcp.servers["hulane-control"]`(OpenCode V2 结构,type=local)就位,**用户自有键全部保全**(含嵌套 myOwnServer);②二次安装 exit 0 幂等,**0 备份文件**;③升级:篡改已安装文件后,无 `--force` → **干净拒绝**(exit 1,`Existing files differ; refusing overwrite: …`,fail-closed 正确);带 `--force` → 备份产生(`hulane-planner.md.hulane-opencode.bak.<ts>` 内容=篡改版,已验证)+ 文件更新为新版,**用户键仍保全**;另:安装器自动备份了用户**安装前**的原始 opencode.json(`opencode.json.hulane-opencode.bak.<ts>`,内容仅用户自有键);④回退:备份恢复后 `cmp` 字节一致。
+- 已知限制:①升级需显式 `--force`(无旗标时 fail-closed 拒绝)——设计语义,演练按此通道验证;②Linux 循环中容器内 `find` 计数备份出现 0 的假象(OrbStack 宿主挂载目录可见性延迟),宿主直查确认备份存在——测量假象已记录,非安装器缺陷;③MCP 命令路径写为安装时主仓绝对路径(本机可用性绑定路径,12-04 基线已声明的既有事实)。
+- Branch: `docs/installer-drill-evidence`(基于 origin/main `ff7e8ac3`)。Files: `docs/SESSION_HANDOFF.md`(本条目)。
+- Next: 供应链/许可复查、go/vue 沙箱 Gate C 复制(#3 剩余);WB-026/027/028(M6);放行决策(业主)。
+
 ### REQ-24 Shell 隔离演练 — 2026-12-09: OrbStack 容器边界实跑 docs/04 §5 三探针(运维批次,编排者自实现,GitHub Issue #129 → 达标)
 
 - Step: work item REQ-24(运维批次,GitHub Issue #129;Gate A auto_intake,包评论 7542128669;业主指令「使用当前mac测试」)。REQ-22 上轮三探针因本地无容器栈越界成功(BLOCKED,证据评论 7538087724);本轮环境前提已变:当前 Mac 有 Docker 29.8.2(**OrbStack** 引擎,k8s 负载在跑),侦察证实普通容器内宿主路径不可见(`ls /Users/` → No such file)。
