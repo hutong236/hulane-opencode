@@ -24,6 +24,7 @@ import { registerModelCatalogRoutes, type ModelCatalogOptions } from './model-ca
 import { registerConfigScanRoutes, type ConfigScanOptions } from './config-scan.js';
 import { registerWorkflowDesignerRoutes } from './workflow-designer.js';
 import { registerTestRunRoutes, type IntegrationTestOptions } from './test-runs.js';
+import { registerOriginGuard, type OriginGuardOptions } from './origin-guard.js';
 
 /** The reason names a kind of problem and is safe to show. The path itself is never echoed. */
 const reasonOf = (error: unknown) => error instanceof RepositoryRootError ? error.reason : 'not_git_root';
@@ -38,10 +39,15 @@ export function buildApp(options: {
   evidence?: EvidenceOptions;
   acceptance?: AcceptanceOptions;
   integrationTests?: IntegrationTestOptions;
+  originGuard?: OriginGuardOptions;
 } = {}) {
   // A session's event stream is a connection the application's own lifecycle does not track, so ending the
   // application closes the connections itself instead of waiting for a reader that may never hang up.
   const app = Fastify({ logger: true, forceCloseConnections: true });
+  // The loopback origin/host guard of REQ-32: first hook in, before body parsing and every handler,
+  // so its 403s have zero side effects. Requests without an Origin header pass unchanged — the
+  // contract every inject() test and non-browser client relies on.
+  registerOriginGuard(app, options.originGuard);
   let ownedDatabase: WorkbenchDatabase | undefined;
   const database = () => options.database ?? (ownedDatabase ??= new WorkbenchDatabase());
   // In one hook, in this order: the servers are ended while their records can still be written.
