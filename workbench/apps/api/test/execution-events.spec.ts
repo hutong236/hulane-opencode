@@ -43,6 +43,7 @@ function fixture() {
   return {
     app, database, cmdb, jobId: job.job.id, runId: run.run.id, call,
     dispose: async () => { await app.close(); database.close(); rmSync(temp, { recursive: true, force: true }); },
+    temp,
   };
 }
 
@@ -240,4 +241,48 @@ test('a kind or source that carries a newline is folded to one line, and the fra
   assert.equal(envelope.event_type, 'kind with-newline');
   assert.equal(envelope.source, 'bad source');
   await reader.cancel().catch(() => undefined);
+});
+
+test('a stream the server stops ends the reader\'s connection instead of leaving it hanging', async (t) => {
+  const f = fixture();
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  t.after(async () => {
+    await reader?.cancel().catch(() => undefined);
+    // The case itself closed the database, so the application's own close may have nothing left to say;
+    // the teardown is still every handle, and the temp directory goes regardless.
+    await f.app.close().catch(() => undefined);
+    f.database.close();
+    rmSync(f.temp, { recursive: true, force: true });
+  });
+  // One frame in the backlog, so the case knows the stream opened and replayed before the stop.
+  f.database.executionEvents.appendJobEvent({ jobId: f.jobId, source: 'worker', type: 'job_claimed', payload: {} });
+  await f.app.listen({ port: 0, host: '127.0.0.1' });
+  const address = `http://127.0.0.1:${(f.app.server.address() as { port: number }).port}`;
+  const response = await fetch(`${address}/api/jobs/${f.jobId}/events`);
+  reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  // Wait past the backlog replay too (the '"seq":1' frame): asserting only on ': connected' could
+  // race a transport that splits the header and the replayed frame into two chunks.
+  while (!text.includes(': connected') || !text.includes('"seq":1')) {
+    const next = await Promise.race([
+      reader.read(),
+      new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 5_000)),
+    ]);
+    if (next === 'timeout') assert.fail('the connected head never arrived');
+    if (next.done) break;
+    text += decoder.decode(next.value, { stream: true });
+  }
+  assert.ok(text.includes(': connected'), 'the stream opened');
+  // The database going away makes the stream's next poll fail — the same branch a failed read or write
+  // takes. A stop that only dropped the timers left this connection open and silent: the reader waited
+  // with no frame and no end, forever. A stop must also end the hijacked answer, so the reader's side
+  // of the connection is told; it sees the stream's end instead of the silence.
+  f.database.close();
+  const next = await Promise.race([
+    reader.read(),
+    new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 5_000)),
+  ]);
+  if (next === 'timeout') assert.fail('the connection hung after the stream stopped: no end ever arrived');
+  assert.equal(next.done, true, 'the reader saw the end of the stream, not silence');
 });
