@@ -1,3 +1,11 @@
+### REQ-44 README 重写(安装→部署→第一次拉起使用)— 2026-12-10: docs-only,零代码零配置零 CI 变更(GitHub Issue #169)
+
+- Step: work item REQ-44(GitHub Issue #169,业主「基于当前v0.1.0版本,生成新的 readme文件,介绍用户怎么安装和部署,第一次拉起使用」)。整体重写根 README.md,主体改为用户视角三段式:①安装(Node>=20/OpenCode V2/gh auth login 前置表 + npm ci + npm test 208 例基线 + check:syntax);②部署(bin/install.mjs --project 用法与 --dry-run/--force,产出 commands 10+agents 8+skills hulane-development,opencode.json 合并 mcp.servers.hulane-control 与 shell-ask/hulane-control_* deny 权限规则,JSONC 拒绝合并、.hulane-opencode.bak.<ts> 备份、opencode mcp list 验证——全部按 bin/install.mjs 实读核实);③首跑(/hulane_check 自检 + /hulane_dev 开单 auto_intake 流程 + 其余 8 命令一览表)。保留 0.1.0 开发验证版边界声明(不宣称生产可用/ZCode Hooks 仅兼容参考/安全能力待沙盒负向验收)、源码结构、文档索引(docs/06 新增,Issue #3 行按已关闭现状移除)、AGENTS.md 协作契约、上游来源与 MIT。Workbench 节如实写明 Worker 不随 npm run dev 拉起、需 npm run build 后 npx tsx apps/worker/src/index.ts 独立启动(workbench/README 旧脚手架文案未照抄)。
+- Branch: `docs/readme-install-deploy`(基于 origin/main `06f26fe`)。Files: `README.md`、`docs/SESSION_HANDOFF.md`(本条目)。零代码/零配置/零 CI 变更。
+- Validation(实跑,worktree 内,macOS arm64):`node --check bin/install.mjs` exit 0;`npm run check:syntax` exit 0;根 `npm test` **208/208**(与基线一致,零回退);`git status --porcelain` 仅 README.md 与 docs/SESSION_HANDOFF.md 两个业务文件。第二轮评审措辞修正 2 处(首跑流程改为同轮并行表述、安全行为节补 .opencode 已有差异文件拒绝覆盖说明)后复跑:`npm run check:syntax` exit 0,`git status --porcelain` 仍仅上述两文件。
+- Known limits: 无(docs-only)。
+- Next step: 编排者审查后提交推送 `docs/readme-install-deploy`。
+
 ### REQ-41 配置写入审计表(docs/06 U6 闭合,迁移 22 纯加法)— 2026-12-10: D1–D4 全落,响应面逐字节不变红线零触碰,specs pin 12→13R(Coder 单写入者交付,GitHub Issue #161)
 
 - Step: work item REQ-41(GitHub Issue #161,需求源 docs/06 U6 配置事件审计缺位;REQ-34 CP2 时裁决「配置审计表留人裁」随本单闭合;业主「立单修复」2026-12-10 既授权;Gate A 包 comment 7578115543 只读 gh api 逐字取回并以包原文为准——切片裁决 D1–D4+跨存储时序裁决+字段语义点名+显式红线六条+验收标准八条,包以裁决摘要给出规格增量 ADDED 1R/5S,未附逐字 delta 正文,归档 delta 按包内验收标准 1–6 对应语义起草、场景数与组序与包一致,见 archive/REQ-30/delta.md 头注)。spec_sync_required=true:能力 `workbench-config-management` ADDED 1R「配置写入全程可审计」5 场景,12→13R;capabilities pin 维持 21。归档:archive 实查 max=REQ-29 → **REQ-30**(工单号 41 与归档号解耦,记 decisions.md D0);expectedGroups 新增 `"REQ-30": ["ADDED"]`,需求名逐字断言过;Purpose 交付注记已加(REQ-41/工单 #161)。
