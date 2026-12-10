@@ -32,6 +32,11 @@ CP3(REQ-35 交付、归档 REQ-26):非受保护 MCP 条目的启停只经既有�
 CP1 部分由 REQ-30(工单 #141,Gate A 批准)在分支 feat/config-scan 上交付;CP2 部分由
 REQ-34(工单 #149,Gate A 批准)在分支 feat/config-draft 上交付;CP3 部分由 REQ-35
 (工单 #151,Gate A 批准)在分支 feat/mcp-lifecycle 上交付。
+REQ-41(配置写入审计表,docs/06 U6 闭合,工单 #161)在分支 feat/config-write-audit 交付:save
+与 restore 引擎的守卫链拒绝与成功各落一条不可变审计事件(迁移 22 `config_write_events` 纯加法
+建表,随建不可变触发器),拒绝带固定原因码与企图写入内容的离线指纹、成功带实际写盘哈希与裸
+备份名,守卫链前错误与零写入面不留痕,审计经只读路由按项目维度前置查询且响应不含凭据与本地
+路径,见对应需求(实现层补充记归档 decisions.md)。
 
 ## Requirements
 
@@ -311,3 +316,42 @@ allow 或 ask 规则削弱保护策略的草稿 SHALL 同样拒绝;拒绝 SHALL 
 
 - WHEN 所选备份相对当前文件存在保护键差异且该差异削弱保护策略
 - THEN 恢复以保护键拒绝原因返回,文件零变化
+
+### Requirement: 配置写入全程可审计
+
+工作台 SHALL 为注册项目配置的每次受控写入落一条不可变审计事件(迁移 22
+`config_write_events`,scope 枚举一次到位为 project/global,当前唯一写入者产生 project):save
+与 restore 成功时记录 scope/operation/result='succeeded'/实际写盘字节哈希/裸备份文件名/actor
+与 ISO 时间戳;守卫链拒绝(基线冲突、JSONC 并存、现有文件不可解析、保护键固定原因、
+format_invalid_backup)时记录 result='refused'、固定拒绝原因码与企图写入内容的离线指纹哈希
+(save 按将写入序列化同式计算,restore 对已读入备份文本哈希,拒绝时零写盘),backup_file 为空;
+守卫链前错误(no_draft/format_invalid_request/backup_not_found/项目级 400/404/409)与零写入面
+(草稿 CRUD、差异预览、备份列表、探测)MUST NOT 产生审计事件;事件表 MUST 对 UPDATE 与
+DELETE 双中止(不可变触发器),EXPECTED_TABLES SHALL 含该表;审计 SHALL 经只读路由按项目
+维度前置查询,响应返回全部字段且 MUST NOT 含凭据值与本地路径(repo_root 不出现),查询
+MUST 零写入;save/restore 的守卫顺序、状态码、固定原因与响应体形状 MUST NOT 因审计存在而改变。
+
+#### Scenario: 保存成功留审计
+
+- WHEN 对通过守卫链的草稿执行受控保存成功
+- THEN 落一条 scope/operation 正确且 result='succeeded' 的事件,content_sha256 与响应哈希一致,backup_file 为裸文件名并与响应一致,actor 与 ISO 时间戳在案,经只读查询路由可查
+
+#### Scenario: 恢复成功留审计
+
+- WHEN 经守卫链的受控恢复写回成功
+- THEN 落一条 result='succeeded' 的 restore 事件,content_sha256 与响应哈希一致且恢复哈希一致语义不变,backup_file 为裸文件名,actor 留名,经只读查询路由可查
+
+#### Scenario: 守卫链拒绝留痕且零写入
+
+- WHEN save 或 restore 在守卫链任一拒绝点被拒
+- THEN 各落一条 result='refused' 的事件,reason 为固定原因码,content_sha256 为企图写入内容的离线指纹哈希,backup_file 为空,目标文件零变化;守卫链前错误与零写入面不留任何审计事件
+
+#### Scenario: 事件表不可改不可删
+
+- WHEN 对 config_write_events 的任一行执行 UPDATE 或 DELETE
+- THEN 均被不可变触发器中止,EXPECTED_TABLES 含该表且 verifySchema 通过
+
+#### Scenario: 只读查询零写入且不含凭据与本地路径
+
+- WHEN 经只读路由按注册项目查询配置写入审计
+- THEN 响应返回全部字段且不含凭据值与本地路径,查询前后表行数与目标文件字节不变

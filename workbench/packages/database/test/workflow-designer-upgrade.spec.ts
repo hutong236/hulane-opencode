@@ -56,9 +56,10 @@ test('a version-19 database gains the designer tables on the next start: prior r
     const applied = database.connection.prepare(
       'SELECT version, name FROM schema_migrations ORDER BY version').all() as
       Array<{ version: number; name: string }>;
-    assert.deepEqual(applied.at(-2), { version: 20, name: 'workflow_designer' });
-    assert.deepEqual(applied.at(-1), { version: 21, name: 'workflow_publish_draft_deleted' });
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 21);
+    assert.deepEqual(applied.at(-3), { version: 20, name: 'workflow_designer' });
+    assert.deepEqual(applied.at(-2), { version: 21, name: 'workflow_publish_draft_deleted' });
+    assert.deepEqual(applied.at(-1), { version: 22, name: 'config_write_audit' });
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 22);
     assert.equal(applyMigrations(database.connection), BASE_MIGRATIONS.length);
     // The three tables exist with their designer columns; the migration is purely additive — no ALTER, no
     // backfill — so the scaffold rows read exactly the bytes they carried before.
@@ -130,8 +131,9 @@ test('a version-20 database rebuilds the event table for draft_deleted: history 
     const applied = database.connection.prepare(
       'SELECT version, name FROM schema_migrations ORDER BY version').all() as
       Array<{ version: number; name: string }>;
-    assert.deepEqual(applied.at(-1), { version: 21, name: 'workflow_publish_draft_deleted' });
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 21);
+    assert.deepEqual(applied.at(-2), { version: 21, name: 'workflow_publish_draft_deleted' });
+    assert.deepEqual(applied.at(-1), { version: 22, name: 'config_write_audit' });
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 22);
     assert.equal(applyMigrations(database.connection), BASE_MIGRATIONS.length);
     // ① The rebuild is a column-for-column copy: every historical event row reads exactly the bytes it
     // carried before, and nothing else in the designer domain moved with it.

@@ -17,6 +17,14 @@ import type { WorkbenchDatabase } from '@hulane/workbench-database';
  * predicate is re-implemented here from the WB-011 semantics (hulane-diagnostics.ts:166-181) —
  * that module stays untouched. Routes take no path from any request: the target file is only ever
  * a registered project's `opencode.json`.
+ *
+ * REQ-41 (docs/06 U6 closure): the write surface is audited. Every guard-chain refusal and every
+ * success of the save and restore engines lands one append-only `config_write_events` row through
+ * the repository (refusals carry their fixed reason and the offline fingerprint of the content the
+ * write would have landed; successes carry the hash of the bytes actually written and the bare
+ * backup name). Pre-guard errors — an unknown draft, a malformed request, a missing backup, the
+ * registered-project gate — leave no trace: nothing was attempted against the disk. The audit is
+ * pure addition: no guard, status code, reason code or response shape below exists because of it.
  */
 
 type JsonObject = Record<string, unknown>;
@@ -316,6 +324,43 @@ function registeredProject(reply: FastifyReply, database: () => WorkbenchDatabas
 const refuse = (reply: FastifyReply, status: 400 | 404 | 409, error: string, reason: string): FastifyReply =>
   reply.code(status).send({ error, reason });
 
+/**
+ * REQ-41: the audit actor follows the workflow-designer precedent — a plausible body-provided name
+ * passes through, everything else (absent body included) defaults to 'web', which is what the web
+ * client sends today. The 1–100 actor contract the table's CHECK enforces is never violated by this.
+ */
+const actorOf = (body: unknown): string => {
+  const actor = body !== null && typeof body === 'object' && !Array.isArray(body)
+    ? (body as Record<string, unknown>).actor : undefined;
+  return typeof actor === 'string' && actor.trim() !== '' && actor.length <= 100 ? actor : 'web';
+};
+
+/** One audit trace's content: everything a `config_write_events` row needs beyond scope and actor. */
+interface ConfigWriteAuditLine {
+  operation: 'save' | 'restore';
+  result: 'succeeded' | 'refused';
+  /** The fixed reason code; present exactly for refusals (the repository validates the same rule). */
+  reason?: string;
+  contentSha256: string;
+  /** The bare backup file name when the write created one; never a path. */
+  backupFile?: string | null;
+}
+
+/** Appends one audit row for a controlled write on a registered project's configuration. */
+const auditLine = (
+  database: () => WorkbenchDatabase, projectId: string, actor: string, line: ConfigWriteAuditLine,
+): void => {
+  database().configAudit.append({
+    scope: 'project',
+    operation: line.operation,
+    result: line.result,
+    ...(line.reason === undefined ? {} : { reason: line.reason }),
+    contentSha256: line.contentSha256,
+    backupFile: line.backupFile ?? null,
+    actor,
+  });
+};
+
 const draftOf = (record: ConfigDraftRecord): ConfigDraftRecord => ({ ...record, content: { ...record.content } });
 
 /**
@@ -424,46 +469,77 @@ export function registerConfigDraftRoutes(app: FastifyInstance, database: () => 
     };
   });
 
-  app.post<{ Params: { id: string } }>('/api/projects/:id/configuration/save', async (request, reply) => {
-    const project = registeredProject(reply, database, request.params.id);
-    if (project === null) return reply;
-    const record = drafts.get(project.id);
-    if (record === undefined) {
-      return refuse(reply, 404, 'No configuration draft exists for this project', 'no_draft');
-    }
-    const disk = readDiskConfig(project.repo_root);
-    // 1. Baseline conflict: the disk file changed after the draft baseline — never overwrite that.
-    if (hashDiskState(disk) !== record.baselineSha256) {
-      return refuse(reply, 409, 'The configuration file changed since the draft baseline', 'baseline_conflict');
-    }
-    // 2. Format guards: JSONC co-existence and an existing file that is not a JSON object.
-    if (existsSync(join(project.repo_root, 'opencode.jsonc'))) {
-      return refuse(reply, 400,
-        'opencode.jsonc exists; the workbench only writes opencode.json and refuses ambiguous layouts',
-        'format_jsonc_conflict');
-    }
-    if (disk.state === 'malformed' || disk.state === 'not_object' || disk.state === 'unreadable') {
-      return refuse(reply, 400, 'The existing opencode.json is not a readable JSON object', 'format_invalid_existing');
-    }
-    // 3. The protected-key matrix: any protected change refuses with its fixed reason, zero writes.
-    const [reason] = saveRefusalReasons(disk.value, record.content);
-    if (reason !== undefined) {
-      return refuse(reply, 400, PROTECTION_REJECTION_TEXT[reason], reason);
-    }
-    // 4. Backup before write (the installer layout), then write the draft as the installer would.
-    const jsonPath = join(project.repo_root, 'opencode.json');
-    let backupName: string | null = null;
-    if (disk.state === 'parsed') {
-      backupName = `opencode.json.hulane-opencode.bak.${Date.now()}`;
-      copyFileSync(jsonPath, join(project.repo_root, backupName));
-    }
-    const written = `${JSON.stringify(record.content, null, 2)}\n`;
-    writeFileSync(jsonPath, written, { mode: 0o600 });
-    const contentSha256 = createHash('sha256').update(written).digest('hex');
-    // 5. The draft served its purpose: saving ends it, and the answer says so.
-    drafts.delete(project.id);
-    return { saved: true, contentSha256, backupFile: backupName, draftDiscarded: true };
-  });
+  app.post<{ Params: { id: string }; Body: { actor?: unknown } }>(
+    '/api/projects/:id/configuration/save', async (request, reply) => {
+      const project = registeredProject(reply, database, request.params.id);
+      if (project === null) return reply;
+      const record = drafts.get(project.id);
+      if (record === undefined) {
+        return refuse(reply, 404, 'No configuration draft exists for this project', 'no_draft');
+      }
+      const actor = actorOf(request.body);
+      // REQ-41: the attempted write's fingerprint — the exact serialization the save would land, hashed
+      // offline before anything is touched; every guard-chain refusal records it.
+      const attemptedSha256 = createHash('sha256')
+        .update(`${JSON.stringify(record.content, null, 2)}\n`).digest('hex');
+      // A refusal's trace is best-effort: the refusal's HTTP face never changes because of the audit,
+      // so a failed insert here is logged and the fixed refusal still answers.
+      const refuseAudited = (status: 400 | 404 | 409, error: string, reason: string): FastifyReply => {
+        try {
+          auditLine(database, project.id, actor, {
+            operation: 'save', result: 'refused', reason, contentSha256: attemptedSha256, backupFile: null,
+          });
+        } catch (error) {
+          request.log.error({ err: error, projectId: project.id, operation: 'save', result: 'refused', reason },
+            'config write audit insert failed on a refused save');
+        }
+        return refuse(reply, status, error, reason);
+      };
+      const disk = readDiskConfig(project.repo_root);
+      // 1. Baseline conflict: the disk file changed after the draft baseline — never overwrite that.
+      if (hashDiskState(disk) !== record.baselineSha256) {
+        return refuseAudited(409, 'The configuration file changed since the draft baseline', 'baseline_conflict');
+      }
+      // 2. Format guards: JSONC co-existence and an existing file that is not a JSON object.
+      if (existsSync(join(project.repo_root, 'opencode.jsonc'))) {
+        return refuseAudited(400,
+          'opencode.jsonc exists; the workbench only writes opencode.json and refuses ambiguous layouts',
+          'format_jsonc_conflict');
+      }
+      if (disk.state === 'malformed' || disk.state === 'not_object' || disk.state === 'unreadable') {
+        return refuseAudited(400, 'The existing opencode.json is not a readable JSON object', 'format_invalid_existing');
+      }
+      // 3. The protected-key matrix: any protected change refuses with its fixed reason, zero writes.
+      const [reason] = saveRefusalReasons(disk.value, record.content);
+      if (reason !== undefined) {
+        return refuseAudited(400, PROTECTION_REJECTION_TEXT[reason], reason);
+      }
+      // 4. Backup before write (the installer layout), then write the draft as the installer would.
+      const jsonPath = join(project.repo_root, 'opencode.json');
+      let backupName: string | null = null;
+      if (disk.state === 'parsed') {
+        backupName = `opencode.json.hulane-opencode.bak.${Date.now()}`;
+        copyFileSync(jsonPath, join(project.repo_root, backupName));
+      }
+      const written = `${JSON.stringify(record.content, null, 2)}\n`;
+      writeFileSync(jsonPath, written, { mode: 0o600 });
+      const contentSha256 = createHash('sha256').update(written).digest('hex');
+      // 5. The draft served its purpose: saving ends it, and the answer says so.
+      drafts.delete(project.id);
+      // REQ-41: the success trace, after the bytes are on disk. A failed insert here is the one
+      // cross-storage window the Gate A ruling settles with a 500: the caller must never read a save
+      // as silently un-audited, and the on-disk state of steps 4–5 is reported in the log.
+      try {
+        auditLine(database, project.id, actor, {
+          operation: 'save', result: 'succeeded', contentSha256, backupFile: backupName,
+        });
+      } catch (error) {
+        request.log.error({ err: error, projectId: project.id, operation: 'save', result: 'succeeded' },
+          'config write audit insert failed after the disk write');
+        return reply.code(500).send({ error: 'The configuration was saved but its audit record failed' });
+      }
+      return { saved: true, contentSha256, backupFile: backupName, draftDiscarded: true };
+    });
 
   app.get<{ Params: { id: string } }>('/api/projects/:id/configuration/backups', async (request, reply) => {
     const project = registeredProject(reply, database, request.params.id);
@@ -488,7 +564,7 @@ export function registerConfigDraftRoutes(app: FastifyInstance, database: () => 
     return { backups, currentSha256: hashDiskState(readDiskConfig(project.repo_root)) };
   });
 
-  app.post<{ Params: { id: string }; Body: { timestamp?: unknown; expectedContentSha256?: unknown } }>(
+  app.post<{ Params: { id: string }; Body: { timestamp?: unknown; expectedContentSha256?: unknown; actor?: unknown } }>(
     '/api/projects/:id/configuration/restore', async (request, reply) => {
       const project = registeredProject(reply, database, request.params.id);
       if (project === null) return reply;
@@ -503,35 +579,54 @@ export function registerConfigDraftRoutes(app: FastifyInstance, database: () => 
       if (!existsSync(backupPath)) {
         return refuse(reply, 404, 'No configuration backup exists for this timestamp', 'backup_not_found');
       }
+      const actor = actorOf(request.body);
+      // REQ-41: the fingerprint of what this restore would write — the backup's bytes once read, the
+      // empty-string hash while unreadable (the hashDiskState precedent for unreadable content). Every
+      // guard-chain refusal records it; nothing has touched the disk yet.
+      let backupSha256 = createHash('sha256').update('').digest('hex');
+      // A refusal's trace is best-effort: the refusal's HTTP face never changes because of the audit,
+      // so a failed insert here is logged and the fixed refusal still answers.
+      const refuseAudited = (status: 400 | 404 | 409, error: string, reason: string): FastifyReply => {
+        try {
+          auditLine(database, project.id, actor, {
+            operation: 'restore', result: 'refused', reason, contentSha256: backupSha256, backupFile: null,
+          });
+        } catch (error) {
+          request.log.error({ err: error, projectId: project.id, operation: 'restore', result: 'refused', reason },
+            'config write audit insert failed on a refused restore');
+        }
+        return refuse(reply, status, error, reason);
+      };
       let backupText: string;
       try { backupText = readFileSync(backupPath, 'utf8'); }
       catch {
-        return refuse(reply, 400, 'The backup content is not readable', 'format_invalid_backup');
+        return refuseAudited(400, 'The backup content is not readable', 'format_invalid_backup');
       }
+      backupSha256 = createHash('sha256').update(backupText).digest('hex');
       let backupValue: unknown;
       try { backupValue = JSON.parse(backupText); }
       catch {
-        return refuse(reply, 400, 'The backup content is not a valid JSON object', 'format_invalid_backup');
+        return refuseAudited(400, 'The backup content is not a valid JSON object', 'format_invalid_backup');
       }
       if (!isObject(backupValue)) {
-        return refuse(reply, 400, 'The backup content is not a valid JSON object', 'format_invalid_backup');
+        return refuseAudited(400, 'The backup content is not a valid JSON object', 'format_invalid_backup');
       }
       const disk = readDiskConfig(project.repo_root);
       // The same guards as the save, against the hash the caller saw when listing the backups.
       if (hashDiskState(disk) !== body.expectedContentSha256) {
-        return refuse(reply, 409, 'The configuration file changed since it was read', 'baseline_conflict');
+        return refuseAudited(409, 'The configuration file changed since it was read', 'baseline_conflict');
       }
       if (existsSync(join(project.repo_root, 'opencode.jsonc'))) {
-        return refuse(reply, 400,
+        return refuseAudited(400,
           'opencode.jsonc exists; the workbench only writes opencode.json and refuses ambiguous layouts',
           'format_jsonc_conflict');
       }
       if (disk.state === 'malformed' || disk.state === 'not_object' || disk.state === 'unreadable') {
-        return refuse(reply, 400, 'The existing opencode.json is not a readable JSON object', 'format_invalid_existing');
+        return refuseAudited(400, 'The existing opencode.json is not a readable JSON object', 'format_invalid_existing');
       }
       const [reason] = restoreRefusalReasons(disk.value, backupValue);
       if (reason !== undefined) {
-        return refuse(reply, 400, PROTECTION_REJECTION_TEXT[reason], reason);
+        return refuseAudited(400, PROTECTION_REJECTION_TEXT[reason], reason);
       }
       // Backup the current file before the restore overwrites it, then write the backup verbatim so
       // the restored bytes hash exactly like the chosen backup's listed hash.
@@ -541,10 +636,32 @@ export function registerConfigDraftRoutes(app: FastifyInstance, database: () => 
         copyFileSync(join(project.repo_root, 'opencode.json'), join(project.repo_root, preRestoreBackup));
       }
       writeFileSync(join(project.repo_root, 'opencode.json'), backupText, { mode: 0o600 });
+      // REQ-41: the success trace, after the bytes are on disk. A failed insert here is the one
+      // cross-storage window the Gate A ruling settles with a 500: the caller must never read a
+      // restore as silently un-audited, and the on-disk state is reported in the log.
+      try {
+        auditLine(database, project.id, actor, {
+          operation: 'restore', result: 'succeeded', contentSha256: backupSha256, backupFile: preRestoreBackup,
+        });
+      } catch (error) {
+        request.log.error({ err: error, projectId: project.id, operation: 'restore', result: 'succeeded' },
+          'config write audit insert failed after the disk write');
+        return reply.code(500).send({ error: 'The configuration was restored but its audit record failed' });
+      }
       return {
         restored: true,
-        contentSha256: createHash('sha256').update(backupText).digest('hex'),
+        contentSha256: backupSha256,
         backupFile: preRestoreBackup,
       };
     });
+
+  // REQ-41: the read-only audit query. The registered-project precheck gates the surface (the same
+  // 400 invalid ID / 404 unknown / 409 unavailable answer the configuration family already gives) and
+  // the query itself is one SELECT: zero writes, and rows that never hold a credential or a local
+  // path — the table stores a bare backup file name, never the repo root.
+  app.get<{ Params: { id: string } }>('/api/projects/:id/configuration/events', async (request, reply) => {
+    const project = registeredProject(reply, database, request.params.id);
+    if (project === null) return reply;
+    return { events: database().configAudit.eventsOf(project.id) };
+  });
 }

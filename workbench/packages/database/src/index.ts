@@ -109,6 +109,11 @@ export type {
 } from './workflow-designer.js';
 export { validateForPublish } from './workflow-publish.js';
 export type { PublishEnvironmentFacts, WorkflowPublishValidation } from './workflow-publish.js';
+export { ConfigAuditRepository } from './config-audit.js';
+export type {
+  ConfigWriteEventRecord, ConfigWriteScope, ConfigWriteOperation, ConfigWriteResult,
+  AppendConfigWriteEventInput,
+} from './config-audit.js';
 export {
   validateWorkflowDefinition, readyStepKeys, STEP_KINDS, DELEGATE_STEP_KINDS, ENVIRONMENT_STEP_KINDS,
 } from './workflow-schema.js';
