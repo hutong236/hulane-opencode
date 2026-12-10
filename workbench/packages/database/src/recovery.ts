@@ -519,7 +519,8 @@ export class RecoveryRepository {
 
   /**
    * The crash-residue scan one recovery round works from, in the order the round consumes it: running
-   * non-delegate steps of still-running runs (delegate kinds stay with the engine's settle scan), then the
+   * non-delegate steps of still-running runs (delegate kinds stay with the engine's settle scan — since
+   * REQ-37 D5 that includes the agent steps delegated under the same deterministic key), then the
    * jobs the queue's own recovery parked at needs_attention, then the workspace rows a crashed prepare left
    * preparing, then the work item link rows whose flush record the crash lost (`issue_pending` stuck — the
    * remote flush may already have succeeded). A step whose run still has a `workflow.advance` job holding an
@@ -531,7 +532,11 @@ export class RecoveryRepository {
    */
   scanCrashResidues(limit: number): CrashResidues {
     if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('limit is a whole number >= 1');
-    const delegateList = DELEGATE_STEP_KINDS.map(kind => `'${kind}'`).join(',');
+    // The delegated kinds whose running steps the recovery channel never judges a crash residue: the schema's
+    // delegate list plus the agent kind the engine delegates under the same `wf-delegate-` key (REQ-37 D5).
+    // The schema list itself is frozen — the extension lives here, with the engine's worker-side list.
+    const delegatedKinds: readonly string[] = [...DELEGATE_STEP_KINDS, 'agent'];
+    const delegateList = delegatedKinds.map(kind => `'${kind}'`).join(',');
     const now = new Date().toISOString();
     const steps = (this.db.prepare(`
       SELECT s.* FROM workflow_steps s JOIN workflow_runs r ON r.id = s.run_id

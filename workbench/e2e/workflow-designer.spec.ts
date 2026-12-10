@@ -7,7 +7,7 @@ import { expect, test } from '@playwright/test';
 /**
  * The REQ-27 (WB-027 CP2) designer acceptance chain on the real dev stack, zero retries: the designer
  * page loads under the seven-part shell (the menu keeps highlighting 工作流中心), a draft is built on
- * the canvas (palette chips, the connect mode's edge, the honest 暂无执行器 badge and its removal),
+ * the canvas (palette chips, the connect mode's edge, the honest state badge and its removal),
  * saved, previewed (the zero-write drawer with the topological order), published through the
  * Popconfirm, and the published workflow then starts by name from the start face — the run freezes the
  * pointer's version and shows up in the runs list. The publish bytes carry no layout fields (D3).
@@ -79,13 +79,14 @@ test('the designer edits, saves, previews, publishes, and the run starts by name
   await expect(page.locator('[data-step-key="design-1"]')).toBeVisible();
   await expect(page.getByLabel('状态条')).toContainText('节点 2/50');
 
-  // The honest state: an agent step carries the 暂无执行器 badge and the sidebar warning; then it goes.
+  // The honest state (REQ-37 D6 收窄): an agent step carries the 只读代理 badge and the sidebar note;
+  // then it goes.
   await page.getByRole('button', { name: '添加Agent' }).click();
   const agentNode = page.locator('[data-step-key="agent-1"]');
   await expect(agentNode).toBeVisible();
-  await expect(agentNode).toContainText('暂无执行器');
+  await expect(agentNode).toContainText('只读代理');
   await agentNode.click();
-  await expect(page.getByLabel('属性侧栏')).toContainText('运行期暂无执行器');
+  await expect(page.getByLabel('属性侧栏')).toContainText('将以只读代理执行');
   await page.getByRole('button', { name: '删除节点' }).click();
   await page.getByRole('button', { name: '确认删除' }).click();
   await expect(page.locator('[data-step-key="agent-1"]')).toHaveCount(0);

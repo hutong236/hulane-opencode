@@ -7,7 +7,7 @@ import { nodeViewModel } from '../src/components/workflow-canvas.js';
 
 /**
  * The designer's node card at the component level (REQ-27 WB-027 CP2): rendered server-side, so the
- * accessibility surface (role, tabindex, aria-label), the honest 暂无执行器 badge, the group color
+ * accessibility surface (role, tabindex, aria-label), the honest per-kind state badge, the group color
  * classes and the validation-error marker are asserted on real markup — no DOM, no canvas library.
  */
 
@@ -25,18 +25,18 @@ test('the card exposes the accessibility baseline on its markup', () => {
   assert.ok(html.includes('anticon-pause-circle'));
 });
 
-test('environment kinds always carry the honest 暂无执行器 badge', () => {
-  for (const [kind, payload] of [
-    ['agent', { agent: 'worker-a' }],
-    ['mcp', { server: 'helper' }],
-    ['project_task', { project: 'cmdb' }],
+test('environment kinds carry their honest per-kind state badge (REQ-37 D6 收窄)', () => {
+  for (const [kind, payload, badge] of [
+    ['agent', { agent: 'worker-a' }, '只读代理'],
+    ['mcp', { server: 'helper' }, '校验执行'],
+    ['project_task', { project: 'cmdb' }, '暂无执行器'],
   ] as const) {
     const vm = nodeViewModel({ key: `e-${kind}`, kind, payload, dependsOn: ['x'] });
     const html = render(createElement(WorkflowNodeCardView, { vm }));
     assert.ok(html.includes('wf-node-env'));
     assert.ok(html.includes('wf-node-badge-honest'));
-    assert.ok(html.includes('暂无执行器'));
-    assert.ok(vm.ariaLabel.includes('暂无执行器'));
+    assert.ok(html.includes(badge));
+    assert.ok(vm.ariaLabel.includes(badge));
   }
 });
 

@@ -54,6 +54,10 @@ function environmentFacts(
       mcpServers: scan.project.mcpServers.map(server => ({
         name: server.name, disabled: server.disabled, protectedEntry: server.protectedEntry,
       })),
+      // The registered-project dimension (REQ-37 D4): read from the workbench's own registry — a source
+      // separate from the configuration discovery — so a `project_task` step's target can be proven to
+      // exist. A registry read that fails fails the whole facts closed, exactly like the discovery.
+      projects: database().projects.list().map(project => ({ id: project.id, slug: project.slug })),
     };
   } catch {
     // The discovery is read-only but the world it reads can be broken: publish refuses rather than degrade.

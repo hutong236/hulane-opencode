@@ -19,7 +19,9 @@ SHALL 钉死：不回收作业租约、不重复委托步骤结算扫描与确�
 workbench-workflow-engine 的恢复通道条款。本规格描述的行为由实读的
 `workbench/packages/database/src/{schema(recovery_operations),recovery,workflows}.ts`、
 `workbench/apps/worker/src/{recovery,workflow-advance}.ts`、`workbench/apps/api/src/recovery.ts` 与
-`workbench/apps/web/src/components/RecoveryPanel.tsx` 校准。
+`workbench/apps/web/src/components/RecoveryPanel.tsx` 校准。REQ-37(WB-027 CP3,工单 #155)把
+委托类 kind 集合的裁决权钉在引擎侧并显式覆盖后续扩入的委托化步骤(agent 等):运行中的委托化
+步骤不判崩溃残留,结算与补入队仍归引擎委托结算链(见分工边界需求第 4 场景)。
 
 ## Requirements
 
@@ -39,8 +41,9 @@ hulane_worktree_create、会话创建、提示词发送);外部事实不可达�
 
 ### Requirement: 与既有租约恢复和调度器恢复的分工边界
 恢复通道 MUST NOT 重复既有恢复语义:不回收作业租约、不自行改变运行中作业状态(除本能力
-定义的人工处置)、不重复 workbench-workflow-engine 的委托步骤结算扫描与确定性键补入队、
-不重复 workbench-cross-project-scheduler 的 settleRunning 结算、不触碰任何
+定义的人工处置)、不重复 workbench-workflow-engine 的委托步骤结算扫描与确定性键补入队
+(委托类 kind 集合以引擎侧为准,含后续扩入的委托化步骤)、不重复
+workbench-cross-project-scheduler 的 settleRunning 结算、不触碰任何
 waiting_approval(作业/门禁步骤/调度任务)且不回写 work_items.status(D3);审批超时
 收割仍归 approval.expire,租约回收仍归作业队列。
 
@@ -55,6 +58,10 @@ waiting_approval(作业/门禁步骤/调度任务)且不回写 work_items.status
 #### Scenario: waiting_approval 不触碰
 - WHEN 存在 waiting_approval 的作业、门禁步骤或调度任务
 - THEN 恢复通道不改变其状态,也不停止其推进
+
+#### Scenario: 委托化 kind 的运行步骤不被判残留
+- WHEN 恢复扫描遇到运行中的委托化 kind(agent 等)步骤
+- THEN 不判为崩溃残留,其结算与补入队仍归引擎委托结算链
 
 ### Requirement: 崩溃残留步骤确定性重放与危险分级
 对执行载体崩溃遗留的 running 步骤,恢复通道 SHALL 只按冻结载荷分级:确定性步骤(条件

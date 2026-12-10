@@ -268,6 +268,11 @@ test('the scan sees exactly the crash residues: running non-delegate steps of li
     const delegateRun = seedRun(f.database, [
       { key: 'intake', kind: 'intake', payload: { instruction: 'x' } }, { key: 'end', kind: 'condition', payload: { expression: 'true' } },
     ]);
+    // REQ-37 D5: an agent step is a delegated kind too — the engine settles it from its wf-delegate job,
+    // so a running one must never be judged a crash residue here.
+    const agentRun = seedRun(f.database, [
+      { key: 'agent-step', kind: 'agent', payload: { agent: 'worker-a', instruction: 'x' } },
+    ]);
     const { runId: codeRun, itemId: codeItem } = seedRun(f.database, [
       { key: 'code', kind: 'code', payload: { command: 'node --version' } },
       { key: 'test', kind: 'test', payload: { command: 'node --version' } },
@@ -278,6 +283,7 @@ test('the scan sees exactly the crash residues: running non-delegate steps of li
     ]);
     // The delegate step is running in a live run: the engine's settle scan owns it, the recovery scan does not see it.
     forceRunning(f.database, delegateRun.runId, 'intake');
+    forceRunning(f.database, agentRun.runId, 'agent-step');
     // Every non-delegate kind runs in the other run: all five are the recovery scan's business.
     for (const key of ['code', 'test', 'cond', 'wt', 'pr', 'gate']) forceRunning(f.database, codeRun, key);
     // One job the queue's own recovery parked, one still in flight.
@@ -299,7 +305,7 @@ test('the scan sees exactly the crash residues: running non-delegate steps of li
 
     const residues = f.database.recovery.scanCrashResidues(50);
     assert.deepEqual(residues.steps.map(step => step.step_key), ['code', 'test', 'cond', 'wt', 'pr', 'gate'],
-      'the delegate-kind step is excluded; every non-delegate running step of a live run is included');
+      'the delegate-kind steps (intake and the agent kind alike) are excluded; every non-delegate running step of a live run is included');
     assert.deepEqual(residues.jobs.map(job => job.id), [parkedJob], 'only the needs_attention job is a residue');
     assert.deepEqual(residues.workspaces.map(row => row.id), [preparingWorkspace]);
     // The limit bounds each class.

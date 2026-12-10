@@ -32,7 +32,9 @@ const { Text, Paragraph } = Typography;
  * per-kind property sidebar, the status bar and the preview / template-library drawers. Layout
  * coordinates persist in the draft document only and never travel in published bytes (D3); the
  * environment-facts source is the draft's own binding, the explicit project select being the override
- * (D4); the honest states (暂无执行器 / fail-closed) are presented as they are (D5). The preview and
+ * (D4); the honest states are presented as they are — since REQ-37 (D6 收窄) an agent step is annotated
+ * as running through the proven read-only agent and an mcp step as validating against the host's
+ * read-only status list, while project_task keeps its 暂无执行器 fail-closed annotation. The preview and
  * its simulated advance are zero-write presentations over the stored draft bytes, never over a
  * hypothetical backend.
  */
@@ -737,7 +739,13 @@ export function WorkflowDesignerPanel() {
             {invalidKeys.has(selectedStep.key) && <Alert type="error" showIcon role="alert"
               message="该节点存在校验错误"
               description={serverErrors.filter(error => error.startsWith(`${selectedStep.key}:`)).join('；')} />}
-            {(selectedStep.kind === 'agent' || selectedStep.kind === 'mcp' || selectedStep.kind === 'project_task') &&
+            {selectedStep.kind === 'agent' &&
+              <Alert type="info" showIcon
+                message="将以只读代理执行：有指令时委托只读代理作业，无指令记录态结算" />}
+            {selectedStep.kind === 'mcp' &&
+              <Alert type="info" showIcon
+                message="将以校验型执行：只读宿主状态列表，未持有或非 connected 失败关闭" />}
+            {selectedStep.kind === 'project_task' &&
               <Alert type="warning" showIcon message="运行期暂无执行器：推进到此将失败关闭" />}
             {deleteCandidate === selectedStep.key && <Alert type="warning" showIcon
               message={`确认删除节点 ${selectedStep.key}？`}
@@ -799,7 +807,8 @@ export function WorkflowDesignerPanel() {
                   children: <span>
                     <Tag>{entry.key}</Tag>
                     <Tag color={entry.tone === 'gate' ? 'gold' : entry.tone === 'no-executor' ? 'orange'
-                      : entry.tone === 'condition' ? 'purple' : 'default'}>{entry.note}</Tag>
+                      : entry.tone === 'condition' ? 'purple' : entry.tone === 'readonly-agent' ? 'green'
+                        : entry.tone === 'validate' ? 'blue' : 'default'}>{entry.note}</Tag>
                   </span>,
                 }))} />
               {simulation.stopsAtGate !== null &&

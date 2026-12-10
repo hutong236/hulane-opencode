@@ -155,6 +155,24 @@ test('publish routes: the environment-facts matrix lands or refuses exactly as d
     method: 'POST', url: `/api/workflows/designer/drafts/${ghost.id}/publish`, payload: { projectId: f.projectId },
   });
   assert.equal(refusedGhost.statusCode, 400);
+  // REQ-37 D4: a project_task step targeting the registered project (by slug) publishes; the registry
+  // rides the same assembled facts, so no explicit facts ever travel the wire.
+  const task = await (await f.createDraft({
+    name: 'matrix-task', document: { steps: [{ key: 'hand', kind: 'project_task', payload: { project: 'target' } }] },
+  })).json();
+  const okTask = await f.app.inject({
+    method: 'POST', url: `/api/workflows/designer/drafts/${task.id}/publish`, payload: { projectId: f.projectId },
+  });
+  assert.equal(okTask.statusCode, 200, okTask.body);
+  // A target outside the registered projects refuses, nothing lands.
+  const ghostTask = await (await f.createDraft({
+    name: 'matrix-task-ghost', document: { steps: [{ key: 'hand', kind: 'project_task', payload: { project: 'ghost-project' } }] },
+  })).json();
+  const refusedGhostTask = await f.app.inject({
+    method: 'POST', url: `/api/workflows/designer/drafts/${ghostTask.id}/publish`, payload: { projectId: f.projectId },
+  });
+  assert.equal(refusedGhostTask.statusCode, 400);
+  assert.match(refusedGhostTask.json().errors.join('; '), /不在注册项目清单内/);
   // No project, but the document carries agent/mcp steps: fail-closed, nothing lands.
   const noFacts = await (await f.createDraft({ name: 'matrix-nofacts', document: WITH_AGENT })).json();
   const refusedNoFacts = await f.app.inject({
@@ -162,7 +180,7 @@ test('publish routes: the environment-facts matrix lands or refuses exactly as d
   });
   assert.equal(refusedNoFacts.statusCode, 400);
   assert.match(refusedNoFacts.json().errors.join('; '), /fail-closed/);
-  assert.equal(countOf(f.db, 'workflow_definitions'), before + 2);
+  assert.equal(countOf(f.db, 'workflow_definitions'), before + 3);
   // A document without agent/mcp steps publishes without any project.
   const plain = await (await f.createDraft({ name: 'matrix-plain', document: SIMPLE })).json();
   const okPlain = await f.app.inject({

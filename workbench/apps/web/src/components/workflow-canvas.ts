@@ -326,7 +326,8 @@ export function dependsOnCandidates(
  * topological order uses (readyStepKeys semantics), annotated per step. Nothing here touches storage —
  * it is a presentation over the document the drawer already holds.
  */
-export type AdvanceTone = 'delegate' | 'collab' | 'exec' | 'gate' | 'condition' | 'no-executor';
+export type AdvanceTone =
+  | 'delegate' | 'collab' | 'exec' | 'gate' | 'condition' | 'readonly-agent' | 'validate' | 'no-executor';
 
 export interface AdvanceAnnotation {
   key: string;
@@ -362,10 +363,26 @@ function annotate(step: { key: string; kind: string; payload?: Record<string, un
       : '条件表达式评估，命中则跳过';
     return { ...base, tone: 'condition', note: `条件评估：${target}` };
   }
-  if (step.kind === 'agent' || step.kind === 'mcp' || step.kind === 'project_task') {
-    const named = step.kind === 'agent' ? payloadText(step.payload, 'agent')
-      : step.kind === 'mcp' ? payloadText(step.payload, 'server')
-      : payloadText(step.payload, 'project');
+  if (step.kind === 'agent') {
+    // REQ-37 (D6 收窄): agent steps have an executor since CP3 — the annotation says so honestly. The
+    // executor is always the proven read-only agent (D1=a); the named agent is never executed.
+    const named = payloadText(step.payload, 'agent');
+    const instructed = payloadText(step.payload, 'instruction') !== '';
+    return instructed
+      ? { ...base, tone: 'readonly-agent', note: `将以只读代理执行（${named}）：委托只读代理作业并回填结算` }
+      : { ...base, tone: 'collab', note: `记录态结算（${named}）：无指令，不入队作业` };
+  }
+  if (step.kind === 'mcp') {
+    // REQ-37 (D6 收窄): mcp steps validate against the host's own read-only status list — no business tool,
+    // no process; a host that is not held (or an entry that is not connected) fails closed.
+    const named = payloadText(step.payload, 'server');
+    return {
+      ...base, tone: 'validate',
+      note: `将以校验型执行（${named}）：只读宿主状态列表，未持有或非 connected 失败关闭`,
+    };
+  }
+  if (step.kind === 'project_task') {
+    const named = payloadText(step.payload, 'project');
     return {
       ...base, tone: 'no-executor',
       note: `暂无执行器${named === '' ? '' : `（${named}）`}：推进到此将失败关闭`,
@@ -427,7 +444,7 @@ export interface WorkflowNodeViewModel {
   group: (typeof STEP_KIND_GROUPS)[number];
   title: string;
   icon: string;
-  /** The honest badge: env kinds always carry 「暂无执行器」; delegate kinds a small 委托 dot. */
+  /** The honest badge: agent 只读代理, mcp 校验执行, project_task 暂无执行器; delegate kinds a 委托 dot. */
   badge: string | null;
   /** The mono payload summary line under the title. */
   summary: string;
@@ -465,10 +482,12 @@ export function nodeViewModel(step: {
     const skipWhen = payload !== undefined ? (payload as { skip_when?: { step?: unknown } }).skip_when : undefined;
     summary += ` · ${skipWhen !== undefined && typeof skipWhen.step === 'string' ? `跳过观察 ${skipWhen.step}` : '表达式评估'}`;
   } else if (kind === 'agent') {
-    badge = '暂无执行器';
+    // REQ-37 (D6 收窄): agent steps run — always through the proven read-only agent (D1=a), so the badge
+    // says what will execute rather than pretending no executor exists.
+    badge = '只读代理';
     summary += ` · agent ${truncate(text('agent'), 16)}`;
   } else if (kind === 'mcp') {
-    badge = '暂无执行器';
+    badge = '校验执行';
     summary += ` · server ${truncate(text('server'), 16)}`;
   } else if (kind === 'project_task') {
     badge = '暂无执行器';
