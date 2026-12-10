@@ -27,6 +27,19 @@ function queryOf(request: FastifyRequest): EventQuery | null {
 /** One frame line's value: a newline smuggled in would split the frame, so it is folded away. */
 const lineValue = (value: string): string => value.replace(/[\r\n]+/g, ' ');
 
+/** The nameable kind of an error (`EPIPE`, `SQLITE_BUSY`), or `unknown` when it has none. */
+const codeOf = (error: unknown): string => {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' ? code : 'unknown';
+};
+
+/**
+ * The one-line reason of an error, safe to log: newlines folded, and any absolute path value folded away —
+ * a log line names the failure, it never echoes a credential or a local path.
+ */
+const reasonOf = (error: unknown): string =>
+  lineValue(error instanceof Error ? error.message : 'unknown error').replace(/(?:\/[^\s'"`]+)+/g, '<path>');
+
 function frameOf(event: ExecutionEventEnvelope): string {
   // The `id` is the cursor a reconnecting reader sends back as Last-Event-ID; `event` names the kind a page
   // renders by; `data` is the whole envelope, payload included. The kind and the source are folded to one
@@ -50,7 +63,18 @@ export function registerExecutionEventRoutes(app: FastifyInstance, database: () 
     reply.hijack();
     // The reader going away is what ends the stream; a request's own `close` says only that its body was read.
     let open = true;
-    const stop = (): void => { open = false; clearInterval(poll); clearInterval(heartbeat); };
+    // A stop is more than forgetting the timers: the answer was hijacked, so nobody else closes it. A stop
+    // that only cleared the timers left the socket hanging — no frames, no heartbeats, no end — with the
+    // reader waiting forever. So a stop also ends the answer itself: skipped when it already ended or the
+    // socket is gone (the usual reader hang-up), with the end's own error routed into its callback, since a
+    // connection that is dying under us must not turn the stop into a crash.
+    const stop = (): void => {
+      open = false;
+      clearInterval(poll);
+      clearInterval(heartbeat);
+      reply.raw.off('close', stop);
+      if (!reply.raw.writableEnded && !reply.raw.destroyed) reply.raw.end(() => undefined);
+    };
     reply.raw.on('close', stop);
     reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
     // The head goes out with the first bytes, not with the first event: a reader that waits for the answer and
@@ -74,7 +98,13 @@ export function registerExecutionEventRoutes(app: FastifyInstance, database: () 
           reply.raw.write(frameOf(event));
           cursor = event.seq;
         }
-      } catch { stop(); }
+      } catch (error) {
+        // The stream is over either way, but why it is over is not to be swallowed: the kind and the reason
+        // go to the request's log, and neither a credential nor a local path travels with them.
+        reply.log.warn({ code: codeOf(error), reason: reasonOf(error) },
+          'execution event stream stopped: a stream read or write failed');
+        stop();
+      }
     }, STREAM_POLL_MS);
     const heartbeat = setInterval(() => {
       if (open && !reply.raw.destroyed) reply.raw.write(': heartbeat\n\n');
