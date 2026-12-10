@@ -71,9 +71,10 @@ test('a version-10 database gains the engine columns on the next start: its scaf
       [18, 'test_runs'],
       [19, 'requirement_acceptance'],
       [20, 'workflow_designer'],
+      [21, 'workflow_publish_draft_deleted'],
     ]);
     // Migrations 13–15 land with it: 1–12 keep their bytes, the file's version says 15.
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 20);
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 21);
     assert.equal(applyMigrations(database.connection), BASE_MIGRATIONS.length);
     // The run gains its frozen-definition columns; the steps gain the DAG, the timeout, the output and the skip reason.
     const runColumns = columnsOf(database.connection, 'workflow_runs').map(column => column.name);

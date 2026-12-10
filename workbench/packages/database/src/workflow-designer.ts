@@ -73,7 +73,8 @@ export interface WorkflowPublishedRecord {
   actor: string;
 }
 
-export type WorkflowPublishAction = 'draft_saved' | 'published' | 'rolled_back' | 'imported' | 'exported';
+export type WorkflowPublishAction =
+  | 'draft_saved' | 'published' | 'rolled_back' | 'imported' | 'exported' | 'draft_deleted';
 
 export interface WorkflowPublishEventRecord {
   id: string;
@@ -243,9 +244,27 @@ export class WorkflowDesignerRepository {
     return this.findDraft(draftId)!;
   }
 
-  /** Deletes the draft row only. The audit keeps the draft's history; definitions and runs are untouched. */
-  deleteDraft(draftId: string): boolean {
-    return this.db.prepare('DELETE FROM workflow_drafts WHERE id = ?').run(draftId).changes === 1;
+  /**
+   * Deletes the draft row and appends its `draft_deleted` audit event in one BEGIN IMMEDIATE transaction
+   * (REQ-40): the event payload `{ draft_id, revision, project_id }` is read from the draft row before the
+   * delete lands, so the audit keeps at least the shape of what vanished (the document bytes themselves are
+   * deliberately not snapshotted). An unknown draft id deletes nothing and appends nothing — it answers
+   * false. The draft's history, definitions and runs are untouched.
+   */
+  deleteDraft(draftId: string, actor: string): boolean {
+    if (typeof actor !== 'string' || !actor.trim() || actor.length > 100) {
+      throw new Error('An actor is 1–100 characters');
+    }
+    const now = new Date().toISOString();
+    return this.db.transaction((): boolean => {
+      const draft = this.db.prepare(`${SELECT_DRAFT} WHERE id = ?`).get(draftId) as DraftRow | undefined;
+      if (draft === undefined) return false;
+      this.db.prepare('DELETE FROM workflow_drafts WHERE id = ?').run(draftId);
+      this.appendEvent(draft.name, 'draft_deleted', {
+        draft_id: draftId, revision: draft.revision, project_id: draft.project_id,
+      }, actor, now);
+      return true;
+    }).immediate();
   }
 
   findDraft(draftId: string): WorkflowDraftRecord | null {

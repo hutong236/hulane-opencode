@@ -109,6 +109,53 @@ test('draft routes: create, list, get, CAS patch, delete, and the not-found mapp
   assert.equal(removedAgain.statusCode, 404);
 });
 
+test('draft deletion joins the audit: the 204 names its actor, the 404 lands nothing, and the events route reads without writing', async (t) => {
+  const f = await setup('wb-api-designer-audit-');
+  t.after(() => f.dispose());
+  const created = await f.createDraft({ name: 'audit-flow' });
+  const draft = created.json();
+  // The 204 response face is unchanged, and the actor rides the optional body (the web client sends none
+  // and the route answers as the web default).
+  const noBody = await f.app.inject({ method: 'DELETE', url: `/api/workflows/designer/drafts/${draft.id}` });
+  assert.equal(noBody.statusCode, 204);
+  assert.equal(noBody.body, '');
+  const events = await f.app.inject({ url: '/api/workflows/designer/events' });
+  assert.equal(events.statusCode, 200);
+  type EventRow = { id: string; name: string; action: string; detail: Record<string, unknown>; actor: string; created_at: string };
+  const trailOf = (response: { json: () => unknown }): EventRow[] =>
+    (response.json() as { events: EventRow[] }).events;
+  assert.deepEqual(trailOf(events).map(row => [row.name, row.action, row.actor]), [
+    ['audit-flow', 'draft_saved', 'alice'],
+    ['audit-flow', 'draft_deleted', 'web'],
+  ]);
+  assert.deepEqual(trailOf(events).at(-1)!.detail, {
+    draft_id: draft.id, revision: 1, project_id: null,
+  });
+  // A 404 deletion lands no event.
+  const missing = await f.app.inject({
+    method: 'DELETE', url: '/api/workflows/designer/drafts/00000000-0000-4000-8000-000000000001',
+    payload: { actor: 'bob' },
+  });
+  assert.equal(missing.statusCode, 404);
+  assert.equal(trailOf(await f.app.inject({ url: '/api/workflows/designer/events' })).length, 2);
+  // The name filter narrows to one workflow; an unknown name answers an empty list, an invalid name is 400.
+  const other = await (await f.createDraft({ name: 'quiet-flow' })).json();
+  assert.equal(other.name, 'quiet-flow');
+  const filtered = await f.app.inject({ url: '/api/workflows/designer/events?name=quiet-flow' });
+  assert.equal(filtered.statusCode, 200);
+  assert.deepEqual(trailOf(filtered).map(row => [row.name, row.action]), [['quiet-flow', 'draft_saved']]);
+  const empty = await f.app.inject({ url: '/api/workflows/designer/events?name=nobody-flow' });
+  assert.equal(empty.statusCode, 200);
+  assert.deepEqual(trailOf(empty), []);
+  const invalid = await f.app.inject({ url: '/api/workflows/designer/events?name=NOT_A_NAME' });
+  assert.equal(invalid.statusCode, 400);
+  // The route is read-only: the whole trail and the drafts answer identically after every query above.
+  const after = await f.app.inject({ url: '/api/workflows/designer/events' });
+  assert.deepEqual(trailOf(after), [...trailOf(events), ...trailOf(filtered)]);
+  const drafts = await f.app.inject({ url: '/api/workflows/designer/drafts' });
+  assert.deepEqual((drafts.json() as { drafts: Array<{ name: string }> }).drafts.map(row => row.name), ['quiet-flow']);
+});
+
 test('publish routes: the environment-facts matrix lands or refuses exactly as discovered', async (t) => {
   const f = await setup('wb-api-designer-matrix-');
   t.after(() => f.dispose());
