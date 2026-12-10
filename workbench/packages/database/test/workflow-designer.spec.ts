@@ -35,6 +35,7 @@ const FACTS: PublishEnvironmentFacts = {
 const SIMPLE = { steps: [{ key: 'intake', kind: 'intake' }] };
 const WITH_AGENT = { steps: [{ key: 'run', kind: 'agent', payload: { agent: 'worker-a' } }] };
 const WITH_MCP = { steps: [{ key: 'call', kind: 'mcp', payload: { server: 'helper' } }] };
+const WITH_PROJECT = { steps: [{ key: 'hand', kind: 'project_task', payload: { project: 'cmdb' } }] };
 
 const sha256Of = (value: unknown): string =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -248,6 +249,53 @@ test('publishing is fail-closed: every rejection lands nothing and reports the i
   assert.equal(f.countOf('workflow_definitions'), before.definitions);
   assert.equal(f.designer.eventsOf().length, before.events + cases.length);
   assert.equal(f.designer.eventsOf().filter(row => row.action === 'published').length, 0);
+});
+
+test('project_task targets must be registered projects (REQ-37 D4): present publishes, absent or unknown facts refuse, nothing lands', (t) => {
+  const f = fixture('wb-designer-projects-');
+  t.after(() => f.dispose());
+  const registered = [{ id: f.cmdb.id, slug: f.cmdb.slug }];
+  // Present: the target project by slug (and by id) publishes and lands the pointer.
+  for (const project of [f.cmdb.slug, f.cmdb.id]) {
+    const draft = f.designer.createDraft({
+      name: `pt-ok-${project === f.cmdb.slug ? 'slug' : 'id'}`, source: 'blank', actor: 'alice',
+      document: { steps: [{ key: 'hand', kind: 'project_task', payload: { project } }] },
+    });
+    const published = f.designer.publish(draft.id, 'alice', {
+      facts: { ...FACTS, projects: registered },
+    });
+    assert.equal(published.pointer.name.startsWith('pt-ok-'), true);
+  }
+  // Absent: an unregistered project refuses; unknown facts (a pre-REQ-37 caller's facts without the
+  // dimension) refuse the document too; with the dimension present, the project error reports alongside
+  // the agent error in one itemized answer.
+  const before = { definitions: f.countOf('workflow_definitions') };
+  const rejections: Array<{ document: unknown; facts: PublishEnvironmentFacts; error: RegExp }> = [
+    { document: { steps: [{ key: 'hand', kind: 'project_task', payload: { project: 'ghost-project' } }] },
+      facts: { ...FACTS, projects: registered }, error: /不在注册项目清单内/ },
+    { document: WITH_PROJECT, facts: FACTS, error: /注册项目清单不可用[\s\S]*fail-closed/ },
+    { document: { steps: [
+        { key: 'hand', kind: 'project_task', payload: { project: 'ghost-project' } },
+        { key: 'run', kind: 'agent', payload: { agent: 'ghost-agent' } },
+      ] }, facts: { ...FACTS, projects: registered },
+      error: /agent "ghost-agent" 不在[\s\S]*不在注册项目清单内/ },
+  ];
+  for (const [index, item] of rejections.entries()) {
+    const draft = f.designer.createDraft({
+      name: `pt-no-${index}`, source: 'blank', actor: 'alice', document: item.document,
+    });
+    assert.throws(
+      () => f.designer.publish(draft.id, 'alice', { facts: item.facts }),
+      (error: unknown) => error instanceof WorkflowDefinitionInvalidError && item.error.test(error.message),
+      `case ${index}`,
+    );
+    assert.equal(f.designer.publishedPointer(`pt-no-${index}`), null, `case ${index} pointer`);
+  }
+  // A document without project_task steps publishes exactly as before, with or without the dimension.
+  const plain = f.designer.createDraft({ name: 'pt-plain', source: 'blank', actor: 'alice', document: WITH_MCP });
+  assert.equal(f.designer.publish(plain.id, 'alice', { facts: FACTS }).pointer.name, 'pt-plain');
+  // After the snapshot only the plain publish landed: the rejections landed nothing.
+  assert.equal(f.countOf('workflow_definitions'), before.definitions + 1);
 });
 
 test('a rollback moves only the pointer: definitions and frozen runs keep every byte', (t) => {

@@ -184,14 +184,16 @@ test('coordination kinds record themselves; a failing delegate carries its reaso
   } finally { await runtime.stop(); f.dispose(); }
 });
 
-test('the new environment kinds fail closed: no executor means a failed step with a readable reason, successors stay pending', async () => {
+test('the no-executor environment kinds fail closed: agent records, mcp/project_task fail with a readable reason, successors stay pending', async () => {
   const f = fixture('wb-adv-envkinds-');
   const runtime = new WorkerRuntime({ workerId: 'envkind-worker', pollIntervalMs: 50, database: f.database });
   runtime.handle('workflow.advance', createWorkflowAdvanceHandler(f.database));
   try {
-    // REQ-31 (WB-027 CP1): the schema accepts agent/mcp/project_task steps and they publish fine, but the
-    // advance engine registers no executor for them yet. A run that reaches one fails the step with the
-    // human-readable no-executor reason and stops — the successor never sneaks past a failed step.
+    // REQ-37 (D1=a/D2=c/D3=c) updated semantics: an agent step without an instruction stays on the
+    // recorded settlement like the coordination kinds; mcp and project_task still have no executor in
+    // this bare handler (the production worker registers the mcp delegate), so a run that reaches one
+    // fails the step with the human-readable no-executor reason and stops — the successor never sneaks
+    // past a failed step.
     const definition = f.database.workflows.createDefinition('envkinds-flow', {
       steps: [
         { key: 'intake', kind: 'intake' },
@@ -204,12 +206,12 @@ test('the new environment kinds fail closed: no executor means a failed step wit
     await runtime.turn();
     const detail = f.database.workflows.detail(run.id)!;
     const agentStep = detail.steps.find(step => step.step_key === 'agent-step')!;
-    assert.equal(agentStep.status, 'failed');
-    assert.match(agentStep.error!, /agent.*没有已注册的执行器/);
-    assert.equal(detail.steps.find(step => step.step_key === 'after')!.status, 'pending');
-    assert.equal(detail.run.status, 'failed');
+    assert.equal(agentStep.status, 'succeeded');
+    assert.deepEqual(agentStep.output, { recorded: { agent: 'worker-a' } });
+    assert.equal(detail.steps.find(step => step.step_key === 'after')!.status, 'succeeded');
+    assert.equal(detail.run.status, 'succeeded');
 
-    // The same shape for the mcp and project_task kinds: each fails on its own no-executor branch.
+    // The same fail-closed shape for the mcp and project_task kinds: each fails on its own no-executor branch.
     for (const [index, kind] of ['mcp', 'project_task'].entries()) {
       const payload = kind === 'mcp' ? { server: 'helper' } : { project: 'cmdb' };
       const next = f.database.workflows.createDefinition(`envkind-${kind}`, {

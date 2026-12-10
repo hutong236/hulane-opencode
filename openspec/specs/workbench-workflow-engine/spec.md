@@ -18,6 +18,10 @@ REQ-31(WB-027 CP1)增补草稿/发布状态机:独立草稿存储、发布级校
 REQ-27(WB-027 CP2,工单 #153)增补设计器画布与指针接线:画布↔steps 双向转换纯函数、
 发布/预览环境事实取草稿绑定优先(显式覆盖兼容)、调度通道指针行补写、按名称启动缺省取
 指针版本、零写入模拟推进呈现(见对应需求;实现层补充记归档 decisions.md)。
+REQ-37(WB-027 CP3,工单 #155)增补三类步骤执行器:agent 步骤经已证明只读代理真实执行
+(确定性幂等键委托与结算,具名 agent 仅作发布校验)、mcp 步骤只读校验执行(宿主状态列表,
+零进程零业务工具)、发布期注册项目事实(D4)与 project_task 维持失败关闭(D3),见对应需求
+(实现层补充记归档 decisions.md)。
 
 ## Requirements
 
@@ -295,9 +299,10 @@ failed/cancelled/needs_attention 时步骤以透传的作业错误(截 2000)结�
 
 发布校验 SHALL 在既有 schema 校验之上追加:condition 的 skip_when 引用的步骤 MUST 存在于文档;
 agent 步骤具名的 agent 与 mcp 步骤具名的 server MUST 在目标项目的已发现清单内、非受保护
-(hulane-control)且非 disabled;目标项目 SHALL 优先取草稿自身绑定的 project_id,请求显式提供时
-作为覆盖;定义含 agent/mcp 步骤而环境发现不可用且无目标项目可取时 MUST 拒绝发布;推进遇无执行
-器的新类型步骤 MUST 保持失败关闭,不静默跳过。
+(hulane-control)且非 disabled;project_task 步骤的目标项目 MUST 在注册项目清单内;目标项目
+SHALL 优先取草稿自身绑定的 project_id,请求显式提供时作为覆盖;定义含环境类步骤而环境发现
+不可用且无目标项目可取时 MUST 拒绝发布;推进遇无执行器的步骤类型 MUST 保持失败关闭,不静默
+跳过。
 
 #### Scenario: 缺失 Agent 拒绝发布
 
@@ -323,6 +328,11 @@ agent 步骤具名的 agent 与 mcp 步骤具名的 server MUST 在目标项目�
 
 - WHEN 发布未显式提供 projectId 且草稿绑定 project_id
 - THEN 环境事实按该绑定项目组装,校验语义与显式提供一致
+
+#### Scenario: 目标项目不存在拒绝发布
+
+- WHEN 发布含 project_task 步骤且目标项目不在注册项目清单
+- THEN 发布被拒,不落任何行
 
 ### Requirement: 当前发布版本指针与历史回滚
 
@@ -384,17 +394,67 @@ agent 步骤具名的 agent 与 mcp 步骤具名的 server MUST 在目标项目�
 ### Requirement: 新步骤类型与发布期载荷校验
 
 schema SHALL 接受 agent、mcp、project_task 三类步骤并校验其载荷形状(具名 1–100 字符,agent 的
-instruction 沿用 1–20000 边界);运行推进到无执行器的该类步骤 SHALL 失败并留人可读原因。
+instruction 沿用 1–20000 边界);运行推进时三类步骤 SHALL 按注册执行器区分语义:agent 步骤经
+已证明只读代理真实执行并以确定性幂等键委托与结算,mcp 步骤仅以宿主只读列表状态做校验型结算,
+project_task 步骤在权限链设计落地前 SHALL 保持失败关闭;任一执行失败 SHALL 留人可读原因且后继
+保持 pending,不静默跳过。
 
 #### Scenario: 新类型载荷形状校验
 
 - WHEN 发布的 agent/mcp/project_task 步骤载荷缺具名或超长
 - THEN 校验拒绝并逐项报错
 
-#### Scenario: 无执行器的新类型推进失败关闭
+#### Scenario: agent 步骤委托执行与幂等结算
 
-- WHEN 运行推进到 agent/mcp/project_task 步骤且无注册执行器
-- THEN 步骤失败并留人可读原因,后继保持 pending
+- WHEN 运行到达带合法 instruction 的 agent 步骤
+- THEN 以确定性幂等键入队只读代理执行作业,同键重放不产生第二条作业,成功结算回填执行证据
+
+#### Scenario: agent 执行时点漂移失败关闭
+
+- WHEN agent 步骤具名的 agent 在执行时点不存在或不可用
+- THEN 步骤以人可读原因失败,后继保持 pending,留审计事件,不静默跳过
+
+#### Scenario: mcp 步骤校验型执行结算与失败关闭
+
+- WHEN 运行到达 mcp 步骤且目标 server 宿主状态为 connected
+- THEN 以状态证据结算成功;disabled、failed、受保护条目或宿主未持有任一命中则失败关闭
+
+#### Scenario: project_task 推进失败关闭
+
+- WHEN 运行推进到 project_task 步骤
+- THEN 步骤以人可读原因失败,后继保持 pending,不静默跳过
+
+### Requirement: agent 步骤经已证明只读代理真实执行
+
+agent 步骤的执行 SHALL 经既有作业链委托给只读证明通过的 workbench-readonly 代理:执行前只读
+证明失败 SHALL 不派发任务并以人可读原因失败;成功结算 SHALL 回填作业与会话锚点及实际执行的
+agent 标识;全过程 MUST NOT 出现具名非只读 agent 执行。
+
+#### Scenario: 只读证明失败不派发任务
+
+- WHEN 执行前只读证明未通过
+- THEN 不派发执行任务,步骤以人可读原因失败,后继保持 pending
+
+#### Scenario: 成功结算回填实际执行 agent
+
+- WHEN 只读代理执行成功
+- THEN 步骤结算回填作业与会话锚点及实际执行的 agent 标识,与实际执行者一致
+
+### Requirement: mcp 步骤只读校验执行
+
+mcp 步骤的执行 SHALL 仅读取宿主服务器的连接状态列表做校验型结算:MUST NOT 执行任何条目声明
+的命令,MUST NOT 调用任何业务工具,MUST NOT 启动或终止任何进程;宿主服务未持有时 SHALL 失败
+关闭并如实呈现,不得为执行而启动服务。
+
+#### Scenario: 零进程拉起零业务工具调用
+
+- WHEN mcp 步骤执行前后对比系统进程与工具调用
+- THEN 无任何进程被拉起或终止,无任何业务工具被调用
+
+#### Scenario: 宿主未持有时失败关闭
+
+- WHEN 工作台未持有目标项目的宿主服务而运行到达 mcp 步骤
+- THEN 步骤以人可读原因失败关闭,不为执行启动服务
 
 ### Requirement: 设计器画布与文档互转
 

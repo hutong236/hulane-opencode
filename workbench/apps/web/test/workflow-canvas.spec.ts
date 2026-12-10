@@ -254,29 +254,60 @@ test('the simulated advance annotates gates, conditions, executors and honest fa
       { key: 'start', kind: 'intake', payload: { instruction: '跑' } },
       { key: 'decide', kind: 'condition', dependsOn: ['start'], payload: { skip_when: { step: 'start', field: 'ok', equals: 'yes' } } },
       { key: 'hold', kind: 'gate', dependsOn: ['decide'], payload: { gate_kind: 'approval' } },
-      { key: 'agent', kind: 'agent', dependsOn: ['hold'], payload: { agent: 'worker-a' } },
-      { key: 'record', kind: 'worktree', dependsOn: ['agent'] },
+      { key: 'agent', kind: 'agent', dependsOn: ['hold'], payload: { agent: 'worker-a', instruction: '看' } },
+      { key: 'check', kind: 'mcp', dependsOn: ['agent'], payload: { server: 'helper' } },
+      { key: 'record', kind: 'worktree', dependsOn: ['check'] },
     ],
   };
   const simulated = simulateAdvance(doc.steps);
   assert.equal(simulated.stopsAtGate, 'hold');
-  assert.equal(simulated.failsClosedAt, 'agent');
+  // REQ-37 (D6 收窄): only project_task still fails a run closed; agent and mcp have executors now.
+  assert.equal(simulated.failsClosedAt, null);
   const notes = new Map(simulated.timeline.map(entry => [entry.key, entry.note] as const));
+  const tones = new Map(simulated.timeline.map(entry => [entry.key, entry.tone] as const));
   assert.ok(notes.get('hold')?.includes('门禁停等'));
   assert.ok(notes.get('decide')?.includes('skip_when'));
-  assert.ok(notes.get('agent')?.includes('暂无执行器'));
-  assert.ok(notes.get('agent')?.includes('失败关闭'));
+  assert.ok(notes.get('agent')?.includes('将以只读代理执行'));
+  assert.equal(tones.get('agent'), 'readonly-agent');
+  assert.ok(notes.get('check')?.includes('将以校验型执行'));
+  assert.equal(tones.get('check'), 'validate');
   assert.ok(notes.get('start')?.includes('委托 opencode 作业'));
   assert.ok(notes.get('record')?.includes('记录态'));
+});
+
+test('an instructed agent annotates the read-only delegation, an uninstructed one the recorded settlement', () => {
+  const annotated = simulateAdvance([
+    { key: 'delegated', kind: 'agent', payload: { agent: 'worker-a', instruction: '看' } },
+    { key: 'recorded', kind: 'agent', payload: { agent: 'worker-a' } },
+    { key: 'closed', kind: 'project_task', payload: { project: 'cmdb' } },
+  ]);
+  const notes = new Map(annotated.timeline.map(entry => [entry.key, entry.note] as const));
+  const tones = new Map(annotated.timeline.map(entry => [entry.key, entry.tone] as const));
+  assert.ok(notes.get('delegated')?.includes('将以只读代理执行'));
+  assert.equal(tones.get('delegated'), 'readonly-agent');
+  assert.ok(notes.get('recorded')?.includes('记录态结算'));
+  assert.ok(notes.get('recorded')?.includes('无指令'));
+  // project_task keeps the honest fail-closed annotation (D3=c).
+  assert.ok(notes.get('closed')?.includes('暂无执行器'));
+  assert.ok(notes.get('closed')?.includes('失败关闭'));
+  assert.equal(annotated.failsClosedAt, 'closed');
 });
 
 test('node view models carry the group, the honest badge and the payload summary', () => {
   const env = nodeViewModel({ key: 'a1', kind: 'agent', payload: { agent: 'worker-a' }, dependsOn: ['root'] });
   assert.equal(env.group.id, 'env');
-  assert.equal(env.badge, '暂无执行器');
+  assert.equal(env.badge, '只读代理');
   assert.ok(env.summary.includes('worker-a'));
   assert.ok(env.ariaLabel.includes('a1'));
-  assert.ok(env.ariaLabel.includes('暂无执行器'));
+  assert.ok(env.ariaLabel.includes('只读代理'));
+
+  const probe = nodeViewModel({ key: 'm1', kind: 'mcp', payload: { server: 'helper' } });
+  assert.equal(probe.badge, '校验执行');
+  assert.ok(probe.ariaLabel.includes('校验执行'));
+
+  const closed = nodeViewModel({ key: 'p1', kind: 'project_task', payload: { project: 'cmdb' } });
+  assert.equal(closed.badge, '暂无执行器');
+  assert.ok(closed.ariaLabel.includes('暂无执行器'));
 
   const delegate = nodeViewModel({ key: 'd1', kind: 'intake', payload: { instruction: 'x' } });
   assert.equal(delegate.group.id, 'delegate');

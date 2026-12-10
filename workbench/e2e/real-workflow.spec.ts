@@ -309,3 +309,96 @@ async function openRuns(): Promise<Page> {
   return page;
 }
 const browser_: any = { newContext: async () => { throw new Error('unused helper'); } };
+
+test('REQ-37 executors: an agent step runs the read-only agent for real, mcp and project_task fail closed', async () => {
+  // The discovered environment the publish facts need: one installed agent, one plain MCP server —
+  // the same fixture shape the api matrix test registers, in the project test one created.
+  const realData = realpathSync(dataDirectory!);
+  const cmdbRoot = join(realData, 'cmdb');
+  mkdirSync(join(cmdbRoot, '.opencode', 'agents'), { recursive: true });
+  writeFileSync(join(cmdbRoot, '.opencode', 'agents', 'worker-a.md'),
+    '---\ndescription: "Fixture worker"\nmode: subagent\n---\n\nFixture body.\n');
+  writeFileSync(join(cmdbRoot, 'opencode.json'), JSON.stringify({
+    $schema: 'https://opencode.ai/config.json',
+    mcp: { servers: { helper: { command: ['node', 'helper.js'] } } },
+  }));
+  const project = ((await apiJson('GET', '/api/projects')).body.projects as Array<{ id: string; slug: string }>)
+    .find(row => row.slug === 'cmdb')!;
+  const itemId = 'd1d1d1d1-0000-4000-8000-000000000001';
+  const publish = async (name: string, document: unknown): Promise<string> => {
+    const draft = await apiJson('POST', '/api/workflows/designer/drafts',
+      { name, source: 'blank', document, projectId: project.id });
+    expect(draft.status, draft.body && JSON.stringify(draft.body).slice(0, 200)).toBe(201);
+    const published = await apiJson('POST', `/api/workflows/designer/drafts/${(draft.body as { id: string }).id}/publish`,
+      { projectId: project.id });
+    expect(published.status, JSON.stringify(published.body).slice(0, 300)).toBe(200);
+    return (published.body as { definition: { id: string } }).definition.id;
+  };
+  const startAndWait = async (definitionId: string): Promise<{ status: string; audit: any }> => {
+    const started = await apiJson('POST', '/api/workflows/runs', { definitionId, workItemId: itemId });
+    expect(started.status, JSON.stringify(started.body).slice(0, 200)).toBe(201);
+    const runId = (started.body as { run: { id: string } }).run.id;
+    const deadline = Date.now() + 120_000;
+    let status = '';
+    let audit: any;
+    while (Date.now() < deadline) {
+      audit = (await apiJson('GET', `/api/workflows/runs/${runId}`)).body;
+      status = audit.run.status;
+      if (status === 'succeeded' || status === 'failed') break;
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+    return { status, audit };
+  };
+
+  // Main flow (D1=a): the instructed agent step delegates on the deterministic key to a real opencode.run
+  // job, whose session always runs the proven read-only agent — the settlement records the anchors and the
+  // agent that actually executed, never the step's named agent.
+  const agentDefinition = await publish('wf-executors-agent', {
+    steps: [{ key: 'do', kind: 'agent', payload: { agent: 'worker-a', instruction: '只读分析当前仓库。' } }],
+  });
+  const agentRun = await startAndWait(agentDefinition);
+  expect(agentRun.status, JSON.stringify(agentRun.audit.steps)).toBe('succeeded');
+  const doStep = agentRun.audit.steps.find((row: { step_key: string }) => row.step_key === 'do');
+  expect(doStep.status).toBe('succeeded');
+  const output = doStep.output as {
+    job_id: string; session_id: string; agent: string; answer_chars: number; duration_ms: number;
+  };
+  expect(output.job_id).toBeTruthy();
+  expect(String(output.session_id)).toMatch(/^ses_/);
+  expect(output.agent).toBe('workbench-readonly');
+  expect(output.answer_chars).toBe(FAKE_ANSWER.length);
+  const delegated = agentRun.audit.events.filter((row: { event_type: string }) => row.event_type === 'step_delegated');
+  expect(delegated.map((row: { payload: { step: string; kind: string } }) => [row.payload.step, row.payload.kind]))
+    .toEqual([['do', 'agent']]);
+  expect(JSON.stringify(agentRun.audit.events)).not.toContain('只读分析当前仓库。');
+
+  // Fail-closed track one (D2=c): the worker holds no host server, so the mcp step fails closed with a
+  // readable reason and its successor never sneaks past — no process was started to have something to ask.
+  const mcpDefinition = await publish('wf-executors-mcp', {
+    steps: [
+      { key: 'check', kind: 'mcp', payload: { server: 'helper' } },
+      { key: 'after', kind: 'review', dependsOn: ['check'] },
+    ],
+  });
+  const mcpRun = await startAndWait(mcpDefinition);
+  expect(mcpRun.status).toBe('failed');
+  const check = mcpRun.audit.steps.find((row: { step_key: string }) => row.step_key === 'check');
+  expect(check.status).toBe('failed');
+  expect(String(check.error)).toMatch(/失败关闭/);
+  expect(mcpRun.audit.steps.find((row: { step_key: string }) => row.step_key === 'after').status).toBe('pending');
+
+  // Fail-closed track two (D3=c): the project_task step still has no executor anywhere — the same
+  // human-readable no-executor failure, successors pending, nothing skipped.
+  const taskDefinition = await publish('wf-executors-task', {
+    steps: [
+      { key: 'hand', kind: 'project_task', payload: { project: 'cmdb' } },
+      { key: 'after', kind: 'review', dependsOn: ['hand'] },
+    ],
+  });
+  const taskRun = await startAndWait(taskDefinition);
+  expect(taskRun.status).toBe('failed');
+  const hand = taskRun.audit.steps.find((row: { step_key: string }) => row.step_key === 'hand');
+  expect(hand.status).toBe('failed');
+  expect(String(hand.error)).toMatch(/project_task.*没有已注册的执行器/);
+  expect(taskRun.audit.steps.find((row: { step_key: string }) => row.step_key === 'after').status).toBe('pending');
+});

@@ -12,6 +12,7 @@ import {
   DEFAULT_RECOVERY_MAX_CANDIDATES, DEFAULT_RECOVERY_ROUND_INTERVAL_MS,
 } from './recovery.js';
 import { WorkspaceManager, createWorktreeDelegate } from './workspace-manager.js';
+import { createMcpValidateDelegate } from './workflow-mcp.js';
 
 export { WorkerRuntime } from './runtime.js';
 export type { JobHandler, WorkerRuntimeOptions } from './runtime.js';
@@ -38,6 +39,8 @@ export { WorkspaceManager, createWorktreeDelegate, workspaceCwdOf, canonicalPath
 export type {
   WorkspaceManagerOptions, WorkspaceCheckResult, WorkspaceCheckProblem, StepWorkspaceCwd,
 } from './workspace-manager.js';
+export { createMcpValidateDelegate, defaultMcpHostProbe } from './workflow-mcp.js';
+export type { McpValidateOptions, McpHostProbe, McpHostAnswer } from './workflow-mcp.js';
 
 /**
  * The standalone Worker process of WB-012. It shares the Workbench's SQLite database (WORKBENCH_DATA_DIR) with
@@ -75,9 +78,14 @@ async function main(): Promise<void> {
       // handler of WB-012 CP3a drives a real OpenCode session per attempt, in the project's registered root —
       // or, when the job carries a workspace binding (WB-017), in that checked worktree. The worktree step's
       // injected executor (WB-017) prepares workspaces through the Hulane worktree capability; injection keeps
-      // its priority, and a worker that leaves it out keeps the recorded settlement.
+      // its priority, and a worker that leaves it out keeps the recorded settlement. The mcp step's injected
+      // executor (REQ-37, D2=c) settles on the host's own MCP status list read through the adapter's read-only
+      // seam — it starts no process and asks nothing else; a host that is not askable fails the step closed.
       runtime.handle('workflow.advance', createWorkflowAdvanceHandler(database, {
-        delegates: { worktree: createWorktreeDelegate(database, workspaceOptions) },
+        delegates: {
+          worktree: createWorktreeDelegate(database, workspaceOptions),
+          mcp: createMcpValidateDelegate(database),
+        },
       }));
       // The event store the attempt narrates into is the same table the page's streams read (WB-014).
       runtime.handle('opencode.run', createOpenCodeRunHandler(database, { events: database.executionEvents }));

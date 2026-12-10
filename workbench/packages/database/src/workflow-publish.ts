@@ -16,6 +16,13 @@ export interface PublishEnvironmentFacts {
   agents: ReadonlyArray<{ name: string; available: boolean }>;
   /** The discovered MCP servers with their protection and enabledness flags. */
   mcpServers: ReadonlyArray<{ name: string; disabled: boolean; protectedEntry: boolean }>;
+  /**
+   * The registered projects (REQ-37 D4): each entry's id and slug — the two shapes a `project_task` payload
+   * names. This dimension comes from the workbench's own project registry, a different source than the
+   * agent/MCP configuration discovery, and it is only consulted when the document carries `project_task`
+   * steps; omitted facts fail those documents closed, as every missing fact does.
+   */
+  projects?: ReadonlyArray<{ id: string; slug: string }>;
 }
 
 export type WorkflowPublishValidation =
@@ -58,9 +65,11 @@ function topologicalOrder(steps: readonly WorkflowStepDefinition[]): string[] {
 /**
  * Validates a document for publishing: the schema validation first, then the publish-level additions — a
  * `skip_when` reference must exist in the document, and every named agent/MCP entry must be in the injected
- * environment facts, not the protected hulane-control entry, not disabled. A document with agent/mcp steps
- * and no facts at all is refused (the environment discovery was unavailable or not provided — never degrade
- * to pass). Every problem is reported at once.
+ * environment facts, not the protected hulane-control entry, not disabled; a `project_task` step's target
+ * project must be in the injected registered-project list (REQ-37 D4 — the registry is a different source
+ * than the agent/MCP discovery, and missing facts refuse the document, never wave it through). A document
+ * with agent/mcp steps and no facts at all is refused (the environment discovery was unavailable or not
+ * provided — never degrade to pass). Every problem is reported at once.
  */
 export function validateForPublish(
   document: unknown, facts?: PublishEnvironmentFacts,
@@ -98,6 +107,26 @@ export function validateForPublish(
           errors.push(`${step.key}: MCP server "${named}" 是受保护的 hulane-control 条目，不得经工作流调用`);
         } else if (found.disabled) {
           errors.push(`${step.key}: MCP server "${named}" 已被 disabled`);
+        }
+      }
+    }
+  }
+  // The project_task targets (REQ-37 D4): a document that would write into a project must name one the
+  // workbench actually has registered, by id or by slug. Facts that carry no project list — an assembly
+  // that predates the dimension or a caller that could not read the registry — refuse the document, the
+  // same fail-closed shape the agent/mcp facts follow.
+  const projectSteps = steps.filter(step => step.kind === 'project_task');
+  if (projectSteps.length > 0) {
+    const registered = facts?.projects;
+    if (registered === undefined) {
+      errors.push('注册项目清单不可用：定义含 project_task 步骤时必须提供注册项目事实，发布拒绝（fail-closed）');
+    } else {
+      const names = new Set(registered.flatMap(project => [project.id, project.slug]));
+      for (const step of projectSteps) {
+        const named = (step.payload as { project?: unknown } | undefined)?.project;
+        if (typeof named !== 'string') continue; // the schema validation already reported the shape
+        if (!names.has(named)) {
+          errors.push(`${step.key}: 目标项目 "${named}" 不在注册项目清单内`);
         }
       }
     }

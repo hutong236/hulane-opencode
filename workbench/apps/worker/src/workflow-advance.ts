@@ -1,11 +1,18 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { DELEGATE_STEP_KINDS, WorkbenchDatabase, type JobRecord, type WorkflowStepRecord } from '@hulane/workbench-database';
+import { READONLY_AGENT_ID } from '@hulane/workbench-opencode-adapter';
 import { workspaceCwdOf } from './workspace-manager.js';
 import type { JobHandler } from './runtime.js';
 
-/** The kinds a run may delegate to a real `opencode.run` job — the schema's own list, shared verbatim. */
-const DELEGATE_KINDS: readonly string[] = DELEGATE_STEP_KINDS;
+/**
+ * The kinds a run may delegate to a real `opencode.run` job (REQ-9's intake/design/review, REQ-37's agent
+ * steps): the schema's own delegate list plus the agent kind, which delegates under the same deterministic
+ * key when its frozen payload carries a legal instruction (D1=a — the named agent is never executed; the
+ * job's executor is always the proven read-only agent). The schema list itself stays untouched — the schema's
+ * validation semantics are frozen.
+ */
+const DELEGATE_KINDS: readonly string[] = [...DELEGATE_STEP_KINDS, 'agent'];
 
 const isDelegateKind = (kind: string): boolean => DELEGATE_KINDS.includes(kind);
 
@@ -74,11 +81,12 @@ export function enqueueWorkflowAdvance(
  * item's checked workspace worktree when it has a ready one, else in the project's repository root (WB-017);
  * a gate pauses the whole advance job at `waiting_approval` until the person's decision enqueues the next
  * advance; a condition decides deterministically from a prior step's stored output; a delegate-kind step
- * carrying an instruction (REQ-9 / WB-012 CP3b) is enqueued as a real `opencode.run` job and the walk ends for
- * the round — the delegate job's own completion enqueues the settling advance. Before the walk, every
- * delegate-kind step left running by an earlier round is settled from its job: succeeded completes it, spent
- * states fail the run, and a job still in flight ends this round with a waiting note (never
- * `waiting_approval` — that state belongs to a person's gate and would wedge the approval suspension).
+ * carrying an instruction (REQ-9 / WB-012 CP3b, and REQ-37's agent steps under the same key) is enqueued as a
+ * real `opencode.run` job and the walk ends for the round — the delegate job's own completion enqueues the
+ * settling advance. Before the walk, every delegate-kind step left running by an earlier round is settled from
+ * its job: succeeded completes it, spent states fail the run, and a job still in flight ends this round with a
+ * waiting note (never `waiting_approval` — that state belongs to a person's gate and would wedge the approval
+ * suspension).
  */
 export function createWorkflowAdvanceHandler(
   database: WorkbenchDatabase,
@@ -141,12 +149,20 @@ export function createWorkflowAdvanceHandler(
         continue;
       }
       if (delegateJob.state === 'succeeded') {
-        // The answer's full text stays in the delegate job's result; the step records where it lives.
+        // The answer's full text stays in the delegate job's result; the step records where it lives. The
+        // intake/design/review settlement keeps the frozen four-field shape (workbench-workflow-engine:
+        // job_id/session_id/answer_chars/duration_ms, nothing else). An agent step additionally records the
+        // executed agent as it actually ran: the `opencode.run` handler proves and switches every session to
+        // the read-only agent before any prompt (REQ-37 D1=a), so when the result names no agent the
+        // executor it ran was — provably — the read-only one. A named step agent is never executed.
         const result = delegateJob.result ?? {};
         const answer = typeof result.answer === 'string' ? result.answer : '';
         database.workflows.completeStep(runId, step.step_key, {
           job_id: delegateJob.id,
           session_id: typeof result.sessionId === 'string' ? result.sessionId : null,
+          ...(step.kind === 'agent'
+            ? { agent: typeof result.agent === 'string' ? result.agent : READONLY_AGENT_ID }
+            : {}),
           answer_chars: answer.length,
           duration_ms: typeof result.durationMs === 'number' ? result.durationMs : null,
         });
@@ -254,8 +270,11 @@ export function createWorkflowAdvanceHandler(
           }
           // The other coordination kinds record themselves — their real actions live in Hulane's own control
           // plane (the worktree, the PR and their guards are Hulane's; the workflow orders and records
-          // them). Injected delegates override the default when a real runner lands.
-          const coordination = ['intake', 'design', 'review', 'pr_evidence', 'worktree'].includes(step.kind);
+          // them). An agent step without a legal instruction stays on the same recorded settlement (D1=a:
+          // delegation is opt-in per definition, a legacy or instruction-less step is never failed for it).
+          // Injected delegates override the default when a real runner lands.
+          const coordination =
+            ['intake', 'design', 'review', 'pr_evidence', 'worktree', 'agent'].includes(step.kind);
           const recorded = async () => ({ outcome: 'succeeded' as const, output: { recorded: step.payload } });
           const delegate = options.delegates?.[step.kind] ?? (coordination ? recorded : undefined);
           if (delegate === undefined) {

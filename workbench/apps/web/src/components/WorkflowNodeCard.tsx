@@ -9,10 +9,10 @@ import type { WorkflowNodeViewModel } from './workflow-canvas';
 /**
  * The workflow designer's node card of REQ-27 (WB-027 CP2), the visual vocabulary of the approved
  * design (design.md §4): an instrument card with the group's colored spine, an icon chip, the kind
- * title over the mono key, and the payload summary line. Environment kinds always carry the honest
- * 「暂无执行器」 badge — the card never presents an unrunnable step as runnable. Purely presentational:
- * no hooks, no router, no canvas library — the custom nodeType inside the designer panel wraps it and
- * the unit tests render it directly.
+ * title over the mono key, and the payload summary line. Each environment kind carries its honest state
+ * badge (REQ-37 D6 收窄: agent 只读代理, mcp 校验执行, project_task 暂无执行器) — the card never
+ * presents a step as something it is not. Purely presentational: no hooks, no router, no canvas
+ * library — the custom nodeType inside the designer panel wraps it and the unit tests render it directly.
  */
 
 const NODE_ICONS: Record<string, ComponentType<{ className?: string }>> = {
