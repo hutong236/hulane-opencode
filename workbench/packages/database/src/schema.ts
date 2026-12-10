@@ -963,6 +963,51 @@ END;
 CREATE INDEX ix_workflow_publish_events_name ON workflow_publish_events(name, created_at);
 `,
   },
+  {
+    version: 21,
+    name: 'workflow_publish_draft_deleted',
+    // REQ-40 (WB-027 CARRYOVER #5, Issue #160): draft deletion joins the audit. The event table's action
+    // CHECK enum gains 'draft_deleted', and SQLite offers no way to widen a CHECK in place — the ruling of
+    // the no-in-place-ALTER precedent (REQ-27 D6) — so this is the migration-12-style rebuild: a new table
+    // with the identical column shape plus the widened enum, a column-for-column copy of every row (no
+    // transformation, the history keeps its bytes), the old table dropped, the new one renamed into its
+    // place. DROP TABLE takes the two immutability triggers with the old table and RENAME carries none, so
+    // both triggers are recreated verbatim after the RENAME — missing them would silently weaken the audit
+    // instead of failing loudly, which is exactly what the upgrade test asserts against. The name is
+    // unchanged, so EXPECTED_TABLES stays as it was; the table is a leaf (nothing REFERENCES it), so no
+    // foreign key follows the rebuild.
+    sql: `
+CREATE TABLE workflow_publish_events_new (
+  id TEXT PRIMARY KEY NOT NULL,
+  name TEXT NOT NULL,
+  action TEXT NOT NULL CHECK(action IN ('draft_saved','published','rolled_back','imported','exported','draft_deleted')),
+  detail_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(detail_json)),
+  actor TEXT NOT NULL CHECK(length(actor) BETWEEN 1 AND 100),
+  created_at TEXT NOT NULL,
+  CHECK(length(id) = 36)
+);
+
+INSERT INTO workflow_publish_events_new(id, name, action, detail_json, actor, created_at)
+  SELECT id, name, action, detail_json, actor, created_at FROM workflow_publish_events;
+
+DROP TABLE workflow_publish_events;
+ALTER TABLE workflow_publish_events_new RENAME TO workflow_publish_events;
+
+CREATE TRIGGER workflow_publish_events_no_update
+BEFORE UPDATE ON workflow_publish_events
+BEGIN
+  SELECT RAISE(ABORT, 'workflow_publish_events rows are immutable');
+END;
+
+CREATE TRIGGER workflow_publish_events_no_delete
+BEFORE DELETE ON workflow_publish_events
+BEGIN
+  SELECT RAISE(ABORT, 'workflow_publish_events rows are immutable');
+END;
+
+CREATE INDEX ix_workflow_publish_events_name ON workflow_publish_events(name, created_at);
+`,
+  },
 ] as const;
 
 export const EXPECTED_TABLES = [

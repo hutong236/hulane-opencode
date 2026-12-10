@@ -164,9 +164,44 @@ test('a draft updates under the CAS revision and deletes cleanly', (t) => {
   // A stale revision is refused, never overwritten.
   assert.throws(() => f.designer.updateDraft(draft.id, 1, { steps: [] }, 'alice'), WorkflowDraftConflictError);
   assert.deepEqual(JSON.parse(f.designer.findDraft(draft.id)!.document_json), SIMPLE);
-  assert.equal(f.designer.deleteDraft(draft.id), true);
+  assert.equal(f.designer.deleteDraft(draft.id, 'alice'), true);
   assert.equal(f.designer.findDraft(draft.id), null);
-  assert.equal(f.designer.deleteDraft(draft.id), false);
+  // REQ-40: the deletion lands its own audit event beside the two draft_saved ones.
+  assert.deepEqual(f.designer.eventsOf('cas-flow').map(row => row.action), [
+    'draft_saved', 'draft_saved', 'draft_deleted',
+  ]);
+  assert.equal(f.designer.deleteDraft(draft.id, 'alice'), false);
+});
+
+test('deleting a draft lands the draft_deleted audit in the same transaction; an unknown draft lands nothing', (t) => {
+  const f = fixture('wb-designer-delete-');
+  t.after(() => f.dispose());
+  // A draft bound to a project and twice revised: the payload freezes the shape the draft had.
+  const bound = f.designer.createDraft({
+    name: 'delete-flow', source: 'blank', actor: 'alice', projectId: f.cmdb.id,
+  });
+  f.designer.updateDraft(bound.id, 1, SIMPLE, 'alice');
+  assert.equal(f.designer.deleteDraft(bound.id, 'bob'), true);
+  const deleted = f.designer.eventsOf('delete-flow').at(-1)!;
+  assert.equal(deleted.action, 'draft_deleted');
+  assert.equal(deleted.actor, 'bob');
+  assert.deepEqual(deleted.detail, {
+    draft_id: bound.id, revision: 2, project_id: f.cmdb.id,
+  });
+  assert.equal(f.designer.findDraft(bound.id), null);
+  // An unbound draft audits a null project_id: the payload shape is constant.
+  const unbound = f.designer.createDraft({ name: 'delete-plain', source: 'blank', actor: 'alice' });
+  assert.equal(f.designer.deleteDraft(unbound.id, 'alice'), true);
+  assert.deepEqual(f.designer.eventsOf('delete-plain').at(-1)!.detail, {
+    draft_id: unbound.id, revision: 1, project_id: null,
+  });
+  // An unknown draft id: false, and not a single event more.
+  const before = f.designer.eventsOf().length;
+  assert.equal(f.designer.deleteDraft('00000000-0000-4000-8000-000000000001', 'alice'), false);
+  assert.equal(f.designer.eventsOf().length, before);
+  // An empty actor is refused before anything is read or written.
+  assert.throws(() => f.designer.deleteDraft(unbound.id, '  '), /An actor is 1–100 characters/);
+  assert.equal(f.designer.eventsOf().length, before);
 });
 
 test('publishing lands the definition, the pointer and the audit in one transaction; the same bytes replay', (t) => {

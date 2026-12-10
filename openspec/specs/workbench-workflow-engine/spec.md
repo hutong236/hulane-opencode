@@ -22,6 +22,10 @@ REQ-37(WB-027 CP3,工单 #155)增补三类步骤执行器:agent 步骤经已证�
 (确定性幂等键委托与结算,具名 agent 仅作发布校验)、mcp 步骤只读校验执行(宿主状态列表,
 零进程零业务工具)、发布期注册项目事实(D4)与 project_task 维持失败关闭(D3),见对应需求
 (实现层补充记归档 decisions.md)。
+REQ-40(draft_deleted 发布事件审计,工单 #160)增补发布链审计闭环:草稿删除与 `draft_deleted`
+审计事件同事务落库(载荷 draft_id/revision/project_id),发布事件表经迁移 21 同名重建扩入
+draft_deleted 枚举(历史字节不变、不可变触发器逐字重建),审计可经只读路由按名称查询,见对应
+需求(实现层补充记归档 decisions.md)。
 
 ## Requirements
 
@@ -477,3 +481,28 @@ Web 设计器 SHALL 提供草稿文档的画布编辑视图:步骤为节点、de
 
 - WHEN 对含画布布局坐标的草稿执行发布
 - THEN 规范化发布文档不含布局字段,既有运行冻结语义不受影响
+
+### Requirement: 设计器发布链全程可审计
+
+草稿删除 SHALL 与其 `draft_deleted` 审计事件在同一事务内落库:事件载荷冻结
+`{draft_id, revision, project_id}`(删除前从草稿行读取),actor 留名,经既有脱敏层;删除不存在
+的草稿 MUST 返回不存在且 MUST NOT 产生任何事件。发布事件表 SHALL 保持追加不可变——为 action
+枚举扩入 `draft_deleted` 而进行的同名重建迁移 MUST 使全部历史事件行逐列字节不变,并把两条不可
+变触发器逐字重建,历史行与新增行的 UPDATE/DELETE MUST 一律被中止,既有五个 action 值与新值
+SHALL 继续可插入。发布链审计 SHALL 可经只读路由查询(可按工作流名称过滤,名称校验与既有
+守卫同源;缺省返回全量),查询 MUST 零写入;删除路由的成功/不存在响应面 MUST 保持不变。
+
+#### Scenario: 草稿删除同事务留审计
+
+- WHEN 删除一个已存在的草稿
+- THEN 草稿行删除与 draft_deleted 事件在同一事务内落库,载荷含 draft_id、revision 与 project_id,actor 留名;删除不存在的草稿返回不存在且不产生任何事件
+
+#### Scenario: 事件表重建保历史与不可变
+
+- WHEN 迁移为 action 枚举扩入 draft_deleted 而同名重建发布事件表
+- THEN 全部历史事件行逐列字节不变,两条不可变触发器逐字重建,对历史行的 UPDATE 与 DELETE 均被中止,draft_deleted 与既有五个 action 值继续可插入
+
+#### Scenario: 审计可查且查询零写入
+
+- WHEN 经只读路由按名称(或缺省全量)查询发布链审计
+- THEN 事件(含 actor 与载荷)如实可读且查询零写入;删除路由成功仍返回无正文成功响应、不存在仍返回资源不存在

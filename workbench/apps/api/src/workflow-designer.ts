@@ -69,6 +69,10 @@ function environmentFacts(
  * The project the environment facts are assembled for (D4): the draft's own `project_id` binding is
  * the default source of truth, the request's explicit `projectId` string overrides it, and when both
  * are absent the undefined result keeps the existing fail-closed semantics for agent/mcp documents.
+ *
+ * REQ-40 (WB-027 CARRYOVER #5, Issue #160): draft deletion joins the audit — the DELETE route names the
+ * actor (defaulting to the web client) and the repo appends the `draft_deleted` event in the same
+ * transaction, while the read-only `GET /events` route exposes the whole trail (optional `name` filter).
  */
 function factsProjectOf(draft: { project_id: string | null }, body: Record<string, unknown>): string | undefined {
   if (typeof body.projectId === 'string') return body.projectId;
@@ -133,9 +137,11 @@ export function registerWorkflowDesignerRoutes(
     }
   });
 
-  app.delete<{ Params: { id: string } }>(`${BASE}/drafts/:id`, async (request, reply) => {
+  app.delete<{ Params: { id: string }; Body: unknown }>(`${BASE}/drafts/:id`, async (request, reply) => {
     if (!UUID.test(request.params.id)) return reply.code(400).send({ error: 'Invalid draft ID' });
-    if (!designer().deleteDraft(request.params.id)) {
+    // REQ-40: the actor rides the (optional) body like every other designer write; without one the route
+    // answers as the web client. The 204/404 response face is unchanged.
+    if (!designer().deleteDraft(request.params.id, actorOf(bodyOf(request.body)))) {
       return reply.code(404).send({ error: 'Workflow draft not found' });
     }
     return reply.code(204).send();
@@ -229,6 +235,18 @@ export function registerWorkflowDesignerRoutes(
     } catch (error) {
       return failure(reply, error);
     }
+  });
+
+  // ---- the publish-chain audit (REQ-40) ------------------------------------
+
+  // The whole audit trail, newest last — read-only, no name filter gives every workflow's events, an
+  // optional `name` narrows to one workflow under the same name contract as the published-pointer route.
+  app.get(`${BASE}/events`, async (request, reply) => {
+    const { name } = request.query as { name?: unknown };
+    if (name !== undefined && (typeof name !== 'string' || !WORKFLOW_NAME.test(name))) {
+      return reply.code(400).send({ error: 'A workflow name is 2–64 lowercase letters, digits, dashes or underscores' });
+    }
+    return { events: designer().eventsOf(name) };
   });
 }
 
