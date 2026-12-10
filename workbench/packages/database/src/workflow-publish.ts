@@ -9,6 +9,7 @@
  */
 
 import { readyStepKeys, validateWorkflowDefinition, type WorkflowStepDefinition } from './workflow-schema.js';
+import type { AgentRosterEntry } from './workflow-roster.js';
 
 /** The environment facts publish validation needs: what the target project's discovery actually found. */
 export interface PublishEnvironmentFacts {
@@ -23,6 +24,13 @@ export interface PublishEnvironmentFacts {
    * steps; omitted facts fail those documents closed, as every missing fact does.
    */
   projects?: ReadonlyArray<{ id: string; slug: string }>;
+  /**
+   * The workflow execution roster (REQ-43): the config-declared register of agents a workflow may execute.
+   * A different source again — the roster file the controlled configuration write chain maintains — and it
+   * is only consulted when the document carries `agent` steps; omitted roster facts fail those documents
+   * closed, exactly like every other missing fact.
+   */
+  roster?: ReadonlyArray<AgentRosterEntry>;
 }
 
 export type WorkflowPublishValidation =
@@ -67,9 +75,12 @@ function topologicalOrder(steps: readonly WorkflowStepDefinition[]): string[] {
  * `skip_when` reference must exist in the document, and every named agent/MCP entry must be in the injected
  * environment facts, not the protected hulane-control entry, not disabled; a `project_task` step's target
  * project must be in the injected registered-project list (REQ-37 D4 — the registry is a different source
- * than the agent/MCP discovery, and missing facts refuse the document, never wave it through). A document
- * with agent/mcp steps and no facts at all is refused (the environment discovery was unavailable or not
- * provided — never degrade to pass). Every problem is reported at once.
+ * than the agent/MCP discovery, and missing facts refuse the document, never wave it through); an `agent`
+ * step's named agent must additionally be in the injected workflow execution roster (REQ-43 — the config
+ * declaration of who may execute, a third source, read-only; roster facts that are missing refuse agent
+ * documents closed, never wave them through). A document with agent/mcp steps and no facts at all is
+ * refused (the environment discovery was unavailable or not provided — never degrade to pass). Every
+ * problem is reported at once.
  */
 export function validateForPublish(
   document: unknown, facts?: PublishEnvironmentFacts,
@@ -86,6 +97,14 @@ export function validateForPublish(
       errors.push('环境发现不可用：定义含 agent/mcp 步骤时必须提供目标项目的环境事实，发布拒绝（fail-closed）');
     } else {
       const agents = new Map(facts.agents.map(entry => [entry.name, entry]));
+      // The roster qualification (REQ-43): a publish-time fact gate alongside the discovery — being
+      // discovered and installed is one thing, being registered for workflow execution is another. The
+      // roster is read-only declared config; facts that carry none refuse the document, the same
+      // fail-closed shape the discovery facts follow.
+      const roster = facts.roster === undefined ? null : new Map(facts.roster.map(entry => [entry.agent, entry]));
+      if (agentSteps.length > 0 && roster === null) {
+        errors.push('工作流执行名册不可用：定义含 agent 步骤时必须提供执行名册事实，发布拒绝（fail-closed）');
+      }
       for (const step of agentSteps) {
         const named = (step.payload as { agent?: unknown } | undefined)?.agent;
         if (typeof named !== 'string') continue; // the schema validation already reported the shape
@@ -94,6 +113,9 @@ export function validateForPublish(
           errors.push(`${step.key}: agent "${named}" 不在目标项目的已发现清单内`);
         } else if (!found.available) {
           errors.push(`${step.key}: agent "${named}" 已发现但不可用（未安装或未配置）`);
+        }
+        if (roster !== null && !roster.has(named)) {
+          errors.push(`${step.key}: agent "${named}" 不在工作流执行名册内`);
         }
       }
       const servers = new Map(facts.mcpServers.map(entry => [entry.name, entry]));

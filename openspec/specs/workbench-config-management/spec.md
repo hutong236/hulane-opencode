@@ -355,3 +355,14 @@ MUST 零写入;save/restore 的守卫顺序、状态码、固定原因与响应�
 
 - WHEN 经只读路由按注册项目查询配置写入审计
 - THEN 响应返回全部字段且不含凭据值与本地路径,查询前后表行数与目标文件字节不变
+
+### Requirement: 工作流执行名册及其审计
+
+系统 SHALL 提供工作流执行名册配置(条目=agent、允许工具面 allowedTools、是否强制工作区
+worktreeRequired),条目写入 SHALL 经配置保存链逐条落 config_write_events 审计;名册为发布期
+资格事实与执行期名册证明的唯一声明源。
+
+#### Scenario: 名册写入留审计
+
+- WHEN 业主保存或修改执行名册条目
+- THEN 配置写入落 config_write_events,条目变更可回放

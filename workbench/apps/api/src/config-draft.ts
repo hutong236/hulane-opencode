@@ -2,7 +2,10 @@ import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { FastifyInstance, FastifyReply } from 'fastify';
-import type { WorkbenchDatabase } from '@hulane/workbench-database';
+import {
+  ROSTER_FILE_NAME, ROSTER_FORBIDDEN_TOOLS, parseRosterDocument,
+  type AgentRosterEntry, type WorkflowRosterDocument, type WorkbenchDatabase,
+} from '@hulane/workbench-database';
 
 /**
  * WB-026 CP2: the in-process configuration draft engine and its controlled write surface for one
@@ -663,5 +666,242 @@ export function registerConfigDraftRoutes(app: FastifyInstance, database: () => 
     const project = registeredProject(reply, database, request.params.id);
     if (project === null) return reply;
     return { events: database().configAudit.eventsOf(project.id) };
+  });
+}
+
+/* ----------------------- The workflow execution roster (REQ-43) ----------------------- */
+
+/**
+ * The workflow execution roster's controlled config surface (REQ-43): the config-declared register of
+ * named agents a workflow may actually execute, one entry per agent with its allowed tool face and its
+ * worktree flag. The roster lives beside `opencode.json` in the registered project root — the existing
+ * configuration storage, no new table — and it rides the same chain this module enforces for the
+ * configuration itself: the registered-project precheck gates the surface (no audit — nothing was
+ * attempted), every guard-chain refusal lands one `config_write_events` row through the refuseAudited
+ * shape (the fixed reason plus the offline fingerprint of the roster state the write was attempted
+ * against), every landed write is backed up first and audited with the hash of the bytes actually
+ * written and the bare backup name. bash and shell are refused in any entry — the declaration surface
+ * enforces the approved profile shape (R3) before an unprovable tool face can ever reach a proof or a
+ * gate. The query route is read-only: one read of the roster file and its hash, zero writes.
+ */
+
+/** The roster backup layout, the installer's pattern beside the roster file itself. */
+const ROSTER_BACKUP_PATTERN = /^hulane-workflow-roster\.json\.hulane-opencode\.bak\.(\d{1,15})$/;
+
+/** The roster routes' body reader: an object body as itself, anything else as an empty object. */
+const bodyOf = (value: unknown): Record<string, unknown> =>
+  isObject(value) ? value : {};
+
+interface RosterDiskRead {
+  state: 'absent' | 'parsed' | 'invalid';
+  value: WorkflowRosterDocument | null;
+  /** The byte-exact file content, or null when there is none; the hash fingerprint reads from this. */
+  text: string | null;
+  errors: string[];
+}
+
+/** Reads the roster file only, exactly the three states the roster module's parse reports. */
+function readDiskRoster(repoRoot: string): RosterDiskRead {
+  const path = join(repoRoot, ROSTER_FILE_NAME);
+  if (!existsSync(path)) return { state: 'absent', value: null, text: null, errors: [] };
+  let text: string;
+  try { text = readFileSync(path, 'utf8'); }
+  catch { return { state: 'invalid', value: null, text: null, errors: ['名册文件不可读'] }; }
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); }
+  catch { return { state: 'invalid', value: null, text, errors: ['名册文件不是合法 JSON'] }; }
+  const doc = parseRosterDocument(parsed);
+  return doc.valid
+    ? { state: 'parsed', value: doc.roster, text, errors: [] }
+    : { state: 'invalid', value: null, text, errors: doc.errors };
+}
+
+const rosterBytes = (roster: WorkflowRosterDocument): string => `${JSON.stringify(roster, null, 2)}\n`;
+
+/** Validates one entry request body's fields; returns the reason code a refusal must carry. */
+function entryRequestOf(body: Record<string, unknown>): { entry: AgentRosterEntry } | { reason: string; error: string } {
+  const agent = body.agent;
+  if (typeof agent !== 'string' || agent.trim() === '' || agent.length > 100) {
+    return { reason: 'format_invalid_entry', error: 'agent 名必须是 1–100 字符的非空文本' };
+  }
+  const tools = body.allowedTools;
+  if (!Array.isArray(tools) || tools.length < 1 || tools.length > 24) {
+    return { reason: 'format_invalid_entry', error: 'allowedTools 必须是 1–24 个工具名的数组' };
+  }
+  const cleaned: string[] = [];
+  for (const tool of tools) {
+    if (typeof tool !== 'string' || !/^[a-z0-9][a-z0-9_.-]{0,63}$/.test(tool)) {
+      return { reason: 'format_invalid_entry', error: `工具名 "${String(tool)}" 必须是 1–64 位小写字母、数字、点、横线或下划线` };
+    }
+    if (ROSTER_FORBIDDEN_TOOLS.includes(tool)) {
+      return { reason: 'tool_forbidden', error: `工具 "${tool}" 不得进入任何执行名册 profile（bash/shell 默认禁入）` };
+    }
+    if (cleaned.includes(tool)) {
+      return { reason: 'format_invalid_entry', error: `工具 "${tool}" 重复` };
+    }
+    cleaned.push(tool);
+  }
+  if (typeof body.worktreeRequired !== 'boolean') {
+    return { reason: 'format_invalid_entry', error: 'worktreeRequired 必须是布尔值' };
+  }
+  return { entry: { agent, allowedTools: cleaned, worktreeRequired: body.worktreeRequired } };
+}
+
+/**
+ * Registers the roster routes on the same guard-chain shape the save and restore engines keep. The
+ * agent param is taken from the URL path for the delete and decoded once; the write never takes a path
+ * from a request — the target file is only ever a registered project's roster file.
+ */
+export function registerWorkflowRosterRoutes(app: FastifyInstance, database: () => WorkbenchDatabase): void {
+
+  // The read-only face: the current roster (or null with the parse errors named), and the hash the
+  // caller can re-check across a write. Zero writes, no path in the response.
+  app.get<{ Params: { id: string } }>('/api/projects/:id/workflow-roster', async (request, reply) => {
+    const project = registeredProject(reply, database, request.params.id);
+    if (project === null) return reply;
+    const disk = readDiskRoster(project.repo_root);
+    return {
+      roster: disk.value,
+      contentSha256: disk.text === null ? null : createHash('sha256').update(disk.text).digest('hex'),
+      errors: disk.errors,
+    };
+  });
+
+  app.put<{ Params: { id: string }; Body: unknown }>('/api/projects/:id/workflow-roster/entries',
+    async (request, reply) => {
+      const project = registeredProject(reply, database, request.params.id);
+      if (project === null) return reply;
+      const body = bodyOf(request.body);
+      const actor = actorOf(body);
+      const disk = readDiskRoster(project.repo_root);
+      // The fingerprint the roster write was attempted against: the roster's bytes as they are, or the
+      // empty-string hash while there is none — the hashDiskState precedent for absent content.
+      const againstSha256 = createHash('sha256').update(disk.text ?? '').digest('hex');
+      const refuseAudited = (status: 400 | 404 | 409, error: string, reason: string): FastifyReply => {
+        try {
+          auditLine(database, project.id, actor, {
+            operation: 'save', result: 'refused', reason, contentSha256: againstSha256, backupFile: null,
+          });
+        } catch (error) {
+          request.log.error({ err: error, projectId: project.id, operation: 'save', result: 'refused', reason },
+            'config write audit insert failed on a refused roster save');
+        }
+        return refuse(reply, status, error, reason);
+      };
+      const entry = entryRequestOf(body);
+      if ('reason' in entry) return refuseAudited(400, entry.error, entry.reason);
+      if (disk.state === 'invalid') {
+        return refuseAudited(400, 'The existing workflow roster is not a valid roster document', 'format_invalid_roster');
+      }
+      const current = disk.value ?? { entries: [] };
+      const entries = current.entries.filter(candidate => candidate.agent !== entry.entry.agent);
+      entries.push(entry.entry);
+      entries.sort((left, right) => left.agent.localeCompare(right.agent));
+      const roster: WorkflowRosterDocument = { entries };
+      // Backup before write (the installer layout), then write the roster canonically.
+      const rosterPath = join(project.repo_root, ROSTER_FILE_NAME);
+      let backupName: string | null = null;
+      if (disk.state === 'parsed') {
+        backupName = `${ROSTER_FILE_NAME}.hulane-opencode.bak.${Date.now()}`;
+        copyFileSync(rosterPath, join(project.repo_root, backupName));
+      }
+      const written = rosterBytes(roster);
+      writeFileSync(rosterPath, written, { mode: 0o600 });
+      const contentSha256 = createHash('sha256').update(written).digest('hex');
+      // The success trace, after the bytes are on disk — the same cross-storage window the save engine
+      // settles with a 500: a roster write must never read as silently un-audited.
+      try {
+        auditLine(database, project.id, actor, {
+          operation: 'save', result: 'succeeded', contentSha256, backupFile: backupName,
+        });
+      } catch (error) {
+        request.log.error({ err: error, projectId: project.id, operation: 'save', result: 'succeeded' },
+          'config write audit insert failed after the roster write');
+        return reply.code(500).send({ error: 'The workflow roster was saved but its audit record failed' });
+      }
+      return { saved: true, entry: entry.entry, contentSha256, backupFile: backupName };
+    });
+
+  app.delete<{ Params: { id: string; agent: string }; Body: unknown }>(
+    '/api/projects/:id/workflow-roster/entries/:agent', async (request, reply) => {
+      const project = registeredProject(reply, database, request.params.id);
+      if (project === null) return reply;
+      const body = bodyOf(request.body);
+      const actor = actorOf(body);
+      let named: string;
+      try { named = decodeURIComponent(request.params.agent); }
+      catch { named = request.params.agent; }
+      const disk = readDiskRoster(project.repo_root);
+      const againstSha256 = createHash('sha256').update(disk.text ?? '').digest('hex');
+      const refuseAudited = (status: 400 | 404 | 409, error: string, reason: string): FastifyReply => {
+        try {
+          auditLine(database, project.id, actor, {
+            operation: 'save', result: 'refused', reason, contentSha256: againstSha256, backupFile: null,
+          });
+        } catch (error) {
+          request.log.error({ err: error, projectId: project.id, operation: 'save', result: 'refused', reason },
+            'config write audit insert failed on a refused roster removal');
+        }
+        return refuse(reply, status, error, reason);
+      };
+      if (typeof named !== 'string' || named.trim() === '' || named.length > 100) {
+        return refuseAudited(400, 'agent 名必须是 1–100 字符的非空文本', 'format_invalid_entry');
+      }
+      if (disk.state === 'invalid') {
+        return refuseAudited(400, 'The existing workflow roster is not a valid roster document', 'format_invalid_roster');
+      }
+      if (disk.value === null) {
+        return refuseAudited(404, 'No workflow roster exists for this project', 'roster_absent');
+      }
+      if (!disk.value.entries.some(candidate => candidate.agent === named)) {
+        return refuseAudited(404, `No workflow roster entry exists for agent "${named}"`, 'entry_not_found');
+      }
+      const roster: WorkflowRosterDocument = {
+        entries: disk.value.entries.filter(candidate => candidate.agent !== named),
+      };
+      const rosterPath = join(project.repo_root, ROSTER_FILE_NAME);
+      const backupName = `${ROSTER_FILE_NAME}.hulane-opencode.bak.${Date.now()}`;
+      copyFileSync(rosterPath, join(project.repo_root, backupName));
+      const written = rosterBytes(roster);
+      writeFileSync(rosterPath, written, { mode: 0o600 });
+      const contentSha256 = createHash('sha256').update(written).digest('hex');
+      try {
+        auditLine(database, project.id, actor, {
+          operation: 'save', result: 'succeeded', contentSha256, backupFile: backupName,
+        });
+      } catch (error) {
+        request.log.error({ err: error, projectId: project.id, operation: 'save', result: 'succeeded' },
+          'config write audit insert failed after the roster removal');
+        return reply.code(500).send({ error: 'The workflow roster was saved but its audit record failed' });
+      }
+      return { saved: true, removed: named, contentSha256, backupFile: backupName };
+    });
+
+  // The roster's own backup listing — the configuration backups route's shape, over the roster pattern.
+  app.get<{ Params: { id: string } }>('/api/projects/:id/workflow-roster/backups', async (request, reply) => {
+    const project = registeredProject(reply, database, request.params.id);
+    if (project === null) return reply;
+    const backups: Array<{ file: string; timestamp: number; sha256: string }> = [];
+    let names: string[];
+    try { names = readdirSync(project.repo_root); }
+    catch {
+      return reply.code(409).send({ error: 'Registered repository cannot be read', reason: 'repository_unavailable' });
+    }
+    for (const name of names) {
+      const match = ROSTER_BACKUP_PATTERN.exec(name);
+      if (match === null) continue;
+      try {
+        backups.push({
+          file: name, timestamp: Number(match[1]),
+          sha256: createHash('sha256').update(readFileSync(join(project.repo_root, name))).digest('hex'),
+        });
+      } catch { /* a backup that vanished between listing and reading is skipped */ }
+    }
+    backups.sort((left, right) => right.timestamp - left.timestamp);
+    const disk = readDiskRoster(project.repo_root);
+    return {
+      backups,
+      contentSha256: disk.text === null ? null : createHash('sha256').update(disk.text).digest('hex'),
+    };
   });
 }

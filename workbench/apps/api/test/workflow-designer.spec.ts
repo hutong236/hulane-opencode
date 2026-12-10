@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { ROSTER_FILE_NAME } from '@hulane/workbench-database';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -50,6 +51,11 @@ async function setup(prefix: string) {
       },
     },
   }));
+  // The execution roster (REQ-43): the matrix's agent documents publish only when the named agent is
+  // registered, so the fixture declares worker-a read-only beside the discovered environment.
+  writeFileSync(join(repo, ROSTER_FILE_NAME), `${JSON.stringify({
+    entries: [{ agent: 'worker-a', allowedTools: ['read', 'glob', 'list'], worktreeRequired: false }],
+  }, null, 2)}\n`);
   const registered = await app.inject({
     method: 'POST', url: '/api/projects', payload: { path: repo, slug: 'target', name: 'Target' },
   });

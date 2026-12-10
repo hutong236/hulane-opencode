@@ -1,6 +1,9 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { DELEGATE_STEP_KINDS, WorkbenchDatabase, type JobRecord, type WorkflowStepRecord } from '@hulane/workbench-database';
+import {
+  AGENT_GATE_KIND, DELEGATE_STEP_KINDS, WorkbenchDatabase, profileIsReadOnly, readRoster, rosterProfileOf,
+  type JobRecord, type WorkflowStepRecord,
+} from '@hulane/workbench-database';
 import { READONLY_AGENT_ID } from '@hulane/workbench-opencode-adapter';
 import { workspaceCwdOf } from './workspace-manager.js';
 import type { JobHandler } from './runtime.js';
@@ -8,9 +11,10 @@ import type { JobHandler } from './runtime.js';
 /**
  * The kinds a run may delegate to a real `opencode.run` job (REQ-9's intake/design/review, REQ-37's agent
  * steps): the schema's own delegate list plus the agent kind, which delegates under the same deterministic
- * key when its frozen payload carries a legal instruction (D1=a — the named agent is never executed; the
- * job's executor is always the proven read-only agent). The schema list itself stays untouched — the schema's
- * validation semantics are frozen.
+ * key when its frozen payload carries a legal instruction. Since REQ-43 the named agent is executed as
+ * itself — routed through the roster and, for a profile beyond read-only, through the per-step
+ * authorization gate; a payload that names no agent keeps the proven read-only executor of D1=a.
+ * The schema list itself stays untouched — the schema's validation semantics are frozen.
  */
 const DELEGATE_KINDS: readonly string[] = [...DELEGATE_STEP_KINDS, 'agent'];
 
@@ -131,6 +135,9 @@ export function createWorkflowAdvanceHandler(
       const delegateJob = database.jobs.byIdempotencyKey(delegateJobKey(runId, step.step_key));
       if (delegateJob === null) {
         // A crash between startStep and the enqueue: re-enqueue on the same deterministic key (self-heal).
+        // A named agent step re-enters the same roster route first — the replay can never bypass the
+        // authorization gate: without an approved approval row the step sits at its gate again, exactly
+        // as a walk that reaches it fresh would leave it.
         const instruction = delegateInstruction(step.payload);
         if (instruction === undefined) {
           // Unreachable through this handler (a step only runs when its delegation was decided); no job and
@@ -138,8 +145,25 @@ export function createWorkflowAdvanceHandler(
           database.workflows.failStep(runId, step.step_key, '委托步骤没有对应的委托作业，且载荷缺少可委托的指令');
           return { outcome: 'failed', error: `步骤 ${step.step_key} 的委托作业缺失且无法补入队`, retry: false };
         }
+        let agent: string | undefined;
+        let workspaceId: string | undefined;
+        if (step.kind === 'agent') {
+          const routed = routeNamedAgentStep(database, runId, step, repoRoot);
+          if (routed.outcome === 'failed') {
+            database.workflows.failStep(runId, step.step_key, routed.reason);
+            return { outcome: 'failed', error: `步骤 ${step.step_key} 的具名 agent 无法执行：${routed.reason}`, retry: false };
+          }
+          if (routed.outcome === 'gate') {
+            database.workflows.requestGateApproval(runId, step.step_key, {
+              gateKind: AGENT_GATE_KIND, evidence: routed.evidence,
+            });
+            return { outcome: 'waiting_approval', reason: `agent 授权门 ${step.step_key}（${routed.agent}）等待审批` };
+          }
+          agent = routed.agent;
+          workspaceId = routed.workspaceId;
+        }
         const { job: healed, created } =
-          enqueueDelegateJob(database, job.project_id, runId, step, instruction);
+          enqueueDelegateJob(database, job.project_id, runId, step, instruction, { agent, workspaceId });
         if (created) {
           database.workflows.appendEvent(runId, step.id, 'engine', 'step_delegated', {
             step: step.step_key, kind: step.kind, job_id: healed.id, instruction_chars: instruction.length,
@@ -249,11 +273,34 @@ export function createWorkflowAdvanceHandler(
         default: {
           // A delegate kind with an instruction becomes a real `opencode.run` job (REQ-9): the walk ends for
           // this round, the delegate job's own completion enqueues the advance that settles it. An injected
-          // delegate still wins — the seam the Hulane tools plug into keeps its priority.
+          // delegate still wins — the seam the Hulane tools plug into keeps its priority. An agent step is
+          // routed through the roster first (REQ-43): a read-only profile delegates straight through under
+          // its own name; a profile beyond read-only either sits at its authorization gate (frozen scope,
+          // named agent, roster profile) or — once the controlled channel approved it — delegates on the
+          // same deterministic key; everything else fails closed with a human-readable reason.
           const instruction = isDelegateKind(step.kind) ? delegateInstruction(step.payload) : undefined;
           if (instruction !== undefined && options.delegates?.[step.kind] === undefined) {
+            let named: string | undefined;
+            let workspaceId: string | undefined;
+            if (step.kind === 'agent') {
+              const routed = routeNamedAgentStep(database, runId, step, repoRoot);
+              if (routed.outcome === 'failed') {
+                database.workflows.failStep(runId, key, routed.reason);
+                return { outcome: 'failed', error: `步骤 ${key} 的具名 agent 无法执行：${routed.reason}`, retry: false };
+              }
+              if (routed.outcome === 'gate') {
+                database.workflows.requestGateApproval(runId, key, {
+                  gateKind: AGENT_GATE_KIND, evidence: routed.evidence,
+                });
+                // The job pauses here; the person's approve enqueues the next advance, whose settlement
+                // scan finds the approved row and delegates — the nail: no dispatch before approval.
+                return { outcome: 'waiting_approval', reason: `agent 授权门 ${key}（${routed.agent}）等待审批` };
+              }
+              named = routed.agent;
+              workspaceId = routed.workspaceId;
+            }
             const { job: delegateJob, created } =
-              enqueueDelegateJob(database, job.project_id, runId, step, instruction);
+              enqueueDelegateJob(database, job.project_id, runId, step, instruction, { agent: named, workspaceId });
             if (created) {
               // The audit says the step was handed out — keys and sizes only, never the instruction text.
               database.workflows.appendEvent(runId, step.id, 'engine', 'step_delegated', {
@@ -299,11 +346,13 @@ export function createWorkflowAdvanceHandler(
  * Enqueues one step's delegation as a real `opencode.run` job under the deterministic key: the frozen
  * instruction rides verbatim, the title names the run and the step, the step's own timeout bounds the attempt
  * (the executor's 120 s default otherwise), and the run id rides the row so the Worker can chain the settling
- * advance. A replayed submission returns the stored job — never a second one.
+ * advance. Since REQ-43 an agent step's named agent rides the payload too — the executor proves it against
+ * its roster profile before any prompt; a delegation that names no agent stays on the read-only executor as
+ * before. A replayed submission returns the stored job — never a second one.
  */
 function enqueueDelegateJob(
   database: WorkbenchDatabase, projectId: string, runId: string,
-  step: WorkflowStepRecord, instruction: string,
+  step: WorkflowStepRecord, instruction: string, named: { agent?: string; workspaceId?: string } = {},
 ): { job: JobRecord; created: boolean } {
   return database.jobs.enqueue({
     kind: 'opencode.run',
@@ -313,6 +362,8 @@ function enqueueDelegateJob(
       instruction,
       title: `wf ${runId.slice(0, 8)} ${step.step_key}`,
       timeoutMs: step.timeout_ms ?? 120_000,
+      ...(named.agent === undefined ? {} : { agent: named.agent }),
+      ...(named.workspaceId === undefined ? {} : { workspaceId: named.workspaceId }),
     },
     workflowRunId: runId,
   });
@@ -345,6 +396,67 @@ function defaultRunCommand(
       resolve({ exitCode, stdout: String(stdout), stderr: String(stderr) });
     });
   });
+}
+
+/**
+ * The roster route one named agent step takes when its delegation is due (REQ-43). Every branch fails
+ * closed: a payload without a legal agent name, a missing, unreadable or non-registering roster, or a
+ * worktree-bound profile without a usable bound worktree all refuse the delegation with a human-readable
+ * reason — nothing is dispatched, no successor moves. A read-only profile without a worktree declaration
+ * passes straight through under its own name (the same strength the built-in chain proves, binding
+ * optional as before); a profile beyond read-only — or one the entry declares worktree-bound — carries
+ * the ready workspace binding on the delegation (the executor re-verifies it before anything starts),
+ * and may only pass when the controlled channel has already approved THIS step — otherwise the step sits
+ * at its authorization gate with the agent identity and the roster profile frozen into the audit.
+ */
+type NamedAgentRoute =
+  | { outcome: 'delegate'; agent: string; workspaceId?: string }
+  | { outcome: 'gate'; agent: string; workspaceId?: string; evidence: Record<string, unknown> }
+  | { outcome: 'failed'; reason: string };
+
+function routeNamedAgentStep(
+  database: WorkbenchDatabase, runId: string, step: WorkflowStepRecord, repoRoot: string,
+): NamedAgentRoute {
+  const raw = step.payload.agent;
+  const named = typeof raw === 'string' && raw.trim() !== '' && raw.length <= 100 ? raw : null;
+  if (named === null) {
+    return { outcome: 'failed', reason: '步骤载荷的具名 agent 不合法（应为 1–100 字符的非空文本）' };
+  }
+  const roster = readRoster(repoRoot);
+  const profile = roster === null ? null : rosterProfileOf(roster, named);
+  if (profile === null) {
+    return { outcome: 'failed', reason: `agent "${named}" 不在工作流执行名册内（名册缺失、不可读或条目不存在），拒绝执行` };
+  }
+  // The radius bound lands before the gate: a worktree-bound profile without a usable bound worktree is
+  // refused outright, so a person is never asked to approve an execution that could not run anyway. A
+  // profile beyond read-only is always worktree-bound (R4); a read-only entry binds only when its owner
+  // declared the flag.
+  const worktreeBound = profile.worktreeRequired || !profileIsReadOnly(profile);
+  if (worktreeBound) {
+    const run = database.workflows.findRun(runId)!;
+    const resolved = workspaceCwdOf(database, run.work_item_id, repoRoot);
+    if (resolved.workspace === null || resolved.problems.length > 0) {
+      return {
+        outcome: 'failed',
+        reason: `agent "${named}" 的名册 profile 要求绑定 ready 工作区，而运行工作项没有可用的已映射工作区，拒绝执行`,
+      };
+    }
+    if (!profileIsReadOnly(profile) && database.workflows.approvedGateApprovalOf(runId, step.step_key) === null) {
+      return {
+        outcome: 'gate',
+        agent: named,
+        workspaceId: resolved.workspace.id,
+        evidence: {
+          gate: AGENT_GATE_KIND, agent: named,
+          allowedTools: [...profile.allowedTools], worktreeRequired: profile.worktreeRequired,
+          readonly_profile: false,
+          basis: '只读性判定依据：名册 profile 工具面超出只读集（read/glob/list），需受控通道逐次核准后方可委托',
+        },
+      };
+    }
+    return { outcome: 'delegate', agent: named, workspaceId: resolved.workspace.id };
+  }
+  return { outcome: 'delegate', agent: named };
 }
 
 export type { JobRecord };

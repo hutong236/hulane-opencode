@@ -1685,3 +1685,10 @@ npm test
 - Files: `workbench/apps/worker/src/recovery.ts`, `workbench/apps/worker/test/scheduler.spec.ts`。
 - Validation: Node 22.13(=CI 矩阵同代,本地 `/usr/local/bin/node`)整套件 95/95 ×3 轮;Node 24.3 整套件 95/95 ×2 轮;`tsc --noEmit`(worker)干净。未本地重跑其余 workspace(由 CI 覆盖,unverified-locally)。
 - Next: PR 出来后盯 workbench (20)/(22) 矩阵与 verify;合并后确认 main 推送运行翻绿。
+
+### REQ-43 具名非只读 agent 执行授权扩张 — 两段式 Gate A + 五片实现(2026-12-10)
+- Step / acceptance: Issue #163 两阶段单(设计批准+合并门双人门)。设计段:Planner 产出授权模型设计文档(#163 评论 7586541351),业主 R1–R6 逐项批准(逐字「R1–R6 全部按推荐批准」,评论 7586562138);实现段:Gate A 实现段包 delta 逐字定稿(评论 7586587438),业主确认开工(补录评论 7588935519)。Coder 五片单轮交付 + Tester/Reviewer 独立双验证全部通过。
+- 交付:31 文件(22 修改+9 新增)——名册证明函数(rosterProblems,只读链推广)、worker 名册路由+授权门(gate_kind=agent_authorization,批准=resume 放行委托,普通门 settle 零回退)、api 决策形状+web 证据卡 2b 区、database 名册唯一声明源(workflow-roster.ts,注册项目根 hulane-workflow-roster.json 零迁移)+发布名册资格校验+config 名册路由(落 REQ-41 config_write_events)、归档 REQ-32 三件套+delta 逐字落档、specs pin(workflow-engine 19R/67S、executor 3R/8S、approval-center 4R/8S、config-management 14R/46S;Gate A 包推算 68 与 config +2S 为包内算术误差,decisions.md D2 披露)、e2e real-named-agent 5 用例。
+- Validation:workbench lint/typecheck/build 零错;逐包 api 216/web 137/worker 117/database 213/adapter 44+2skip/hulane-adapter 11/root 7 全绿;根 npm test 208/208;e2e --retries=0 114=110+4 设计性跳过 0 失败;pin 复跑 8/8。Tester 独立复跑零偏差;Reviewer approve(delta 三层机械 diff 忠实,红线七项实读过,67S 偏差核验为包内算术误差)。CI 于 PR head 待跑。
+- 已知边界:OpenCode 权限为模型面强制非 OS 沙箱(设计 §3 业主批准语境);执行器级无绑定拒绝分支(opencode-run.ts:165-171)暂无专属自动化用例(Tester 一次性脚本手工实测通过,纵深防御分支,后续补直测);workflow-engine Purpose 段 REQ-37 史录句待后续 spec 批次更新;名册 PUT 无基线 sha 冲突检查(最后写入胜,单用户语境,后续对齐);证据卡 agentGateEvidenceOf 兜底匹配同 run 首 gate_requested 事件(仅展示面,后续收敛为 approval id 精确匹配)。
+- Next: push → PR → CI verify 全绿 → waiting_human_merge(高风险业主合并门)→ 合并 → specs_synced(REQ-32 delta 真同步)→ 关 #163 → done。

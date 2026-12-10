@@ -22,7 +22,7 @@ import { AcceptanceService, registerAcceptanceRoutes, type AcceptanceOptions } f
 import { EnvironmentManager, registerEnvironmentRoutes, type EnvironmentOptions } from './environments.js';
 import { registerModelCatalogRoutes, type ModelCatalogOptions } from './model-catalog.js';
 import { registerConfigScanRoutes, type ConfigScanOptions } from './config-scan.js';
-import { registerConfigDraftRoutes } from './config-draft.js';
+import { registerConfigDraftRoutes, registerWorkflowRosterRoutes } from './config-draft.js';
 import { registerMcpProbeRoutes } from './mcp-probe.js';
 import { registerWorkflowDesignerRoutes } from './workflow-designer.js';
 import { registerTestRunRoutes, type IntegrationTestOptions } from './test-runs.js';
@@ -218,6 +218,9 @@ export function buildApp(options: {
   // baseline conflict check and the protected-key refusal matrix, and backs the file up first. The
   // draft store is in-process and takes no path from any request.
   registerConfigDraftRoutes(app, database);
+  // REQ-43: the workflow execution roster rides the same controlled configuration chain — the guard
+  // chain, the refuseAudited audit shape and the backup layout — for the roster file beside opencode.json.
+  registerWorkflowRosterRoutes(app, database);
   // WB-026 CP3: the MCP liveness probe. A pure GET against a server this process already holds; it
   // starts nothing, executes nothing, and answers a fixed not-held state when nothing is held.
   registerMcpProbeRoutes(app, database, () => opencode);

@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import {
-  ApprovalScopeDriftError, WorkflowStepConflictError, WorkbenchDatabase,
+  AGENT_GATE_KIND, ApprovalScopeDriftError, WorkflowStepConflictError, WorkbenchDatabase,
   type ApprovalDecision, type ApprovalRecord, type GateVerificationReceipt,
 } from '@hulane/workbench-database';
 import { HulaneMcpClient, HulaneToolError } from '@hulane/workbench-hulane-adapter';
@@ -223,8 +223,13 @@ export class ApprovalCenterService {
       };
     }
 
-    // 4. Only a verified receipt reaches the repository; the scope binding is re-checked there.
-    const step = this.database().workflows.decideGateApproval(approval.run_id, stepKeyOf(this.database(), approval), input.decision, receipt);
+    // 4. Only a verified receipt reaches the repository; the scope binding is re-checked there. The two
+    // gate families differ in exactly one behavior (REQ-43): a plain gate's approval IS the step's work
+    // (the repository settles it succeeded); an agent authorization gate's approval only releases the
+    // step back to running — the engine's own delegation chain takes over, and the settlement belongs to
+    // the delegate job's terminal state. Verification, drift and rejection are identical for both.
+    const step = this.database().workflows.decideGateApproval(approval.run_id, stepKeyOf(this.database(), approval), input.decision, receipt,
+      approval.gate_kind === AGENT_GATE_KIND ? { onApprove: 'resume' } : {});
     // 5. The suspended advance: an approval requeues it (the repository's own resume — the walk continues
     // with no page and no request involved); a rejection stops it, the run having ended failed. A run whose
     // suspension predates the run-id column has no such job — a fresh advance is enqueued, the old move.

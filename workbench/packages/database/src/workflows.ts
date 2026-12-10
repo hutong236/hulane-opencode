@@ -88,6 +88,15 @@ export type ApprovalDecision = 'requested' | 'approved' | 'rejected' | 'revoked'
 export type ApprovalSource = 'web' | 'legacy' | 'ticket' | 'mcp';
 
 /**
+ * The gate kind an agent authorization request writes (REQ-43): the approvals row's `gate_kind` column
+ * marks the two gate families apart. A plain gate's approval IS the step's work — approve settles the
+ * step `succeeded`. An agent authorization gate's approval only releases the step back to `running`, so
+ * the engine's own delegation chain (idempotency key, roster proof, settlement) takes over; the settle
+ * belongs to the delegate job's terminal state.
+ */
+export const AGENT_GATE_KIND = 'agent_authorization';
+
+/**
  * The verified receipt a gate decision carries, as the hulane-control exchange produced it: `verified` is the
  * receipt's own claim of a completed verification, `proof` is the exact approval text the GitHub comment had to
  * match. The workbench never accepts a bare actor string in its place — the repository refuses any decision
@@ -408,15 +417,29 @@ export class WorkflowRepository {
    * a rejection fails it — the run stops, successors stay pending. The request freezes the decision's scope:
    * the run's frozen checksum, the target repository/branch the run belongs to, and the window the reaper
    * harvests at (`expiresAt`, default one day; `null` means never expiring).
+   *
+   * REQ-43 adds two optional carriers, both without a migration: `gateKind` overrides the row's gate kind
+   * (the agent authorization gate marks itself `agent_authorization`, the column's own 1–100 contract), and
+   * `evidence` extends the `gate_requested` audit payload with what the decision's evidence card must show —
+   * for an agent gate the named agent and its roster profile, frozen at request time. A plain gate's event
+   * stays byte-identical: no evidence, no extra fields.
    */
-  requestGateApproval(runId: string, stepKey: string, options: { expiresAt?: string | null } = {}):
-    { step: WorkflowStepRecord; approvalId: string } {
+  requestGateApproval(runId: string, stepKey: string, options: {
+    expiresAt?: string | null; gateKind?: string; evidence?: Record<string, unknown>;
+  } = {}): { step: WorkflowStepRecord; approvalId: string } {
     const step = this.step(runId, stepKey);
     if (step.status !== 'running') throw new WorkflowStepConflictError('Only a running gate can ask for approval');
     const run = this.findRun(runId)!;
     if (options.expiresAt !== undefined && options.expiresAt !== null &&
         !approvalsTimestamp(options.expiresAt)) {
       throw new Error('expiresAt must be an ISO timestamp or null');
+    }
+    let gateKind: string | null = gateKindOf(step);
+    if (options.gateKind !== undefined) {
+      if (typeof options.gateKind !== 'string' || !options.gateKind.trim() || options.gateKind.length > 100) {
+        throw new Error('A gate kind is 1–100 characters');
+      }
+      gateKind = options.gateKind;
     }
     const now = new Date().toISOString();
     const expiresAt = options.expiresAt !== undefined
@@ -438,14 +461,33 @@ export class WorkflowRepository {
         ) VALUES (?, ?, ?, 'requested', ?, ?, 'web', ?, ?, ?, ?, ?)
       `).run(
         approvalId, runId, step.id, 'engine', now,
-        gateKindOf(step), targetRepositoryOf(this.db, run.work_item_id), targetBranchOf(this.db, run.work_item_id),
+        gateKind, targetRepositoryOf(this.db, run.work_item_id), targetBranchOf(this.db, run.work_item_id),
         run.frozen_sha256, expiresAt,
       );
-      this.appendEvent(runId, step.id, 'engine', 'gate_requested', { key: stepKey }, now);
+      // The link a reader replays: the agent gate's evidence names the approval row it freezes beside, so
+      // an evidence card can find the request that carries its frozen agent identity.
+      this.appendEvent(runId, step.id, 'engine', 'gate_requested',
+        options.evidence === undefined ? { key: stepKey } : { key: stepKey, approval: approvalId, ...options.evidence },
+        now);
       return true;
     }).immediate();
     if (!changed) throw new WorkflowStepConflictError();
     return { step: this.step(runId, stepKey), approvalId };
+  }
+
+  /**
+   * The approved approval row of one step, newest first (REQ-43): the engine's crash-window replay asks
+   * exactly this — may this agent step delegate now? A non-readonly profile step may only enqueue its
+   * delegate job when the controlled channel has already approved it; a missing or undecided row keeps
+   * the step at its gate. Read-only: a SELECT and nothing else.
+   */
+  approvedGateApprovalOf(runId: string, stepKey: string): ApprovalRecord | null {
+    const step = this.step(runId, stepKey);
+    const row = this.db.prepare(`
+      SELECT * FROM approvals WHERE run_id = ? AND step_id = ? AND decision = 'approved'
+      ORDER BY created_at DESC, rowid DESC LIMIT 1
+    `).get(runId, step.id) as ApprovalRow | undefined;
+    return row === undefined ? null : approvalOf(row);
   }
 
   /** One approval row, by its id. */
@@ -600,11 +642,19 @@ export class WorkflowRepository {
    * channel, or whose `proof` does not match the approval-text shape an approval requires. Before the decision
    * lands, the run's current frozen checksum is re-read against what the approval bound — a mismatch revokes
    * the approval with the reason recorded and refuses the decision.
+   *
+   * REQ-43 adds the `onApprove` shape, the one behavioral delta between the two gate families: the default
+   * `settle` keeps the existing semantics (the person's approval IS the gate's work — the step completes);
+   * `resume` only releases the step back to `running`, so the engine's delegation chain — re-entered by the
+   * resumed advance — carries it from there and the settlement belongs to the delegate job. Scope drift,
+   * receipt checks, rejection and the audit path are the same for both.
    */
   decideGateApproval(
     runId: string, stepKey: string, decision: 'approved' | 'rejected', receipt: GateVerificationReceipt,
+    options: { onApprove?: 'settle' | 'resume' } = {},
   ): WorkflowStepRecord {
     assertValidReceipt(decision, receipt);
+    const resume = options.onApprove === 'resume';
     const step = this.step(runId, stepKey);
     if (step.status !== 'waiting_approval') {
       throw new WorkflowStepConflictError('Only a step waiting for approval can be decided');
@@ -645,7 +695,14 @@ export class WorkflowRepository {
         decision, receipt.actor, receipt.actor, JSON.stringify(receipt), eventSeq,
         receipt.issue_number, open.id,
       );
-      if (decision === 'approved') {
+      if (decision === 'approved' && resume) {
+        // An agent authorization gate's approval only releases the step: the walk re-enters a running
+        // step through its settlement scan, which now finds the approved row and delegates.
+        this.db.prepare(`
+          UPDATE workflow_steps SET status = 'running' WHERE id = ?
+        `).run(step.id);
+        this.db.prepare("UPDATE workflow_runs SET status = 'running' WHERE id = ?").run(runId);
+      } else if (decision === 'approved') {
         // The person's approval IS the gate's work: the step completes, the run resumes.
         this.db.prepare(`
           UPDATE workflow_steps SET status = 'succeeded', finished_at = ? WHERE id = ?

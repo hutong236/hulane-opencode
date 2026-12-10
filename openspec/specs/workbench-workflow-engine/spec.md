@@ -303,10 +303,10 @@ failed/cancelled/needs_attention 时步骤以透传的作业错误(截 2000)结�
 
 发布校验 SHALL 在既有 schema 校验之上追加:condition 的 skip_when 引用的步骤 MUST 存在于文档;
 agent 步骤具名的 agent 与 mcp 步骤具名的 server MUST 在目标项目的已发现清单内、非受保护
-(hulane-control)且非 disabled;project_task 步骤的目标项目 MUST 在注册项目清单内;目标项目
-SHALL 优先取草稿自身绑定的 project_id,请求显式提供时作为覆盖;定义含环境类步骤而环境发现
-不可用且无目标项目可取时 MUST 拒绝发布;推进遇无执行器的步骤类型 MUST 保持失败关闭,不静默
-跳过。
+(hulane-control)且非 disabled;具名 agent 步骤具名的 agent MUST 在工作流执行名册内,否则拒绝发布
+不落任何行;project_task 步骤的目标项目 MUST 在注册项目清单内;目标项目 SHALL 优先取草稿自身绑定
+的 project_id,请求显式提供时作为覆盖;定义含环境类步骤而环境发现不可用且无目标项目可取时 MUST
+拒绝发布;推进遇无执行器的步骤类型 MUST 保持失败关闭,不静默跳过。
 
 #### Scenario: 缺失 Agent 拒绝发布
 
@@ -337,6 +337,11 @@ SHALL 优先取草稿自身绑定的 project_id,请求显式提供时作为覆�
 
 - WHEN 发布含 project_task 步骤且目标项目不在注册项目清单
 - THEN 发布被拒,不落任何行
+
+#### Scenario: 名册外具名拒绝发布
+
+- WHEN 发布含具名 agent 不在执行名册的 agent 步骤
+- THEN 发布被拒并逐项报错,不落任何行
 
 ### Requirement: 当前发布版本指针与历史回滚
 
@@ -428,20 +433,33 @@ project_task 步骤在权限链设计落地前 SHALL 保持失败关闭;任一�
 - WHEN 运行推进到 project_task 步骤
 - THEN 步骤以人可读原因失败,后继保持 pending,不静默跳过
 
-### Requirement: agent 步骤经已证明只读代理真实执行
+### Requirement: agent 步骤具名执行经名册证明与授权门
 
-agent 步骤的执行 SHALL 经既有作业链委托给只读证明通过的 workbench-readonly 代理:执行前只读
-证明失败 SHALL 不派发任务并以人可读原因失败;成功结算 SHALL 回填作业与会话锚点及实际执行的
-agent 标识;全过程 MUST NOT 出现具名非只读 agent 执行。
+agent 步骤的执行 SHALL 经既有作业链委托:无具名声明时沿用只读证明通过的 workbench-readonly 代理
+(既有语义零回退);具名 agent MUST 在工作流执行名册内——名册 profile 只读时经与只读链同强度的
+名册证明(getAgent、有效权限⊆profile、读回会话切换)后按具名真实执行;profile 超出只读时推进 SHALL
+先挂起审批门(冻结范围含具名 agent 身份与名册 profile),经受控核验通道核准后方可委托派发。名册外、
+证明失败、agent 不可用或非只读 profile 无已批准工作区绑定 SHALL 不派发任务并以人可读原因失败;
+成功结算 SHALL 回填作业与会话锚点及实际执行的 agent 标识。intake/design/review 委托语义 MUST 零回退。
 
-#### Scenario: 只读证明失败不派发任务
+#### Scenario: 名册外具名拒绝执行
 
-- WHEN 执行前只读证明未通过
+- WHEN 运行到达具名 agent 不在执行名册内的 agent 步骤
+- THEN 步骤以人可读原因失败,后继保持 pending,不派发任何作业
+
+#### Scenario: 非只读 profile 未核准不派发
+
+- WHEN 非只读 profile 的具名 agent 步骤尚未获受控通道核准
+- THEN 步骤挂起等待审批,无委托作业入队;核准后按幂等键委托并回填实际执行 agent 标识
+
+#### Scenario: 名册证明失败不派发任务
+
+- WHEN 执行前名册证明未通过(有效权限超出名册 profile 或 agent 不可用)
 - THEN 不派发执行任务,步骤以人可读原因失败,后继保持 pending
 
 #### Scenario: 成功结算回填实际执行 agent
 
-- WHEN 只读代理执行成功
+- WHEN 具名或只读代理执行成功
 - THEN 步骤结算回填作业与会话锚点及实际执行的 agent 标识,与实际执行者一致
 
 ### Requirement: mcp 步骤只读校验执行

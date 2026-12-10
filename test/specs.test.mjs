@@ -177,13 +177,19 @@ test("dogfood specs in this repository pass their own validator", () => {
   // REQ-37(WB-027 CP3)工作流引擎 +2(agent 步骤经已证明只读代理真实执行/mcp 步骤只读校验执行,
   //   各 2 场景,ADDED;两个 MODIFIED 需求整块替换不增需求数),需求数 16→18,场景 53→61;
   // REQ-40(draft_deleted 发布事件审计,归档 REQ-29)工作流引擎 +1(设计器发布链全程可审计,
-  //   3 场景,ADDED),需求数 18→19,场景 61→64
+  //   3 场景,ADDED),需求数 18→19,场景 61→64;
+  // REQ-43(具名非只读 agent 工作流执行,归档 REQ-32)工作流引擎 2 MODIFIED 整块替换
+  //   (agent 步骤经名册证明与授权门 4 场景 取代 只读代理 2 场景;发布期校验 6→7 场景),
+  //   需求数 19 不变,场景 64→67(实测,见 archive/REQ-32/decisions.md D2)
   assert.equal(requirementCounts["workbench-workflow-engine"], 19);
-  // REQ-5(WB-012 CP3a)重落为 REQ-12 归档:opencode.run 执行器三个需求、五个场景(按实读代码校准)
+  // REQ-5(WB-012 CP3a)重落为 REQ-12 归档:opencode.run 执行器三个需求、五个场景(按实读代码校准);
+  //   REQ-13 给首需求 +2 场景,REQ-16 再 +2 场景(需求数不变);REQ-43(归档 REQ-32)首需求
+  //   正文展期+1 场景(7→8,实测),需求数不变
   assert.equal(requirementCounts["workbench-opencode-executor"], 3);
   // REQ-6(WB-014)执行事件流:四个需求、六个场景(采集管道/脱敏/SSE 续传/监控页,按实读代码校准)
   assert.equal(requirementCounts["workbench-execution-event-stream"], 4);
-  // REQ-8(WB-015)人工审批中心:四个需求、七个场景(队列与证据/受控决策/范围绑定/超时收割,按实读代码校准)
+  // REQ-8(WB-015)人工审批中心:四个需求、七个场景(队列与证据/受控决策/范围绑定/超时收割,按实读代码校准);
+  //   REQ-43(归档 REQ-32)首需求正文展期+1 场景(7→8,实测),需求数不变
   assert.equal(requirementCounts["workbench-approval-center"], 4);
   // REQ-11(WB-016)跨项目任务 DAG:五个需求、十个场景(存在性与禁自引用/加边即环校验留审计/
   //   查询拓扑序无本地路径/坏图如实不伪报/删除保护+队列语义不变,按实读代码校准);
@@ -226,8 +232,10 @@ test("dogfood specs in this repository pass their own validator", () => {
   //   实查 archive max=REQ-25,落位 max+1=REQ-26)
   // REQ-41(配置写入审计表,docs/06 U6 闭合)config-management +1(配置写入全程可审计,5 场景,
   //   ADDED),需求数 12→13(工单号 41 与归档目录号解耦:实查 archive max=REQ-29,
-  //   落位 max+1=REQ-30,工单号与归档号解耦的既有规则照旧,见其 decisions.md D0)
-  assert.equal(requirementCounts["workbench-config-management"], 13);
+  //   落位 max+1=REQ-30,工单号与归档号解耦的既有规则照旧,见其 decisions.md D0);
+  // REQ-43(工作流执行名册及其审计,归档 REQ-32)+1(1 场景,ADDED),需求数 13→14,
+  //   场景 45→46(Gate A 包首"+1R/2S"与 ADDED 正文 1 场景不符,以正文实测为准,见其 decisions.md D2)
+  assert.equal(requirementCounts["workbench-config-management"], 14);
   // REQ-32(WB-028 收尾单)API 入口加固:新能力一个需求、四个场景(伪造 Origin 403 零副作用/
   //   Web 自身来源放行/无 Origin 放行/非回环 Host 403,按 Gate A delta 正文逐字校准)。
   //   requirementCounts 断言的是需求数:1R/4S → 钉 1(工单散文"requirementCounts=4"系把
@@ -242,7 +250,7 @@ test("dogfood specs in this repository pass their own validator", () => {
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  assert.deepEqual(archivedIds, ["REQ-1", "REQ-11", "REQ-12", "REQ-13", "REQ-14", "REQ-15", "REQ-16", "REQ-17", "REQ-18", "REQ-19", "REQ-20", "REQ-21", "REQ-22", "REQ-23", "REQ-24", "REQ-25", "REQ-26", "REQ-27", "REQ-28", "REQ-29", "REQ-3", "REQ-30", "REQ-31", "REQ-4", "REQ-5", "REQ-6", "REQ-7", "REQ-8", "REQ-9"]);
+  assert.deepEqual(archivedIds, ["REQ-1", "REQ-11", "REQ-12", "REQ-13", "REQ-14", "REQ-15", "REQ-16", "REQ-17", "REQ-18", "REQ-19", "REQ-20", "REQ-21", "REQ-22", "REQ-23", "REQ-24", "REQ-25", "REQ-26", "REQ-27", "REQ-28", "REQ-29", "REQ-3", "REQ-30", "REQ-31", "REQ-32", "REQ-4", "REQ-5", "REQ-6", "REQ-7", "REQ-8", "REQ-9"]);
   // REQ-7 的 delta 是首个 MODIFIED 归档:两个能力各一个 MODIFIED 组;
   // REQ-11 的 delta:新能力四个 ADDED + 两个能力各展期一个 MODIFIED 条目;
   // REQ-1 的 delta 是追溯性补规格:两个 workbench 能力合并为一个 ADDED 组;
@@ -261,7 +269,11 @@ test("dogfood specs in this repository pass their own validator", () => {
   //   见其 decisions.md D1)
   // REQ-17 的 delta:WB-018 跨项目调度,一个 ADDED 组(9 需求)+ 一个 MODIFIED 组(dag 1 需求)
   //   (工单 REQ-16 与目录号解耦:既有 REQ-16 被 WB-017 占用,落位 archive max+1=17,见其 decisions.md D6)
-  const expectedGroups = { "REQ-1": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-12": ["ADDED"], "REQ-13": ["ADDED"], "REQ-14": ["ADDED", "MODIFIED"], "REQ-15": ["ADDED"], "REQ-16": ["ADDED", "MODIFIED"], "REQ-17": ["ADDED", "MODIFIED"], "REQ-18": ["ADDED", "MODIFIED"], "REQ-19": ["ADDED"], "REQ-20": ["ADDED"], "REQ-21": ["ADDED"], "REQ-22": ["ADDED"], "REQ-23": ["MODIFIED", "ADDED"], "REQ-24": ["ADDED"], "REQ-25": ["MODIFIED", "ADDED"], "REQ-26": ["MODIFIED", "ADDED"], "REQ-27": ["MODIFIED", "ADDED"], "REQ-28": ["MODIFIED", "ADDED", "MODIFIED"], "REQ-29": ["ADDED"], "REQ-3": ["ADDED"], "REQ-30": ["ADDED"], "REQ-4": ["ADDED"], "REQ-5": ["ADDED"], "REQ-6": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-8": ["ADDED", "MODIFIED"], "REQ-9": ["ADDED"] };
+  // REQ-32 的 delta:REQ-43 具名非只读 agent 工作流执行,四能力同包——workflow-engine 2 MODIFIED、
+  //   opencode-executor 1 MODIFIED、approval-center 1 MODIFIED(三个 MODIFIED 组,按 delta 文件内
+  //   出现序)+ config-management 1 ADDED(组序按 delta 文件内出现序);
+  //   (工单 REQ-43 与归档目录号解耦:实查 archive max=REQ-31,落位 max+1=REQ-32,见其 decisions.md D0)
+  const expectedGroups = { "REQ-1": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-12": ["ADDED"], "REQ-13": ["ADDED"], "REQ-14": ["ADDED", "MODIFIED"], "REQ-15": ["ADDED"], "REQ-16": ["ADDED", "MODIFIED"], "REQ-17": ["ADDED", "MODIFIED"], "REQ-18": ["ADDED", "MODIFIED"], "REQ-19": ["ADDED"], "REQ-20": ["ADDED"], "REQ-21": ["ADDED"], "REQ-22": ["ADDED"], "REQ-23": ["MODIFIED", "ADDED"], "REQ-24": ["ADDED"], "REQ-25": ["MODIFIED", "ADDED"], "REQ-26": ["MODIFIED", "ADDED"], "REQ-27": ["MODIFIED", "ADDED"], "REQ-28": ["MODIFIED", "ADDED", "MODIFIED"], "REQ-29": ["ADDED"], "REQ-3": ["ADDED"], "REQ-30": ["ADDED"], "REQ-32": ["MODIFIED", "MODIFIED", "MODIFIED", "ADDED"], "REQ-4": ["ADDED"], "REQ-5": ["ADDED"], "REQ-6": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-8": ["ADDED", "MODIFIED"], "REQ-9": ["ADDED"] };
   // REQ-31 是首个 design-only 归档(REQ-42 project_task 执行通道权限链设计文档,业主 R1–R5 批准):
   //   仅 proposal.md + decisions.md,无 delta spec——设计-only 交付 specs 零改动,
   //   不参与 delta 组校验(工单号 42 与归档目录号解耦:实查 archive max=REQ-30,落位 max+1=REQ-31,
@@ -619,4 +631,17 @@ test("dogfood specs in this repository pass their own validator", () => {
   );
   assert.deepEqual(req30.groups.flatMap((group) => group.group), ["ADDED"]);
   assert.deepEqual(req30.groups[0].requirements, ["配置写入全程可审计"]);
+  // REQ-32 的 delta:REQ-43 具名非只读 agent 工作流执行,三个 MODIFIED 组(workflow-engine 2 需求
+  //   整块替换/展期、opencode-executor 1 需求展期、approval-center 1 需求展期)+ 一个 ADDED 组
+  //   (config-management 1 需求);R16 条文被整块替换取代(业主 R1 批准,评论 7586562138)
+  //   (工单 REQ-43 与归档目录号解耦:实查 archive max=REQ-31,落位 max+1=REQ-32,见其 decisions.md D0)
+  const req32 = validateSpecFile(
+    `openspec/changes/archive/REQ-32/${DELTA_SPEC_FILE}`,
+    fs.readFileSync(path.join(archiveRoot, "REQ-32", DELTA_SPEC_FILE), "utf8"),
+  );
+  assert.deepEqual(req32.groups.flatMap((group) => group.group), ["MODIFIED", "MODIFIED", "MODIFIED", "ADDED"]);
+  assert.deepEqual(req32.groups[0].requirements, ["agent 步骤具名执行经名册证明与授权门", "发布期校验节点引用与环境事实"]);
+  assert.deepEqual(req32.groups[1].requirements, ["真实执行作业由独立 Worker 驱动真实 OpenCode 会话"]);
+  assert.deepEqual(req32.groups[2].requirements, ["审批队列与证据展示"]);
+  assert.deepEqual(req32.groups[3].requirements, ["工作流执行名册及其审计"]);
 });

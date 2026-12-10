@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { existsSync } from 'node:fs';
 import {
   WorkbenchDatabase, WorkflowDefinitionInvalidError, WorkflowDraftConflictError, WorkflowPointerConflictError,
-  type PublishEnvironmentFacts,
+  readRoster, type PublishEnvironmentFacts,
 } from '@hulane/workbench-database';
 import { buildConfigScan, type ConfigScanOptions } from './config-scan.js';
 
@@ -49,6 +49,10 @@ function environmentFacts(
     const repoRoot = projectRootOf(database, projectId);
     if (repoRoot === null) return undefined;
     const scan = buildConfigScan(projectId, repoRoot, scanOptions);
+    // The roster dimension (REQ-43): the declared register of executable agents, read fresh from the
+    // project's roster file. An absent, unreadable or invalid roster stays undefined — a document with
+    // agent steps then fails closed on the missing facts, exactly like a broken discovery.
+    const roster = readRoster(repoRoot);
     return {
       agents: scan.catalog.agents.map(agent => ({ name: agent.id, available: agent.available })),
       mcpServers: scan.project.mcpServers.map(server => ({
@@ -58,6 +62,7 @@ function environmentFacts(
       // separate from the configuration discovery — so a `project_task` step's target can be proven to
       // exist. A registry read that fails fails the whole facts closed, exactly like the discovery.
       projects: database().projects.list().map(project => ({ id: project.id, slug: project.slug })),
+      ...(roster === null ? {} : { roster: roster.entries }),
     };
   } catch {
     // The discovery is read-only but the world it reads can be broken: publish refuses rather than degrade.
