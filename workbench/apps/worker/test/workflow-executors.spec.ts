@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test, { type TestContext } from 'node:test';
-import { WorkbenchDatabase, type JobRecord, type WorkflowStepRecord } from '@hulane/workbench-database';
+import { ROSTER_FILE_NAME, WorkbenchDatabase, type AgentRosterEntry, type JobRecord, type WorkflowStepRecord } from '@hulane/workbench-database';
 import { startMockOpenCode, type MockOpenCode } from '../../../packages/opencode-adapter/test/mock-server.mjs';
 import { WorkerRuntime } from '../src/runtime.ts';
 import { createOpenCodeRunHandler } from '../src/opencode-run.ts';
@@ -111,6 +111,15 @@ function probeJob(runId: string, projectId: string): JobRecord {
   };
 }
 
+/**
+ * Writes the project's execution roster (REQ-43): the config declaration a named delegation is routed by.
+ * Without it, every named agent step fails closed — the roster is the qualification half of the chain.
+ */
+function writeRoster(f: ExecutorFixture, entries: AgentRosterEntry[]): void {
+  const root = f.database.projects.find(f.cmdb.id)!.repo_root;
+  writeFileSync(join(root, ROSTER_FILE_NAME), `${JSON.stringify({ entries }, null, 2)}\n`);
+}
+
 /** Drives queue turns until the run settles (or the guard runs out), returning the final run status. */
 async function runUntil(
   database: WorkbenchDatabase, runtime: WorkerRuntime, runId: string,
@@ -155,6 +164,9 @@ function childProcesses(): number[] {
 test('an instructed agent step delegates on the deterministic key: payload, audit, idempotent replay', async () => {
   const f = fixture('wf-exec-agent-enqueue-');
   try {
+    // REQ-43: the named agent rides the delegation — the roster registers worker-a with a read-only
+    // profile, so the step passes straight through under its own name (no gate, no binding).
+    writeRoster(f, [{ agent: 'worker-a', allowedTools: ['read', 'glob', 'list'], worktreeRequired: false }]);
     const definition = f.database.workflows.createDefinition('exec-agent-1', {
       steps: [
         { key: 'agent-step', kind: 'agent', payload: { agent: 'worker-a', instruction: INSTRUCTION }, timeoutMs: 90_000 },
@@ -167,12 +179,12 @@ test('an instructed agent step delegates on the deterministic key: payload, audi
     const delegateJob = f.delegateJobs()[0]!;
     assert.equal(delegateJob.idempotency_key, delegateJobKey(run.id, 'agent-step'));
     assert.equal(delegateJob.workflow_run_id, run.id);
-    // The frozen instruction rides verbatim; the payload names no agent — the executor is always the
-    // proven read-only one, never the step's named agent.
+    // The frozen instruction rides verbatim and the named agent rides with it (REQ-43's passthrough):
+    // the executor proves `worker-a` against its roster profile before any prompt.
     assert.deepEqual(delegateJob.payload, {
       instruction: INSTRUCTION, title: `wf ${run.id.slice(0, 8)} agent-step`, timeoutMs: 90_000,
+      agent: 'worker-a',
     });
-    assert.equal(JSON.stringify(delegateJob.payload).includes('worker-a'), false);
     // The audit says the step was handed out — keys and sizes only, never the instruction text.
     const event = f.database.workflows.detail(run.id)!.events.find(row => row.event_type === 'step_delegated')!;
     assert.deepEqual(event.payload, {
@@ -188,9 +200,10 @@ test('an instructed agent step delegates on the deterministic key: payload, audi
   } finally { f.dispose(); }
 });
 
-test('a succeeded delegate job settles the agent step with the execution evidence, named agent absent', async () => {
+test('a succeeded delegate job settles the agent step with the execution evidence and the actual agent', async () => {
   const f = fixture('wf-exec-agent-settle-');
   try {
+    writeRoster(f, [{ agent: 'worker-a', allowedTools: ['read', 'glob', 'list'], worktreeRequired: false }]);
     const definition = f.database.workflows.createDefinition('exec-agent-2', {
       steps: [
         { key: 'agent-step', kind: 'agent', payload: { agent: 'worker-a', instruction: INSTRUCTION } },
@@ -201,24 +214,45 @@ test('a succeeded delegate job settles the agent step with the execution evidenc
     await f.callAdvance(run.id);
     const delegateJob = f.delegateJobs()[0]!;
     f.database.jobs.claim('delegate-worker', { leaseMs: 120_000 });
+    // The executor's result names the agent that actually ran (REQ-43): the roster agent itself.
     f.database.jobs.complete(delegateJob.id, 'delegate-worker', {
-      sessionId: 'ses_exec01', answer: ANSWER, durationMs: 4321,
+      sessionId: 'ses_exec01', answer: ANSWER, durationMs: 4321, agent: 'worker-a',
     });
     const answer = await f.callAdvance(run.id);
     assert.equal(answer.outcome, 'succeeded');
     const step = f.stepOf(run.id, 'agent-step');
     assert.equal(step.status, 'succeeded');
     // The settlement records where the answer lives and who actually executed it: the job, the session,
-    // the proven read-only agent (never the step's named agent), and the sizes.
+    // the named roster agent, and the sizes.
     assert.deepEqual(step.output, {
-      job_id: delegateJob.id, session_id: 'ses_exec01', agent: 'workbench-readonly',
+      job_id: delegateJob.id, session_id: 'ses_exec01', agent: 'worker-a',
       answer_chars: ANSWER.length, duration_ms: 4321,
     });
-    assert.equal(JSON.stringify(step.output).includes('worker-a'), false);
     assert.equal(JSON.stringify(step.output).includes(ANSWER), false);
     // The walk continued in the same round: the successor settled, the run is done.
     assert.equal(f.stepOf(run.id, 'after').status, 'succeeded');
     assert.equal(f.database.workflows.findRun(run.id)!.status, 'succeeded');
+
+    // A result that names no agent (an older executor's job shape) backfills the proven read-only agent —
+    // the settlement default keeps its zero-regression meaning.
+    const legacy = f.database.workflows.createDefinition('exec-agent-2b', {
+      steps: [
+        { key: 'agent-step', kind: 'agent', payload: { agent: 'worker-a', instruction: INSTRUCTION } },
+        { key: 'after', kind: 'review', dependsOn: ['agent-step'] },
+      ],
+    }).definition;
+    const legacyRun = f.database.workflows.createRun(legacy.id, f.itemId).run;
+    await f.callAdvance(legacyRun.id);
+    const legacyJob = f.delegateJobs().find(job => job.id !== delegateJob.id)!;
+    f.database.jobs.claim('delegate-worker', { leaseMs: 120_000 });
+    f.database.jobs.complete(legacyJob.id, 'delegate-worker', {
+      sessionId: 'ses_exec02', answer: ANSWER, durationMs: 111,
+    });
+    await f.callAdvance(legacyRun.id);
+    assert.deepEqual(f.stepOf(legacyRun.id, 'agent-step').output, {
+      job_id: legacyJob.id, session_id: 'ses_exec02', agent: 'workbench-readonly',
+      answer_chars: ANSWER.length, duration_ms: 111,
+    });
   } finally { f.dispose(); }
 });
 
@@ -251,10 +285,11 @@ test('an agent step without an instruction keeps the recorded settlement; an inj
 
 test('agent drift at execution time fails closed: unproven or missing read-only agent, successors pending',
   { timeout: 120_000 }, async (t) => {
-  // The only agent a workflow can execute is the proven read-only one; its two execution-time drift
-  // shapes are the fake's `unsafe` (present but not read-only — 不可用) and `none` (not there at all —
-  // 不存在). The delegate job fails with the human-readable refusal and the settlement scan fails the
-  // step: successors stay pending, the reason and the audit event stay on record, nothing is skipped.
+  // The unnamed delegation (REQ-9's intake/design/review, zero regression) keeps the proven read-only
+  // executor as its only agent; its two execution-time drift shapes are the fake's `unsafe` (present but
+  // not read-only — 不可用) and `none` (not there at all — 不存在). The delegate job fails with the
+  // human-readable refusal and the settlement scan fails the step: successors stay pending, the reason
+  // and the audit event stay on record, nothing is skipped.
   for (const [variable, drift] of [
     ['unsafe', /not proven read-only/],
     ['none', /there is no agent named "workbench-readonly"/],
@@ -264,14 +299,14 @@ test('agent drift at execution time fails closed: unproven or missing read-only 
     try {
       const definition = f.database.workflows.createDefinition(`exec-agent-drift-${variable}`, {
         steps: [
-          { key: 'agent-step', kind: 'agent', payload: { agent: 'worker-a', instruction: INSTRUCTION } },
-          { key: 'after', kind: 'review', dependsOn: ['agent-step'] },
+          { key: 'delegate-step', kind: 'review', payload: { instruction: INSTRUCTION } },
+          { key: 'after', kind: 'review', dependsOn: ['delegate-step'] },
         ],
       }).definition;
       const { run } = f.database.workflows.createRun(definition.id, f.itemId);
       enqueueWorkflowAdvance(f.database, run.id, f.cmdb.id);
       assert.equal(await runUntil(f.database, f.runtime, run.id, { dueNow: true, guard: 40 }), 'failed', variable);
-      const step = f.stepOf(run.id, 'agent-step');
+      const step = f.stepOf(run.id, 'delegate-step');
       assert.equal(step.status, 'failed', variable);
       assert.match(step.error!, /opencode\.run: /, variable);
       assert.match(step.error!, drift, variable);
@@ -279,7 +314,7 @@ test('agent drift at execution time fails closed: unproven or missing read-only 
       // The audit event is on record with the human-readable reason, and the job spent its budget.
       const failed = f.database.workflows.detail(run.id)!.events.filter(row => row.event_type === 'step_failed');
       assert.equal(failed.length, 1, variable);
-      assert.equal((failed[0]!.payload as { key?: string }).key, 'agent-step', variable);
+      assert.equal((failed[0]!.payload as { key?: string }).key, 'delegate-step', variable);
       assert.equal(f.delegateJobs()[0]!.state, 'failed', variable);
       assert.equal(f.delegateJobs()[0]!.attempt_count, 3, variable);
     } finally { await f.dispose(); }
@@ -292,7 +327,7 @@ test('a failed read-only proof dispatches nothing: no session, no prompt, no ans
   const f = integrationFixture('wf-exec-agent-proof-');
   try {
     const definition = f.database.workflows.createDefinition('exec-agent-proof', {
-      steps: [{ key: 'agent-step', kind: 'agent', payload: { agent: 'worker-a', instruction: INSTRUCTION } }],
+      steps: [{ key: 'delegate-step', kind: 'review', payload: { instruction: INSTRUCTION } }],
     }).definition;
     const { run } = f.database.workflows.createRun(definition.id, f.itemId);
     enqueueWorkflowAdvance(f.database, run.id, f.cmdb.id);
@@ -306,7 +341,7 @@ test('a failed read-only proof dispatches nothing: no session, no prompt, no ans
       [],
       'the unproven agent got nothing: not even a server was reported started, no session, no prompt',
     );
-    assert.match(f.stepOf(run.id, 'agent-step').error!, /not proven read-only/);
+    assert.match(f.stepOf(run.id, 'delegate-step').error!, /not proven read-only/);
   } finally { await f.dispose(); }
 });
 

@@ -241,8 +241,13 @@ test('the simulated advance walks the same order the publish validation computes
   const states = CHAIN.steps.map(step => ({ key: step.key, dependsOn: step.dependsOn ?? [], state: 'pending' }));
   assert.deepEqual(readyStepKeys(states), ['a']);
   // And the five-field document (with an agent step under injected facts) orders the same way too.
+  // REQ-43: an agent step also needs the roster fact — the declared register of executable agents —
+  // so the injected facts carry the qualification beside the discovery, exactly as the API assembles.
   const full = fullFiveFields();
-  const facts = { agents: [{ name: 'worker-a', available: true }], mcpServers: [] };
+  const facts = {
+    agents: [{ name: 'worker-a', available: true }], mcpServers: [],
+    roster: [{ agent: 'worker-a', allowedTools: ['read', 'glob', 'list'], worktreeRequired: false }],
+  };
   const withFacts = validateForPublish(publishableDocument(full), facts);
   assert.equal(withFacts.valid, true);
   assert.deepEqual(simulateAdvance(full.steps).order, withFacts.valid ? withFacts.order : []);

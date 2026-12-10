@@ -1,7 +1,7 @@
 import { OpenCodeHttpAdapter, VERIFIED_VERSION, type OpenCodeServerInfo } from './client.js';
 import { OpenCodeError } from './errors.js';
 import { describeProcess, endLeftoverServer, RunningOpenCodeServer, connectOpenCode, ServerStartError } from './managed-server.js';
-import { READONLY_AGENT_ID, managedConfigContent, readOnlyProblems, resolvePermission } from './readonly-agent.js';
+import { READONLY_AGENT_ID, managedConfigContent, readOnlyProblems, resolvePermission, rosterProblems } from './readonly-agent.js';
 
 export { OpenCodeHttpAdapter, VERIFIED_VERSION };
 export type {
@@ -22,8 +22,8 @@ export type {
 } from './managed-server.js';
 import type { ManagedServerOptions as StartOptions } from './managed-server.js';
 
-export { READONLY_AGENT_ID, managedConfigContent, readOnlyProblems, resolvePermission };
-export type { PermissionEffect } from './readonly-agent.js';
+export { READONLY_AGENT_ID, managedConfigContent, readOnlyProblems, resolvePermission, rosterProblems };
+export type { AgentRosterProfile, PermissionEffect } from './readonly-agent.js';
 
 /**
  * The server is the one this adapter was read from. Another version is refused until someone has read it the same

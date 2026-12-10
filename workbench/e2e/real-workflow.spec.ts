@@ -95,6 +95,16 @@ test.beforeAll(async () => {
       FAKE_OPENCODE_ANSWER: FAKE_ANSWER,
       FAKE_OPENCODE_RECEIPT: receipt,
       FAKE_OPENCODE_RECEIPT_PASSWORD: '1',
+      // REQ-43: the roster registers `worker-a` with a read-only profile and the fake serves it with the
+      // same tool face — the named route proves the agent against the profile before any prompt.
+      OPENCODE_CONFIG_CONTENT: JSON.stringify({
+        agent: {
+          'worker-a': {
+            mode: 'primary',
+            permission: { '*': 'deny', read: { '*': 'allow', '*.env': 'ask', '*.env.*': 'ask' }, glob: 'allow', list: 'allow' },
+          },
+        },
+      }),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -310,9 +320,11 @@ async function openRuns(): Promise<Page> {
 }
 const browser_: any = { newContext: async () => { throw new Error('unused helper'); } };
 
-test('REQ-37 executors: an agent step runs the read-only agent for real, mcp and project_task fail closed', async () => {
+test('REQ-37/43 executors: a rostered agent step runs its named agent for real, mcp and project_task fail closed', async () => {
   // The discovered environment the publish facts need: one installed agent, one plain MCP server —
-  // the same fixture shape the api matrix test registers, in the project test one created.
+  // the same fixture shape the api matrix test registers, in the project test one created. REQ-43 adds
+  // the execution roster: the publish also demands the named agent be registered, with a read-only
+  // profile here, so the step passes straight through under its own name.
   const realData = realpathSync(dataDirectory!);
   const cmdbRoot = join(realData, 'cmdb');
   mkdirSync(join(cmdbRoot, '.opencode', 'agents'), { recursive: true });
@@ -322,6 +334,9 @@ test('REQ-37 executors: an agent step runs the read-only agent for real, mcp and
     $schema: 'https://opencode.ai/config.json',
     mcp: { servers: { helper: { command: ['node', 'helper.js'] } } },
   }));
+  writeFileSync(join(cmdbRoot, 'hulane-workflow-roster.json'), `${JSON.stringify({
+    entries: [{ agent: 'worker-a', allowedTools: ['read', 'glob', 'list'], worktreeRequired: false }],
+  }, null, 2)}\n`);
   const project = ((await apiJson('GET', '/api/projects')).body.projects as Array<{ id: string; slug: string }>)
     .find(row => row.slug === 'cmdb')!;
   const itemId = 'd1d1d1d1-0000-4000-8000-000000000001';
@@ -350,9 +365,10 @@ test('REQ-37 executors: an agent step runs the read-only agent for real, mcp and
     return { status, audit };
   };
 
-  // Main flow (D1=a): the instructed agent step delegates on the deterministic key to a real opencode.run
-  // job, whose session always runs the proven read-only agent — the settlement records the anchors and the
-  // agent that actually executed, never the step's named agent.
+  // Main flow (REQ-43 roster route over REQ-37's chain): the instructed agent step delegates on the
+  // deterministic key to a real opencode.run job; the named agent rides the payload, is proved against
+  // its read-only roster profile before any prompt, and the settlement records the anchors and the agent
+  // that actually executed — the roster agent itself.
   const agentDefinition = await publish('wf-executors-agent', {
     steps: [{ key: 'do', kind: 'agent', payload: { agent: 'worker-a', instruction: '只读分析当前仓库。' } }],
   });
@@ -365,7 +381,7 @@ test('REQ-37 executors: an agent step runs the read-only agent for real, mcp and
   };
   expect(output.job_id).toBeTruthy();
   expect(String(output.session_id)).toMatch(/^ses_/);
-  expect(output.agent).toBe('workbench-readonly');
+  expect(output.agent).toBe('worker-a', 'the settlement names the roster agent that ran');
   expect(output.answer_chars).toBe(FAKE_ANSWER.length);
   const delegated = agentRun.audit.events.filter((row: { event_type: string }) => row.event_type === 'step_delegated');
   expect(delegated.map((row: { payload: { step: string; kind: string } }) => [row.payload.step, row.payload.kind]))

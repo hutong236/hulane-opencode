@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  READONLY_AGENT_ID, managedConfigContent, readOnlyProblems, resolvePermission,
-  type AgentPermission, type OpenCodeAgent,
+  READONLY_AGENT_ID, managedConfigContent, readOnlyProblems, resolvePermission, rosterProblems,
+  type AgentPermission, type AgentRosterProfile, type OpenCodeAgent,
 } from '../src/index.ts';
 import { BUILTIN_AGENTS, agentsOfConfigContent } from './mock-server.mjs';
 import { REAL_READONLY_RULES, shown } from './rules.ts';
@@ -127,4 +127,68 @@ test('an agent is read-only only when its rules say so, rule by rule', () => {
   assert.ok(readOnlyProblems(withMcp).includes('it allows mcp'), 'an allow for an action nobody knows is not reported');
   // The same problem is said once, however many ways it is found.
   assert.equal(new Set(readOnlyProblems(build)).size, readOnlyProblems(build).length);
+});
+
+/** The named agents a roster test configures, as the server computes them from configuration content. */
+const namedAgentWith = (name: string, permission: Record<string, unknown>, mode = 'primary'): OpenCodeAgent => {
+  const agent = agentsOf(JSON.stringify({ agent: { [name]: { mode, permission } } })).find(row => row.id === name);
+  assert.ok(agent, `no "${name}" in the configuration content`);
+  return agent;
+};
+
+test('a named agent with a read-only roster profile proves, and the read-only proof still agrees', () => {
+  const profile: AgentRosterProfile = { allowedTools: ['read', 'glob', 'list'], worktreeRequired: false };
+  const readonly = readonlyOf(managedConfigContent(undefined));
+  assert.deepEqual(rosterProblems(readonly, profile), []);
+  // Same strength claim from the other direction: a roster-proven read-only profile agent is exactly as
+  // read-only as the built-in proof demands.
+  assert.deepEqual(readOnlyProblems(readonly), rosterProblems(readonly, profile));
+});
+
+test('a named agent whose effective permissions exceed its profile is refused, reason by reason', () => {
+  const cases: Array<[OpenCodeAgent, AgentRosterProfile, string]> = [
+    // 超 profile:the agent may edit, the profile does not name edit.
+    [namedAgentWith('worker-a', {
+      '*': 'deny', read: { '*': 'allow', '*.env': 'ask', '*.env.*': 'ask' }, glob: 'allow', list: 'allow', edit: 'allow',
+    }), { allowedTools: ['read', 'glob', 'list'], worktreeRequired: true }, 'edit is not denied'],
+    // 未知工具:an allow for an action nobody named in the profile opens that action.
+    [namedAgentWith('worker-b', {
+      '*': 'deny', read: { '*': 'allow', '*.env': 'ask', '*.env.*': 'ask' }, glob: 'allow', list: 'allow', mcp: 'allow',
+    }), { allowedTools: ['read'], worktreeRequired: false }, 'it allows mcp'],
+    // .env 规则缺失:a profile that allows read still may not read secrets.
+    [namedAgentWith('worker-c', { '*': 'deny', read: { '*': 'allow' }, glob: 'allow', list: 'allow' }),
+      { allowedTools: ['read', 'glob', 'list'], worktreeRequired: false }, 'reading .env is allow'],
+    // mode 不符:a subagent is not one a session can be switched to.
+    [namedAgentWith('worker-d', {
+      '*': 'deny', read: { '*': 'allow', '*.env': 'ask', '*.env.*': 'ask' }, glob: 'allow', list: 'allow',
+    }, 'subagent'), { allowedTools: ['read', 'glob', 'list'], worktreeRequired: false },
+      'it is a subagent agent, not one a session runs'],
+  ];
+  for (const [agent, profile, expected] of cases) {
+    assert.ok(rosterProblems(agent, profile).includes(expected),
+      `${expected} is missing from ${rosterProblems(agent, profile).join('; ')}`);
+    assert.ok(rosterProblems(agent, profile).length >= 1);
+  }
+});
+
+test('the roster proof keeps the hard floor: catch-all deny and unknown tools stay closed', () => {
+  const profile: AgentRosterProfile = { allowedTools: ['edit'], worktreeRequired: true };
+  // No catch-all deny: the proof refuses whatever the profile names.
+  const noCatchAll = namedAgentWith('worker-e', { edit: 'allow', read: { '*.env': 'ask' } });
+  assert.ok(rosterProblems(noCatchAll, profile).includes('it does not deny everything it was not given'));
+  // An ask outside the profile is an opening, not a denial: the shell-ask baseline shape is refused.
+  const shellAsk = namedAgentWith('worker-f', {
+    '*': 'deny', edit: 'allow', read: { '*': 'allow', '*.env': 'ask', '*.env.*': 'ask' }, shell: 'ask',
+  });
+  const shellProblems = rosterProblems(shellAsk, profile);
+  assert.ok(shellProblems.includes('shell is not denied'), shellProblems.join('; '));
+  assert.ok(shellProblems.includes('it asks for shell'), shellProblems.join('; '));
+  // An agent narrower than its profile is still provable (⊆, not =): it edits less than it may.
+  const narrower = namedAgentWith('worker-g', {
+    '*': 'deny', edit: { 'src/generated/**': 'allow' }, read: { '*': 'allow', '*.env': 'ask', '*.env.*': 'ask' },
+  });
+  assert.deepEqual(
+    rosterProblems(narrower, { allowedTools: ['read', 'glob', 'list', 'edit'], worktreeRequired: true }), []);
+  // The same problem is said once, however many ways it is found.
+  assert.equal(new Set(shellProblems).size, shellProblems.length);
 });

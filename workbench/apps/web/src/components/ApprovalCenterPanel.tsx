@@ -52,6 +52,37 @@ const statusOf = (row: ApprovalRowView): { text: string; color: string } =>
     ? APPROVAL_STATUS.timeout
     : APPROVAL_STATUS[row.decision];
 
+/**
+ * The agent authorization gate's own marker (REQ-43): the row's gate kind names the family whose
+ * approval releases the step into delegation instead of settling it, and whose evidence card carries the
+ * named agent, the roster profile, the read-only verdict's basis and the execution binding.
+ */
+const AGENT_GATE_KIND = 'agent_authorization';
+
+/** The frozen request an agent gate's evidence card reads: the audit event that asked for the person. */
+interface AgentGateEvidence {
+  agent?: unknown;
+  allowedTools?: unknown;
+  worktreeRequired?: unknown;
+  readonly_profile?: unknown;
+  basis?: unknown;
+}
+
+/** Finds the agent gate's own gate_requested event among the run's audit stream (matched by approval id). */
+const agentGateEvidenceOf = (row: ApprovalRowView, stream: WorkflowEventRow[] | undefined): AgentGateEvidence | null => {
+  if (row.gate_kind !== AGENT_GATE_KIND || stream === undefined) return null;
+  const event = stream.find(candidate => candidate.event_type === 'gate_requested' &&
+    (candidate.payload as { approval?: unknown }).approval === row.id) ??
+    stream.find(candidate => candidate.event_type === 'gate_requested' &&
+      (candidate.payload as { agent?: unknown }).agent !== undefined);
+  return event === undefined ? null : event.payload as AgentGateEvidence;
+};
+
+/** The evidence card's agent-gate grid: same shape the frozen scope's four cells keep. */
+const AGENT_GRID: CSSProperties = {
+  display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12,
+};
+
 /** The proof comment shape an approval's bound item requires; the live revision only the channel knows. */
 const proofOf = (row: ApprovalRowView): string | null => row.external_work_item_id === null ? null
   : `HULANE_APPROVAL approve_requirement ${row.external_work_item_id} revision=<工单当前版本>`;
@@ -367,6 +398,40 @@ export function ApprovalCenterPanel() {
                 <div><Text style={{ ...MONO, fontSize: 12 }}>{value}</Text></div>
               </div>)}
             </div>
+            {(() => {
+              // The agent authorization gate's own card (REQ-43): the named agent, its roster profile,
+              // the read-only verdict's basis and the execution binding — frozen into the audit when the
+              // gate asked; approval here releases the step into delegation, it does not settle it.
+              const evidence = agentGateEvidenceOf(row, events[row.run_id]);
+              if (evidence === null) return null;
+              const agent = String(evidence.agent ?? '—');
+              const tools = Array.isArray(evidence.allowedTools)
+                ? evidence.allowedTools.map(String) : [];
+              const worktreeRequired = evidence.worktreeRequired === true;
+              const readOnlyProfile = evidence.readonly_profile === true;
+              const cells: Array<[string, string]> = [
+                ['具名 agent', agent],
+                ['名册 profile（允许工具面）', tools.length > 0 ? tools.join('、') : '—'],
+                ['只读性判定依据', readOnlyProfile
+                  ? 'profile 工具面 ⊆ 只读集（read/glob/list），只读直通'
+                  : `profile 工具面超出只读集，需受控通道逐次核准${typeof evidence.basis === 'string' ? `（${evidence.basis}）` : ''}`],
+                ['执行目标绑定', worktreeRequired || !readOnlyProfile
+                  ? '须绑定已核验工作区 worktree（非只读 profile 强制）'
+                  : '可选绑定（只读 profile 沿现状）'],
+              ];
+              return <>
+                <Text strong style={{ fontSize: 13 }}>2b 具名 agent 授权</Text>
+                <div style={AGENT_GRID} aria-label={`具名 agent 授权 ${row.id}`}>
+                  {cells.map(([key, value]) => <div key={key} style={STAT}>
+                    <Text type="secondary" style={{ fontSize: 11 }}>{key}</Text>
+                    <div><Text style={{ ...MONO, fontSize: 12 }}>{value}</Text></div>
+                  </div>)}
+                </div>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  批准本门禁仅放行进入委托（步骤回到 running，由执行链证明后派发）；拒绝或超时失败关闭。
+                </Text>
+              </>;
+            })()}
             <Text strong style={{ fontSize: 13 }}>3 审计时间线</Text>
             <Table aria-label={`审计时间线 ${row.id}`} rowKey="seq" size="small"
               dataSource={events[row.run_id] ?? []} pagination={false}

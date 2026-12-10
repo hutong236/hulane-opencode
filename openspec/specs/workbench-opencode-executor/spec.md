@@ -22,7 +22,9 @@ markSession 写入 `jobs.opencode_session_id` 并记入 `opencode_sessions`;尝�
 SHALL 在该工作区映射行的 worktree 路径启动受管服务并在启动前重验 canonical realpath 与分支匹配;解析
 结果为项目仓库根目录或与映射行不符时 MUST 拒绝启动(符号链接逃逸/解析为仓库根/分支不匹配三类各自
 人可读拒绝并留执行事件,不发送任何提示词);绑定成立时映射行记录该会话(行转 in_use)并随 result 回带
-工作区锚点;无工作区绑定的作业 SHALL 保持项目 repo_root 的既有行为不变。
+工作区锚点;无工作区绑定的作业 SHALL 保持项目 repo_root 的既有行为不变。payload 携带具名 agent 时
+(REQ-43 授权扩张),系统 SHALL 在每次尝试的任何提示前证明该 agent 有效权限⊆其名册 profile 并读回
+会话切换;非只读 profile 作业 MUST 绑定已核验工作区,无绑定拒绝派发;证明失败不发送任何提示词。
 
 #### Scenario: 作业执行成功落会话与结果
 
@@ -43,6 +45,11 @@ SHALL 在该工作区映射行的 worktree 路径启动受管服务并在启动�
 
 - WHEN 作业与其运行均未绑定工作区
 - THEN 行为与修订前完全一致(repo_root 启动、只读核验、用毕即停)
+
+#### Scenario: 具名非只读证明失败不给提示词
+
+- WHEN 作业具名 agent 的有效权限超出其名册 profile
+- THEN 该尝试以人可读原因失败,无提示词发送,无成功结算
 
 ### Requirement: 执行服务由 Worker 自持且密码不留痕
 

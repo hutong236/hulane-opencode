@@ -1,8 +1,9 @@
 import {
-  ExecutionEventRepository, JobConflictError, WorkbenchDatabase, type JobRecord, type WorkspaceRecord,
+  ExecutionEventRepository, JobConflictError, WorkbenchDatabase, profileIsReadOnly, readRoster, rosterProfileOf,
+  type AgentRosterProfile, type JobRecord, type WorkspaceRecord,
 } from '@hulane/workbench-database';
 import {
-  READONLY_AGENT_ID, OpenCodeError, readOnlyProblems, startManagedOpenCode,
+  READONLY_AGENT_ID, OpenCodeError, readOnlyProblems, rosterProblems, startManagedOpenCode,
   type OpenCodeMessage, type OpenCodeMessagePart, type RunningOpenCodeServer,
 } from '@hulane/workbench-opencode-adapter';
 import { WorkspaceManager, type WorkspaceCheckProblem } from './workspace-manager.js';
@@ -36,6 +37,11 @@ interface RunPayload {
   timeoutMs: number;
   /** Optional WB-017 binding: the `work_item_workspaces` row id the attempt must execute in. */
   workspaceId?: string;
+  /**
+   * Optional REQ-43 named route: the roster-registered agent this attempt runs as, proved against its
+   * roster profile before any prompt. Absent, the attempt keeps the proven read-only executor.
+   */
+  agent?: string;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -65,7 +71,8 @@ const textOf = (row: OpenCodeMessage): string =>
 /**
  * Reads and checks the job's payload, or says why it is refused. `instruction` is 1–20 000 characters of text;
  * `title` is optional text of at most 500; `timeoutMs` is an optional whole number of milliseconds between one
- * second and half an hour — the workflow schema's step-timeout bounds.
+ * second and half an hour — the workflow schema's step-timeout bounds; `agent` is optional text of 1–100
+ * characters — the roster-registered name the attempt must prove (REQ-43).
  */
 function readPayload(job: JobRecord): RunPayload | string {
   const instruction = job.payload.instruction;
@@ -86,8 +93,13 @@ function readPayload(job: JobRecord): RunPayload | string {
   if (workspaceId !== undefined && (typeof workspaceId !== 'string' || !UUID.test(workspaceId))) {
     return 'opencode.run: workspaceId 是工作区映射行的 UUID';
   }
+  const agent = job.payload.agent;
+  if (agent !== undefined && (typeof agent !== 'string' || agent.trim() === '' || agent.length > 100)) {
+    return 'opencode.run: agent 是 1–100 字符的非空文本（工作流执行名册内的具名 agent）';
+  }
   return { instruction, ...(title === undefined ? {} : { title }), timeoutMs,
-    ...(workspaceId === undefined ? {} : { workspaceId }) };
+    ...(workspaceId === undefined ? {} : { workspaceId }),
+    ...(agent === undefined ? {} : { agent }) };
 }
 
 /**
@@ -133,6 +145,30 @@ export function createOpenCodeRunHandler(
     const project = database.projects.find(job.project_id);
     if (project === null) {
       return { outcome: 'failed', error: `opencode.run: 项目 ${job.project_id} 不存在，无法执行`, retry: false };
+    }
+    // The named route's roster facts (REQ-43), read fresh from the registered root on every attempt: a
+    // roster row removed, a file broken or a name unregistered since the delegation refuses the attempt
+    // here — before any server is started, no prompt, no dispatch residue. A non-readonly profile (or one
+    // the entry declares worktree-bound) must carry a workspace binding; without one the job is refused
+    // before the world is touched, the dispatch-side half of the radius bound (R4).
+    let rosterProfile: AgentRosterProfile | null = null;
+    if (payload.agent !== undefined) {
+      const roster = readRoster(project.repo_root);
+      rosterProfile = roster === null ? null : rosterProfileOf(roster, payload.agent);
+      if (rosterProfile === null) {
+        return {
+          outcome: 'failed',
+          error: `opencode.run: 作业具名 agent "${payload.agent}" 不在工作流执行名册内（名册缺失、不可读或条目不存在），拒绝执行`,
+          retry: false,
+        };
+      }
+      if ((rosterProfile.worktreeRequired || !profileIsReadOnly(rosterProfile)) && payload.workspaceId === undefined) {
+        return {
+          outcome: 'failed',
+          error: `opencode.run: 作业具名 agent "${payload.agent}" 的名册 profile 要求绑定已核验工作区，而载荷未携带 workspaceId，拒绝派发`,
+          retry: false,
+        };
+      }
     }
     // A server the page or another Worker still holds is not this attempt's to use: it is refused outright,
     // since the record is re-read on every attempt anyway.
@@ -213,33 +249,45 @@ export function createOpenCodeRunHandler(
     let sessionId: string | undefined;
     try {
       // The server proved its read-only agent when it started; it is read once more right before any use, since
-      // a server that cannot prove it now gets no session and no task.
+      // a server that cannot prove it now gets no session and no task. The named route proves the roster agent
+      // the same way, against its roster profile (REQ-43): effective permissions ⊆ declared tool face, the
+      // catch-all deny and the secret-file rules as unrelenting as the read-only proof's. A proof that fails
+      // sends no prompt at all — the attempt fails closed with its own human-readable reason.
+      const named = payload.agent;
+      const agentId = named ?? READONLY_AGENT_ID;
       let problems: string[];
       try {
-        const agent = await server.adapter.getAgent(READONLY_AGENT_ID);
+        const agent = await server.adapter.getAgent(agentId);
         problems = agent === null
-          ? [`there is no agent named "${READONLY_AGENT_ID}"`]
-          : readOnlyProblems(agent);
+          ? [`there is no agent named "${agentId}"`]
+          : named === undefined ? readOnlyProblems(agent) : rosterProblems(agent, rosterProfile!);
       } catch (error) {
         problems = [messageOf(error)];
       }
       if (problems.length > 0) {
         return {
           outcome: 'failed',
-          error: `opencode.run: 服务的 "${READONLY_AGENT_ID}" Agent 未被证明只读（${problems.join('; ')}），不给它任何任务`,
+          error: named === undefined
+            ? `opencode.run: 服务的 "${READONLY_AGENT_ID}" Agent 未被证明只读（${problems.join('; ')}），不给它任何任务`
+            : `opencode.run: 服务的 "${named}" Agent 未通过名册证明（${problems.join('; ')}），不给它任何任务`,
           retry: false,
         };
       }
-      emit('agent_verified', {
+      emit('agent_verified', named === undefined ? {
         project_id: project.id, agent: READONLY_AGENT_ID, attempt: job.attempt_count,
         reason: '只读 Agent 已核验，可接受任务',
+      } : {
+        project_id: project.id, agent: named, attempt: job.attempt_count,
+        profile: { allowedTools: [...rosterProfile!.allowedTools], worktreeRequired: rosterProfile!.worktreeRequired },
+        proof: 'roster',
+        reason: '名册 Agent 已核验：有效权限 ⊆ 名册 profile，可接受任务',
       });
 
       const session = await server.adapter.createSession({ title: payload.title ?? `opencode.run ${job.id.slice(0, 8)}` });
       sessionId = session.id;
       // The switch is read back by the adapter itself: a session that does not demonstrably run the proven
-      // read-only agent is refused here, before anything can be asked of it.
-      const switched = await server.adapter.setSessionAgent(session.id, READONLY_AGENT_ID);
+      // agent is refused here, before anything can be asked of it.
+      const switched = await server.adapter.setSessionAgent(session.id, agentId);
       database.opencodeSessions.see(project.id, [switched]);
       const owner = job.lease_owner;
       if (owner === null) {
@@ -265,8 +313,8 @@ export function createOpenCodeRunHandler(
         });
       }
       emit('session_started', {
-        project_id: project.id, session_id: session.id, agent: switched.agent ?? READONLY_AGENT_ID,
-        reason: '会话已建立并切换到已核验的只读 Agent',
+        project_id: project.id, session_id: session.id, agent: switched.agent ?? agentId,
+        reason: named === undefined ? '会话已建立并切换到已核验的只读 Agent' : '会话已建立并切换到已证明的名册 Agent',
       });
 
       const sent = await server.adapter.sendPrompt(session.id, { text: payload.instruction });
@@ -321,6 +369,9 @@ export function createOpenCodeRunHandler(
         outcome: 'succeeded',
         result: {
           sessionId: session.id, answer: text, durationMs: Date.now() - started,
+          // The agent that actually ran: the settlement backfill (the engine's) reads it, so the step's
+          // output names the executor it really was — the named roster agent or the read-only one.
+          agent: agentId,
           ...(workspace === null ? {} : {
             workspace: {
               id: workspace.id, worktreePath: workspace.worktree_path, branch: workspace.branch,

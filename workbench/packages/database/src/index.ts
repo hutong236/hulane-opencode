@@ -93,7 +93,7 @@ export { redactPayload, redactText, TRUNCATION_MARKER, REDACTED_PATH } from './r
 export type { RedactOptions } from './redaction.js';
 export {
   WorkflowRepository, WorkflowDefinitionInvalidError, WorkflowStepConflictError, ApprovalScopeDriftError,
-  DEFAULT_APPROVAL_EXPIRES_MS, APPROVAL_PROOF_PATTERN,
+  DEFAULT_APPROVAL_EXPIRES_MS, APPROVAL_PROOF_PATTERN, AGENT_GATE_KIND,
 } from './workflows.js';
 export type {
   WorkflowDefinitionRecord, WorkflowRunRecord, WorkflowStepRecord, WorkflowRunDetail,
@@ -109,6 +109,13 @@ export type {
 } from './workflow-designer.js';
 export { validateForPublish } from './workflow-publish.js';
 export type { PublishEnvironmentFacts, WorkflowPublishValidation } from './workflow-publish.js';
+export {
+  ROSTER_FILE_NAME, READ_ONLY_ROSTER_TOOLS, ROSTER_FORBIDDEN_TOOLS,
+  parseRosterDocument, readRoster, rosterProfileOf, profileIsReadOnly,
+} from './workflow-roster.js';
+export type {
+  AgentRosterEntry, AgentRosterProfile, WorkflowRosterDocument, RosterParse,
+} from './workflow-roster.js';
 export { ConfigAuditRepository } from './config-audit.js';
 export type {
   ConfigWriteEventRecord, ConfigWriteScope, ConfigWriteOperation, ConfigWriteResult,

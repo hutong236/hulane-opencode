@@ -129,3 +129,62 @@ export function readOnlyProblems(agent: OpenCodeAgent): string[] {
   }
   return [...new Set(problems)];
 }
+
+/**
+ * The tool-face profile a roster entry declares for one named agent (REQ-43): which permission actions
+ * the agent may be given, and whether it must run in a bound worktree. Structurally identical to the
+ * roster module's own shape; the adapter takes no dependency on the roster storage.
+ */
+export interface AgentRosterProfile {
+  allowedTools: readonly string[];
+  worktreeRequired: boolean;
+}
+
+/** Every action name a rule may carry that this proof knows: the changing and the reading ones. */
+const KNOWN_ACTIONS = [...CHANGING_ACTIONS, ...READING_ACTIONS];
+
+/**
+ * Why the named agent is not proven to run within its roster profile in this project. Empty when it is —
+ * the agent's effective permissions (what the server computed, not what was configured) are then a subset
+ * of the declared tool face, with the same hard floor the read-only proof enforces: a `primary` session
+ * agent, a final catch-all deny, and secret files that never resolve to an allow.
+ *
+ * Concretely, each rule of the read-only proof generalizes:
+ * - the mode check is the same one;
+ * - everything the profile does not name must resolve to `deny` — the catch-all deny is what keeps a tool
+ *   nobody heard of closed, so it is checked as strictly as before;
+ * - any allow or ask rule for an action outside the profile opens that action for some resource and is a
+ *   problem, exactly as an allow for an unknown action is in the read-only proof;
+ * - the secret files keep their ask-or-deny rule: a profile that allows `read` still may not read `.env`.
+ *
+ * The check is one-directional by design (`⊆`, not `=`): an agent narrower than its profile is provable.
+ */
+export function rosterProblems(agent: OpenCodeAgent, profile: AgentRosterProfile): string[] {
+  const rules = agent.permissions;
+  const allowed = new Set(profile.allowedTools);
+  const problems: string[] = [];
+  if (agent.mode !== 'primary' && agent.mode !== 'all') problems.push(`it is a ${agent.mode} agent, not one a session runs`);
+
+  // The rule for everything has to end in deny. It is what denies a tool that is not named in the profile.
+  const catchAll = rules.filter(rule => rule.action === '*' && rule.resource === '*').at(-1);
+  if (!catchAll || catchAll.effect !== 'deny') problems.push('it does not deny everything it was not given');
+
+  for (const action of KNOWN_ACTIONS) {
+    if (allowed.has(action)) continue;
+    if (resolvePermission(rules, action, ORDINARY_FILE) !== 'deny') problems.push(`${action} is not denied`);
+  }
+  for (const rule of rules) {
+    // An allow or ask for an action nobody named in the profile would open that action; `*` is the
+    // catch-all's own action, already checked above.
+    if (rule.action === '*') continue;
+    if (allowed.has(rule.action)) continue;
+    if (rule.effect === 'allow') problems.push(`it allows ${rule.action}`);
+    if (rule.effect === 'ask') problems.push(`it asks for ${rule.action}`);
+  }
+
+  for (const file of SECRET_FILES) {
+    const effect = resolvePermission(rules, 'read', file);
+    if (effect !== 'ask' && effect !== 'deny') problems.push(`reading ${basename(file)} is ${effect ?? 'not ruled'}`);
+  }
+  return [...new Set(problems)];
+}
