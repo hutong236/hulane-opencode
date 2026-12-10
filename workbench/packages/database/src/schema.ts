@@ -1008,6 +1008,49 @@ END;
 CREATE INDEX ix_workflow_publish_events_name ON workflow_publish_events(name, created_at);
 `,
   },
+  {
+    version: 22,
+    name: 'config_write_audit',
+    // REQ-41 (docs/06 U6 closure, Issue #161): the configuration write audit. The save and restore engines
+    // of the controlled configuration write surface leave one append-only row here per guard-chain refusal
+    // and per success: the offline fingerprint of the content the write would have landed (the exact
+    // serialization hash for a save refusal, the read backup's bytes for a restore one — no disk touched on
+    // a refusal), the fixed refusal reason (present exactly when the result is 'refused', the migration-19
+    // shape), and the bare backup file name whenever the write created one. Purely additive: no ALTER, no
+    // rebuild, no backfill, and the requirement_acceptance_reports no-update/no-delete trigger precedent
+    // keeps every row final once landed. The scope enum is decided once — 'project' is the only value the
+    // current writer produces (it writes registered projects' opencode.json; a global write surface does
+    // not exist in api/src, so global simply has no events yet) — so a future global writer never pays a
+    // workflow_publish_events-style rebuild for a widened enum.
+    sql: `
+CREATE TABLE config_write_events (
+  id TEXT PRIMARY KEY NOT NULL,
+  scope TEXT NOT NULL CHECK(scope IN ('project','global')),
+  operation TEXT NOT NULL CHECK(operation IN ('save','restore')),
+  result TEXT NOT NULL CHECK(result IN ('succeeded','refused')),
+  reason TEXT CHECK((result = 'refused') = (reason IS NOT NULL)),
+  content_sha256 TEXT NOT NULL,
+  backup_file TEXT,
+  actor TEXT NOT NULL CHECK(length(actor) BETWEEN 1 AND 100),
+  created_at TEXT NOT NULL,
+  CHECK(length(id) = 36)
+);
+
+CREATE TRIGGER config_write_events_no_update
+BEFORE UPDATE ON config_write_events
+BEGIN
+  SELECT RAISE(ABORT, 'config_write_events rows are immutable');
+END;
+
+CREATE TRIGGER config_write_events_no_delete
+BEFORE DELETE ON config_write_events
+BEGIN
+  SELECT RAISE(ABORT, 'config_write_events rows are immutable');
+END;
+
+CREATE INDEX ix_config_write_events_scope ON config_write_events(scope, created_at);
+`,
+  },
 ] as const;
 
 export const EXPECTED_TABLES = [
@@ -1026,6 +1069,7 @@ export const EXPECTED_TABLES = [
   'test_runs', 'test_run_cases',
   'requirement_acceptance_records', 'requirement_acceptance_reports', 'requirement_acceptance_events',
   'workflow_drafts', 'workflow_published', 'workflow_publish_events',
+  'config_write_events',
 ] as const;
 
 export function verifySchema(db: Sqlite.Database): void {

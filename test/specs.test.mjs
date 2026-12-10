@@ -224,7 +224,10 @@ test("dogfood specs in this repository pass their own validator", () => {
   //   (场景:CP2 既有三十二个中三十个保留,Web 面板需求正文按包 delta 展期并新增 2 场景(3→5),
   //   ADDED 受控启停 3 + 活性探测 3,合计 30+2+6=40;工单号 35 与归档目录号解耦:
   //   实查 archive max=REQ-25,落位 max+1=REQ-26)
-  assert.equal(requirementCounts["workbench-config-management"], 12);
+  // REQ-41(配置写入审计表,docs/06 U6 闭合)config-management +1(配置写入全程可审计,5 场景,
+  //   ADDED),需求数 12→13(工单号 41 与归档目录号解耦:实查 archive max=REQ-29,
+  //   落位 max+1=REQ-30,工单号与归档号解耦的既有规则照旧,见其 decisions.md D0)
+  assert.equal(requirementCounts["workbench-config-management"], 13);
   // REQ-32(WB-028 收尾单)API 入口加固:新能力一个需求、四个场景(伪造 Origin 403 零副作用/
   //   Web 自身来源放行/无 Origin 放行/非回环 Host 403,按 Gate A delta 正文逐字校准)。
   //   requirementCounts 断言的是需求数:1R/4S → 钉 1(工单散文"requirementCounts=4"系把
@@ -239,7 +242,7 @@ test("dogfood specs in this repository pass their own validator", () => {
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  assert.deepEqual(archivedIds, ["REQ-1", "REQ-11", "REQ-12", "REQ-13", "REQ-14", "REQ-15", "REQ-16", "REQ-17", "REQ-18", "REQ-19", "REQ-20", "REQ-21", "REQ-22", "REQ-23", "REQ-24", "REQ-25", "REQ-26", "REQ-27", "REQ-28", "REQ-29", "REQ-3", "REQ-4", "REQ-5", "REQ-6", "REQ-7", "REQ-8", "REQ-9"]);
+  assert.deepEqual(archivedIds, ["REQ-1", "REQ-11", "REQ-12", "REQ-13", "REQ-14", "REQ-15", "REQ-16", "REQ-17", "REQ-18", "REQ-19", "REQ-20", "REQ-21", "REQ-22", "REQ-23", "REQ-24", "REQ-25", "REQ-26", "REQ-27", "REQ-28", "REQ-29", "REQ-3", "REQ-30", "REQ-4", "REQ-5", "REQ-6", "REQ-7", "REQ-8", "REQ-9"]);
   // REQ-7 的 delta 是首个 MODIFIED 归档:两个能力各一个 MODIFIED 组;
   // REQ-11 的 delta:新能力四个 ADDED + 两个能力各展期一个 MODIFIED 条目;
   // REQ-1 的 delta 是追溯性补规格:两个 workbench 能力合并为一个 ADDED 组;
@@ -258,7 +261,7 @@ test("dogfood specs in this repository pass their own validator", () => {
   //   见其 decisions.md D1)
   // REQ-17 的 delta:WB-018 跨项目调度,一个 ADDED 组(9 需求)+ 一个 MODIFIED 组(dag 1 需求)
   //   (工单 REQ-16 与目录号解耦:既有 REQ-16 被 WB-017 占用,落位 archive max+1=17,见其 decisions.md D6)
-  const expectedGroups = { "REQ-1": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-12": ["ADDED"], "REQ-13": ["ADDED"], "REQ-14": ["ADDED", "MODIFIED"], "REQ-15": ["ADDED"], "REQ-16": ["ADDED", "MODIFIED"], "REQ-17": ["ADDED", "MODIFIED"], "REQ-18": ["ADDED", "MODIFIED"], "REQ-19": ["ADDED"], "REQ-20": ["ADDED"], "REQ-21": ["ADDED"], "REQ-22": ["ADDED"], "REQ-23": ["MODIFIED", "ADDED"], "REQ-24": ["ADDED"], "REQ-25": ["MODIFIED", "ADDED"], "REQ-26": ["MODIFIED", "ADDED"], "REQ-27": ["MODIFIED", "ADDED"], "REQ-28": ["MODIFIED", "ADDED", "MODIFIED"], "REQ-29": ["ADDED"], "REQ-3": ["ADDED"], "REQ-4": ["ADDED"], "REQ-5": ["ADDED"], "REQ-6": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-8": ["ADDED", "MODIFIED"], "REQ-9": ["ADDED"] };
+  const expectedGroups = { "REQ-1": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-12": ["ADDED"], "REQ-13": ["ADDED"], "REQ-14": ["ADDED", "MODIFIED"], "REQ-15": ["ADDED"], "REQ-16": ["ADDED", "MODIFIED"], "REQ-17": ["ADDED", "MODIFIED"], "REQ-18": ["ADDED", "MODIFIED"], "REQ-19": ["ADDED"], "REQ-20": ["ADDED"], "REQ-21": ["ADDED"], "REQ-22": ["ADDED"], "REQ-23": ["MODIFIED", "ADDED"], "REQ-24": ["ADDED"], "REQ-25": ["MODIFIED", "ADDED"], "REQ-26": ["MODIFIED", "ADDED"], "REQ-27": ["MODIFIED", "ADDED"], "REQ-28": ["MODIFIED", "ADDED", "MODIFIED"], "REQ-29": ["ADDED"], "REQ-3": ["ADDED"], "REQ-30": ["ADDED"], "REQ-4": ["ADDED"], "REQ-5": ["ADDED"], "REQ-6": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-8": ["ADDED", "MODIFIED"], "REQ-9": ["ADDED"] };
   for (const id of archivedIds) {
     const delta = validateSpecFile(
       `openspec/changes/archive/${id}/${DELTA_SPEC_FILE}`,
@@ -600,4 +603,14 @@ test("dogfood specs in this repository pass their own validator", () => {
   );
   assert.deepEqual(req29.groups.flatMap((group) => group.group), ["ADDED"]);
   assert.deepEqual(req29.groups[0].requirements, ["设计器发布链全程可审计"]);
+  // REQ-30 的 delta:REQ-41 配置写入审计表(docs/06 U6 闭合),config-management 一个 ADDED 组
+  //   (1 需求、5 场景;工单 REQ-41 与归档目录号解耦:实查 archive max=REQ-29,落位 max+1=REQ-30,
+  //   工单号与归档号解耦的既有规则照旧,见其 decisions.md D0;Gate A 包以裁决摘要给出增量要点,
+  //   delta 正文按包内验收标准 1–6 对应语义起草,场景数与组序与包一致,见其 delta.md 头注)
+  const req30 = validateSpecFile(
+    `openspec/changes/archive/REQ-30/${DELTA_SPEC_FILE}`,
+    fs.readFileSync(path.join(archiveRoot, "REQ-30", DELTA_SPEC_FILE), "utf8"),
+  );
+  assert.deepEqual(req30.groups.flatMap((group) => group.group), ["ADDED"]);
+  assert.deepEqual(req30.groups[0].requirements, ["配置写入全程可审计"]);
 });

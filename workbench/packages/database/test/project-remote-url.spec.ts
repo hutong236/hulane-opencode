@@ -36,6 +36,7 @@ test('every shipped migration keeps its published checksum', () => {
     [19, 'requirement_acceptance', '09b64ad78b71bb3f16a1eabddb9d19dada919c0200015ba29e048038037e43b4'],
     [20, 'workflow_designer', '0d105ea8a773fa02c9d276c807d4b5995814231bb3a2a82d1f6e4f080ddc9e77'],
     [21, 'workflow_publish_draft_deleted', '750bffac98f367283f01e998b5c2d81617ec7c2bab7636e91a6dac832b2b9281'],
+    [22, 'config_write_audit', '902282a41ac409256e3b96dd9da96af37ca67125c5b0ed0aa67af6d602cb3f00'],
   ]);
 });
 
