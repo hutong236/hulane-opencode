@@ -1,8 +1,9 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import {
-  SCHEDULER_TASK_STATES, SchedulerStateError, WorkbenchDatabase,
+  SCHEDULER_TASK_STATES, TERMINAL_TASK_STATES, SchedulerStateError, WorkbenchDatabase,
   type SchedulerTaskState,
 } from '@hulane/workbench-database';
+import { actorGuard, beforeGuard, nameListGuard } from './query-guards.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -102,4 +103,39 @@ export function registerSchedulerRoutes(app: FastifyInstance, database: () => Wo
     (repository, taskId, actor) => repository.resume(taskId, actor));
   actionRoute(app, database, '/api/scheduler/tasks/:id/retry',
     (repository, taskId, actor) => repository.retry(taskId, actor));
+
+  // REQ-47: deletes one terminal task — its event rows cascade, a scheduling round never reads a deleted
+  // row, so the rounds are untouched. An active task is a 409 (the state vocabulary the moves share);
+  // a non-UUID id is a 400, an unknown or already-deleted one a 404.
+  app.delete<{ Params: { id: string }; Querystring: { actor?: string } }>('/api/scheduler/tasks/:id',
+    async (request, reply) => {
+      if (!UUID.test(request.params.id)) return reply.code(400).send({ error: 'Invalid scheduler task ID' });
+      if (actorGuard((request.query as { actor?: string }).actor) === null) {
+        return reply.code(400).send({ error: 'Invalid scheduler request' });
+      }
+      try {
+        return database().scheduler.deleteTask(request.params.id)
+          ? reply.code(204).send()
+          : reply.code(404).send({ error: 'Scheduler task not found' });
+      } catch (error) { return failure(reply, error); }
+    });
+
+  // REQ-47: the terminal tasks' batch purge — `state` is `terminal` or one real terminal state name,
+  // `before` required; active tasks are never in the set.
+  app.delete<{ Querystring: { state?: string; before?: string; actor?: string } }>('/api/scheduler/tasks',
+    async (request, reply) => {
+      const query = request.query as { state?: string; before?: string; actor?: string };
+      if (actorGuard(query.actor) === null) return reply.code(400).send({ error: 'Invalid scheduler request' });
+      const states = query.state === 'terminal'
+        ? [...TERMINAL_TASK_STATES] as SchedulerTaskState[]
+        : nameListGuard(query.state, [...TERMINAL_TASK_STATES]) as SchedulerTaskState[] | null;
+      if (states === null) {
+        return reply.code(400).send({ error: 'Unknown scheduler task state' });
+      }
+      const before = beforeGuard(query.before);
+      if (before === null) return reply.code(400).send({ error: 'before is required and must be an ISO date' });
+      try {
+        return { deleted: database().scheduler.purgeTerminal(before, states) };
+      } catch (error) { return failure(reply, error); }
+    });
 }

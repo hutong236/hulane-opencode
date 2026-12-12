@@ -1,10 +1,12 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import {
   HULANE_DEV_TEMPLATE,
-  JobConflictError, WorkbenchDatabase, WorkflowDefinitionInvalidError, type JobState,
+  JobConflictError, JobStateError, TERMINAL_JOB_STATES, TERMINAL_RUN_STATES, WorkbenchDatabase,
+  WorkflowDefinitionInvalidError, WorkflowStepConflictError, type JobState,
 } from '@hulane/workbench-database';
 import type { ApprovalCenterService } from './approvals.js';
 import { approvalFailure } from './approvals.js';
+import { actorGuard, beforeGuard, nameListGuard } from './query-guards.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SESSION_ID = /^ses_[A-Za-z0-9]+$/;
@@ -18,9 +20,18 @@ function failure(reply: FastifyReply, error: unknown) {
   if (error instanceof JobConflictError) {
     return reply.code(409).send({ error: error.message, reason: 'conflict' });
   }
+  if (error instanceof JobStateError) {
+    return reply.code(409).send({ error: error.message, reason: 'job_state' });
+  }
+  if (error instanceof WorkflowStepConflictError) {
+    return reply.code(409).send({ error: error.message, reason: 'run_state' });
+  }
   const message = error instanceof Error ? error.message : '';
-  if (message === 'Job not found' || message === 'Project not found') {
+  if (message === 'Job not found' || message === 'Project not found' || message === 'Workflow run not found') {
     return reply.code(404).send({ error: message });
+  }
+  if (message === 'Workflow run does not belong to this project') {
+    return reply.code(400).send({ error: message, reason: 'workflow_run_project_mismatch' });
   }
   if (process.env.WB_DEBUG_ROUTES === '1') {
     console.error('[dbg] route error:', message || String(error));
@@ -108,6 +119,39 @@ export function registerJobRoutes(
     } catch (error) { return failure(reply, error); }
   });
 
+  // REQ-47: deletes one terminal job — attempts and its event stream cascade, the scheduler's execution
+  // pointer releases in the same transaction. A non-terminal job is a 409 (the cancel route above is how a
+  // live job stops); a non-UUID or unknown id is the jobOf convention's 404, so a repeated delete is 404 too.
+  app.delete<{ Params: { jobId: string }; Querystring: { actor?: string } }>(`${BASE}/:jobId`, async (request, reply) => {
+    if (actorGuard((request.query as { actor?: string }).actor) === null) {
+      return reply.code(400).send({ error: 'Invalid job request' });
+    }
+    try {
+      const job = jobOf(request.params.jobId);
+      if (job === null) return reply.code(404).send({ error: 'Job not found' });
+      return database().jobs.delete(job.id) ? reply.code(204).send() : reply.code(404).send({ error: 'Job not found' });
+    } catch (error) { return failure(reply, error); }
+  });
+
+  // REQ-47: the terminal jobs' batch purge. `state` is `terminal` or one real terminal state name; `before`
+  // is required — it is the only hard gate against an unfiltered full-table purge — and every referenced
+  // scheduler pointer is released in the same transaction.
+  app.delete<{ Querystring: { state?: string; before?: string; actor?: string } }>(BASE, async (request, reply) => {
+    const query = request.query as { state?: string; before?: string; actor?: string };
+    if (actorGuard(query.actor) === null) return reply.code(400).send({ error: 'Invalid job request' });
+    const states = query.state === 'terminal'
+      ? [...TERMINAL_JOB_STATES]
+      : nameListGuard(query.state, [...TERMINAL_JOB_STATES]);
+    if (states === null) {
+      return reply.code(400).send({ error: 'state must be terminal or a terminal job state (succeeded/failed/cancelled)' });
+    }
+    const before = beforeGuard(query.before);
+    if (before === null) return reply.code(400).send({ error: 'before is required and must be an ISO date' });
+    try {
+      return { deleted: database().jobs.purgeTerminal(before, states as JobState[]) };
+    } catch (error) { return failure(reply, error); }
+  });
+
   // REQ-7 收口:the bare `POST /api/jobs/:jobId/approve` route is gone — a waiting job resumes only through a
   // verified approval decision (`jobs.approve()` stays a repository-internal method the verified path calls),
   // never through a bare HTTP button.
@@ -182,6 +226,42 @@ export function registerJobRoutes(
     if (detail === null) return reply.code(404).send({ error: 'Workflow run not found' });
     return detail;
   });
+
+  // REQ-47: deletes one terminal run — the repository's single transaction unbinds every RESTRICT reference
+  // (scheduler pointers, recovery findings, approvals, bound jobs) before the terminal-CAS row delete. A
+  // non-terminal run — needs_attention included — is a 409; the run's own 404 text stays the unknown answer.
+  app.delete<{ Params: { runId: string }; Querystring: { actor?: string } }>('/api/workflows/runs/:runId',
+    async (request, reply) => {
+      if (actorGuard((request.query as { actor?: string }).actor) === null) {
+        return reply.code(400).send({ error: 'Invalid workflow run request' });
+      }
+      try {
+        const deleted = UUID.test(request.params.runId)
+          ? database().workflows.deleteRun(request.params.runId)
+          : false;
+        return deleted ? reply.code(204).send() : reply.code(404).send({ error: 'Workflow run not found' });
+      } catch (error) { return failure(reply, error); }
+    });
+
+  // REQ-47: the terminal runs' batch purge — the same transaction order set-ized; `before` required.
+  app.delete<{ Querystring: { state?: string; before?: string; actor?: string } }>('/api/workflows/runs',
+    async (request, reply) => {
+      const query = request.query as { state?: string; before?: string; actor?: string };
+      if (actorGuard(query.actor) === null) {
+        return reply.code(400).send({ error: 'Invalid workflow run request' });
+      }
+      const states = query.state === 'terminal'
+        ? [...TERMINAL_RUN_STATES] as (typeof TERMINAL_RUN_STATES)[number][]
+        : nameListGuard(query.state, [...TERMINAL_RUN_STATES]) as (typeof TERMINAL_RUN_STATES)[number][] | null;
+      if (states === null) {
+        return reply.code(400).send({ error: 'state must be terminal or a terminal run state (succeeded/failed/cancelled)' });
+      }
+      const before = beforeGuard(query.before);
+      if (before === null) return reply.code(400).send({ error: 'before is required and must be an ISO date' });
+      try {
+        return { deleted: database().workflows.purgeRunsTerminal(before, states) };
+      } catch (error) { return failure(reply, error); }
+    });
 
   // The page's list: every run of every definition, newest first. Optional filters: by execution work item, or
   // by the project the run's work item belongs to (what the /runs page's project filter needs).

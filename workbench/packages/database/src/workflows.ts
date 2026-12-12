@@ -142,6 +142,34 @@ export interface ApprovalRecord {
   expires_at: string | null;
 }
 
+/**
+ * The deletion guard of REQ-47 on the controlled approval channel: a requested row is not garbage — it is an
+ * open gate a person has yet to decide, and deletion is not a decision. REQ-7's exclusive-write semantics are
+ * not bypassed by the delete channel; a requested gate leaves the queue only through the controlled decision
+ * or the reaper's revocation.
+ */
+export class ApprovalChannelGuardError extends Error {
+  constructor(message = '未决(requested)审批不可删除:删除不是决策,请走受控核验通道') {
+    super(message);
+    this.name = 'ApprovalChannelGuardError';
+  }
+}
+
+/**
+ * The replay guard of REQ-47: an approved row of a still-live run is exactly what the engine's crash-window
+ * replay reads to decide a delegate may proceed. Deleting it would reopen the gate a person already opened —
+ * it stays until the run reaches a terminal state (or goes with the run's own delete transaction).
+ */
+export class ApprovalReplayGuardError extends Error {
+  constructor(message = '已批准(approved)审批所属运行未终态,删除会打开崩溃重放窗口') {
+    super(message);
+    this.name = 'ApprovalReplayGuardError';
+  }
+}
+
+/** The run states the delete and purge channels may remove; everything else is live or parked. */
+export const TERMINAL_RUN_STATES = ['succeeded', 'failed', 'cancelled'] as const;
+
 /** How long a fresh requested approval stays decidable. The reaper scans the ones past this. */
 export const DEFAULT_APPROVAL_EXPIRES_MS = 24 * 60 * 60 * 1000;
 
@@ -814,6 +842,143 @@ export class WorkflowRepository {
     }).immediate();
     void changed;
     return this.findRun(runId)!;
+  }
+
+  /**
+   * Deletes one terminal run (REQ-47) in a single transaction that unbinds every RESTRICT reference in the
+   * approved order: the scheduler's two execution pointers go NULL first, then the run's recovery findings,
+   * then its approval rows, then its bound jobs (a terminal run's execution machinery, any state), and the
+   * run row itself goes last under a terminal-state CAS. The steps and the run's execution-event stream go
+   * with it by CASCADE. The scheduler task itself survives — its audit history is the trail a reader keeps.
+   * A non-terminal run — needs_attention included — refuses: the park is the recovery channel's human
+   * disposition trap, and deletion is not a disposition.
+   */
+  deleteRun(runId: string): boolean {
+    const run = this.db.prepare('SELECT id, status FROM workflow_runs WHERE id = ?').get(runId) as
+      { id: string; status: WorkflowRunRecord['status'] } | undefined;
+    if (run === undefined) return false;
+    if (!TERMINAL_RUN_STATES.includes(run.status as (typeof TERMINAL_RUN_STATES)[number])) {
+      throw new WorkflowStepConflictError(
+        `运行状态为 ${run.status},不可删除;仅终态(succeeded/failed/cancelled)运行可删除,needs_attention 请走受控恢复出口`);
+    }
+    this.db.transaction((): void => {
+      // last_dispatched_at 随 execution_job_id 一并置空(schema CHECK:派发时刻只在执行作业存在时为真)。
+      this.db.prepare(`
+        UPDATE scheduler_tasks SET workflow_run_id = NULL, execution_job_id = NULL, last_dispatched_at = NULL
+        WHERE workflow_run_id = ?
+      `).run(runId);
+      this.db.prepare('DELETE FROM recovery_operations WHERE run_id = ?').run(runId);
+      this.db.prepare('DELETE FROM approvals WHERE run_id = ?').run(runId);
+      this.db.prepare('DELETE FROM jobs WHERE workflow_run_id = ?').run(runId);
+      const changed = this.db.prepare(`
+        DELETE FROM workflow_runs WHERE id = ? AND status IN ('succeeded','failed','cancelled')
+      `).run(runId).changes === 1;
+      if (!changed) throw new WorkflowStepConflictError('运行状态在读取后发生变化,不可删除');
+    }).immediate();
+    return true;
+  }
+
+  /**
+   * The batch shape of `deleteRun` (REQ-47): every terminal run created before `before`, the same transaction
+   * order set-ized with `IN (SELECT id FROM workflow_runs …)` subqueries, the run rows themselves removed by a
+   * plain DELETE (the set is already terminal-filtered). `statuses` may narrow the set; anything outside the
+   * terminal states — or an empty list — is refused. Returns the deleted count.
+   */
+  purgeRunsTerminal(before: string, statuses: readonly WorkflowRunRecord['status'][] = [...TERMINAL_RUN_STATES]): number {
+    const set = [...new Set(statuses)];
+    if (set.length === 0 ||
+        set.some(status => !TERMINAL_RUN_STATES.includes(status as (typeof TERMINAL_RUN_STATES)[number]))) {
+      throw new WorkflowStepConflictError('批量清理只接受终态运行状态(succeeded/failed/cancelled)');
+    }
+    const list = set.map(status => `'${status}'`).join(',');
+    const selectIds = `
+      SELECT id FROM workflow_runs WHERE status IN (${list}) AND created_at < ?
+    `;
+    return this.db.transaction((): number => {
+      this.db.prepare(`
+        UPDATE scheduler_tasks SET workflow_run_id = NULL, execution_job_id = NULL, last_dispatched_at = NULL
+        WHERE workflow_run_id IN (${selectIds})
+      `).run(before);
+      this.db.prepare(`DELETE FROM recovery_operations WHERE run_id IN (${selectIds})`).run(before);
+      this.db.prepare(`DELETE FROM approvals WHERE run_id IN (${selectIds})`).run(before);
+      this.db.prepare(`DELETE FROM jobs WHERE workflow_run_id IN (${selectIds})`).run(before);
+      return this.db.prepare(`
+        DELETE FROM workflow_runs WHERE status IN (${list}) AND created_at < ?
+      `).run(before).changes;
+    }).immediate();
+  }
+
+  /**
+   * Deletes one decided approval row (REQ-47) and records the removal on its run's event stream through the
+   * engine's own append channel — actor and decision in the payload, the redaction layer over it as over every
+   * other write. A requested row refuses (the channel guard): deletion is not a decision. An approved row of a
+   * still-live run refuses (the replay guard). A rejected/revoked row — and an approved row whose run has gone
+   * terminal — goes with its audit line.
+   */
+  deleteApproval(approvalId: string, actor: string): boolean {
+    if (typeof actor !== 'string' || !actor.trim() || actor.length > 100) throw new Error('Invalid actor');
+    const row = this.db.prepare('SELECT * FROM approvals WHERE id = ?').get(approvalId) as
+      ApprovalRow | undefined;
+    if (row === undefined) return false;
+    if (row.decision === 'requested') throw new ApprovalChannelGuardError();
+    if (row.decision === 'approved') {
+      const run = this.db.prepare('SELECT status FROM workflow_runs WHERE id = ?').get(row.run_id) as
+        { status: string } | undefined;
+      if (run !== undefined && !TERMINAL_RUN_STATES.includes(run.status as (typeof TERMINAL_RUN_STATES)[number])) {
+        throw new ApprovalReplayGuardError();
+      }
+    }
+    this.db.transaction((): void => {
+      const changed = this.db.prepare('DELETE FROM approvals WHERE id = ?').run(approvalId).changes === 1;
+      if (!changed) throw new WorkflowStepConflictError('审批行在读取后发生变化,不可删除');
+      this.appendEvent(row.run_id, row.step_id, 'engine', 'approval_removed',
+        { approval: approvalId, decision: row.decision, actor }, new Date().toISOString());
+    }).immediate();
+    return true;
+  }
+
+  /**
+   * The batch shape of `deleteApproval` (REQ-47): only decided rejected/revoked rows created before `before` —
+   * never approved (the replay protection) and never requested (the channel guard). Every affected run keeps
+   * its audit: the deleted rows are grouped by their run and one summary `approval_removed` event per run is
+   * appended through the engine's own channel (count plus the id/decision list) — a per-row event over a purge
+   * would amplify the write for history that left the queue by one decision each. `statuses` may narrow the
+   * set within rejected/revoked; `approved`/`requested` — or an empty list — is refused.
+   */
+  purgeApprovalsDecided(
+    before: string, statuses: readonly ApprovalDecision[] = ['rejected', 'revoked'],
+  ): number {
+    const set = [...new Set(statuses)];
+    const allowed: readonly ApprovalDecision[] = ['rejected', 'revoked'];
+    if (set.length === 0 || set.some(decision => !allowed.includes(decision))) {
+      throw new ApprovalChannelGuardError('批量清理只接受已决状态(rejected/revoked),approved/requested 永不进入批量通道');
+    }
+    const list = set.map(decision => `'${decision}'`).join(',');
+    return this.db.transaction((): number => {
+      const rows = this.db.prepare(`
+        SELECT id, run_id, step_id, decision FROM approvals
+        WHERE decision IN (${list}) AND created_at < ? ORDER BY rowid ASC
+      `).all(before) as Array<Pick<ApprovalRow, 'id' | 'run_id' | 'step_id' | 'decision'>>;
+      if (rows.length === 0) return 0;
+      const changed = this.db.prepare(`
+        DELETE FROM approvals WHERE decision IN (${list}) AND created_at < ?
+      `).run(before).changes;
+      if (changed !== rows.length) {
+        throw new WorkflowStepConflictError('审批行在读取与删除之间发生变化,清理中止');
+      }
+      const now = new Date().toISOString();
+      const byRun = new Map<string, Array<Pick<ApprovalRow, 'id' | 'decision'>>>();
+      for (const row of rows) {
+        const group = byRun.get(row.run_id) ?? [];
+        group.push({ id: row.id, decision: row.decision });
+        byRun.set(row.run_id, group);
+      }
+      for (const [runId, group] of byRun) {
+        this.appendEvent(runId, null, 'engine', 'approval_removed',
+          { batch: true, count: group.length, approvals: group }, now);
+      }
+      return changed;
+    }).immediate();
   }
 
   /** One step of a run, by its key. */

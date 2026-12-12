@@ -1,10 +1,12 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import {
-  AGENT_GATE_KIND, ApprovalScopeDriftError, WorkflowStepConflictError, WorkbenchDatabase,
+  AGENT_GATE_KIND, ApprovalChannelGuardError, ApprovalReplayGuardError, ApprovalScopeDriftError,
+  WorkflowStepConflictError, WorkbenchDatabase,
   type ApprovalDecision, type ApprovalRecord, type GateVerificationReceipt,
 } from '@hulane/workbench-database';
 import { HulaneMcpClient, HulaneToolError } from '@hulane/workbench-hulane-adapter';
 import type { HulaneOptions } from './hulane.js';
+import { actorGuard, beforeGuard, nameListGuard } from './query-guards.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const GITHUB_LOGIN = /^[A-Za-z0-9-]{1,39}$/;
@@ -23,6 +25,12 @@ export function approvalFailure(reply: FastifyReply, error: unknown) {
 function failure(reply: FastifyReply, error: unknown) {
   if (error instanceof ApprovalScopeDriftError) {
     return reply.code(409).send({ error: error.message, reason: 'scope_drift' });
+  }
+  if (error instanceof ApprovalChannelGuardError) {
+    return reply.code(409).send({ error: error.message, reason: 'approval_channel' });
+  }
+  if (error instanceof ApprovalReplayGuardError) {
+    return reply.code(409).send({ error: error.message, reason: 'approval_replay' });
   }
   if (error instanceof WorkflowStepConflictError) {
     return reply.code(409).send({ error: error.message, reason: 'conflict' });
@@ -339,6 +347,39 @@ export function registerApprovalRoutes(
           ...(typeof body.hulaneWorkItemId === 'string' ? { hulaneWorkItemId: body.hulaneWorkItemId } : {}),
         });
         return result;
+      } catch (error) { return failure(reply, error); }
+    });
+
+  // REQ-47: deletes one decided approval row — the run's stream gains the approval_removed audit line with
+  // the actor. A requested row is a 409 (the channel guard: deletion is not a decision); an approved row of a
+  // still-live run is a 409 (the replay guard). An unknown id is a 404, so a repeated delete is 404 too.
+  app.delete<{ Params: { approvalId: string }; Querystring: { actor?: string } }>('/api/approvals/:approvalId',
+    async (request, reply) => {
+      if (!UUID.test(request.params.approvalId)) return reply.code(400).send({ error: 'Invalid approval ID' });
+      if (actorGuard((request.query as { actor?: string }).actor) === null) {
+        return reply.code(400).send({ error: 'Invalid approval request' });
+      }
+      try {
+        const deleted = database().workflows.deleteApproval(request.params.approvalId,
+          (request.query as { actor: string }).actor);
+        return deleted ? reply.code(204).send() : reply.code(404).send({ error: 'Approval not found' });
+      } catch (error) { return failure(reply, error); }
+    });
+
+  // REQ-47: the decided rows' batch purge — rejected/revoked only, never approved (replay) nor requested
+  // (channel); `before` required. Every affected run keeps one summary approval_removed audit event.
+  app.delete<{ Querystring: { decision?: string; before?: string; actor?: string } }>('/api/approvals',
+    async (request, reply) => {
+      const query = request.query as { decision?: string; before?: string; actor?: string };
+      if (actorGuard(query.actor) === null) return reply.code(400).send({ error: 'Invalid approval request' });
+      const decisions = nameListGuard(query.decision, ['rejected', 'revoked']) as ApprovalDecision[] | null;
+      if (decisions === null) {
+        return reply.code(400).send({ error: 'decision must be a rejected/revoked list — approved and requested never purge' });
+      }
+      const before = beforeGuard(query.before);
+      if (before === null) return reply.code(400).send({ error: 'before is required and must be an ISO date' });
+      try {
+        return { deleted: database().workflows.purgeApprovalsDecided(before, decisions) };
       } catch (error) { return failure(reply, error); }
     });
 }

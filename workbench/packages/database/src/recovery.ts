@@ -369,6 +369,40 @@ export class RecoveryRepository {
     return row ?? null;
   }
 
+  /**
+   * Deletes one finding (REQ-47) in any status — open included, by the owner's all-resources-deletable ruling.
+   * The finding's frozen facts and disposal history are the row, so they go with it; that overwrite of an
+   * undisposed crash discovery is the ruling's accepted trade, and the guarded paths stay intact: a parked run
+   * keeps its needs_attention park (deleting the finding never resumes it) and its only exit remains the
+   * controlled recovery resume.
+   */
+  deleteOperation(id: string): boolean {
+    const exists = this.db.prepare('SELECT id FROM recovery_operations WHERE id = ?').get(id);
+    if (exists === undefined) return false;
+    this.db.transaction((): void => {
+      const changed = this.db.prepare('DELETE FROM recovery_operations WHERE id = ?').run(id).changes === 1;
+      if (!changed) throw new RecoveryConflictError('发现行在读取后发生变化,不可删除');
+    }).immediate();
+    return true;
+  }
+
+  /**
+   * Purges disposed findings created before `before` (REQ-47). `statuses` may be any non-empty subset of
+   * resolved/dismissed — `open` never enters the batch channel: a purge must never blanket-erase undisposed
+   * crash discoveries. Returns the deleted count.
+   */
+  purgeDisposed(before: string, statuses: readonly RecoveryStatus[] = ['resolved', 'dismissed']): number {
+    const set = [...new Set(statuses)];
+    const allowed: readonly RecoveryStatus[] = ['resolved', 'dismissed'];
+    if (set.length === 0 || set.some(status => !allowed.includes(status))) {
+      throw new Error('批量清理只接受已处置状态(resolved/dismissed),open 永不进入批量通道');
+    }
+    const list = set.map(status => `'${status}'`).join(',');
+    return this.db.prepare(`
+      DELETE FROM recovery_operations WHERE status IN (${list}) AND created_at < ?
+    `).run(before).changes;
+  }
+
   /** The findings, newest first, optionally filtered. Names ride along; paths never do. */
   list(filter: {
     status?: RecoveryStatus; projectId?: string; classification?: RecoveryClassification; scope?: RecoveryScope;

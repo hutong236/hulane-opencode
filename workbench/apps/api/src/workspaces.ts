@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply } from 'fastify';
 import {
   WorkbenchDatabase, WorkspaceConflictError, WorkspaceStateError,
 } from '@hulane/workbench-database';
+import { actorGuard, beforeGuard } from './query-guards.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -80,4 +81,36 @@ export function registerWorkspaceRoutes(app: FastifyInstance, database: () => Wo
       return { workspace: answer.row, removed: confirm, removable: true, blockers: answer.blockers };
     } catch (error) { return failure(reply, error); }
   });
+
+  // REQ-47: hard-deletes one removed mapping row — the history a finished cleanup left behind. An active row
+  // is a 409 pointing at the controlled cleanup flow; the disk worktree is never touched (the BUG-46 trade).
+  // A non-UUID id is a 400, an unknown or already-deleted one a 404.
+  app.delete<{ Params: { id: string }; Querystring: { actor?: string } }>('/api/workspaces/:id',
+    async (request, reply) => {
+      if (!UUID.test(request.params.id)) return reply.code(400).send({ error: 'Invalid workspace ID' });
+      if (actorGuard((request.query as { actor?: string }).actor) === null) {
+        return reply.code(400).send({ error: 'Invalid workspace request' });
+      }
+      try {
+        return database().workspaces.deleteRemoved(request.params.id)
+          ? reply.code(204).send()
+          : reply.code(404).send({ error: 'Workspace not found' });
+      } catch (error) { return failure(reply, error); }
+    });
+
+  // REQ-47: the removed rows' batch purge — `state=removed` only, `before` required; active rows and the
+  // disk are never touched.
+  app.delete<{ Querystring: { state?: string; before?: string; actor?: string } }>('/api/workspaces',
+    async (request, reply) => {
+      const query = request.query as { state?: string; before?: string; actor?: string };
+      if (actorGuard(query.actor) === null) return reply.code(400).send({ error: 'Invalid workspace request' });
+      if (query.state !== 'removed') {
+        return reply.code(400).send({ error: 'state must be removed — active rows leave only through the controlled cleanup flow' });
+      }
+      const before = beforeGuard(query.before);
+      if (before === null) return reply.code(400).send({ error: 'before is required and must be an ISO date' });
+      try {
+        return { deleted: database().workspaces.purgeRemoved(before) };
+      } catch (error) { return failure(reply, error); }
+    });
 }

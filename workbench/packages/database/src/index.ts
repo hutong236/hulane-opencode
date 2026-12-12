@@ -51,7 +51,7 @@ export type {
 } from './workspaces.js';
 export {
   SchedulerRepository, SchedulerStateError, SCHEDULER_TASK_STATES, SCHEDULER_TASK_ACTIONS,
-  MIN_MAX_RUNNING, snapshotOf, parseSnapshot,
+  TERMINAL_TASK_STATES, MIN_MAX_RUNNING, snapshotOf, parseSnapshot,
 } from './scheduler.js';
 export type {
   SchedulerTaskRecord, SchedulerTaskState, SchedulerTaskAction, SchedulerTaskEventRecord,
@@ -65,7 +65,7 @@ export type {
   RecoveryScope, RecoveryClassification, RecoveryStatus, RecoveryResolution,
   RecoveryOperationRecord, RecoveryHistoryEntry, CreateFindingInput, CrashResidues,
 } from './recovery.js';
-export { JobRepository, JobConflictError } from './jobs.js';
+export { JobRepository, JobConflictError, JobStateError, TERMINAL_JOB_STATES } from './jobs.js';
 export type { JobRecord, JobState, JobAttemptRecord } from './jobs.js';
 export {
   TestRunRepository, TestRunConflictError,
@@ -93,6 +93,7 @@ export { redactPayload, redactText, TRUNCATION_MARKER, REDACTED_PATH } from './r
 export type { RedactOptions } from './redaction.js';
 export {
   WorkflowRepository, WorkflowDefinitionInvalidError, WorkflowStepConflictError, ApprovalScopeDriftError,
+  ApprovalChannelGuardError, ApprovalReplayGuardError, TERMINAL_RUN_STATES,
   DEFAULT_APPROVAL_EXPIRES_MS, APPROVAL_PROOF_PATTERN, AGENT_GATE_KIND,
 } from './workflows.js';
 export type {
