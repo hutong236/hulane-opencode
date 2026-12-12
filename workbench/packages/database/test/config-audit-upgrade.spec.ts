@@ -35,7 +35,7 @@ test('a version-21 database gains the config write audit table on the next start
     old.prepare(`INSERT INTO projects(id,slug,name,repo_root,created_at,updated_at) VALUES (?,?,?,?,?,?)`)
       .run('c0c0c0c0-0000-4000-8000-000000000001', 'cmdb', 'CMDB', '/tmp/cmdb', NOW, NOW);
   } finally { old.close(); }
-  // The next start of the Workbench: the constructor applies migration 22 and verifies the schema.
+  // The next start of the Workbench: the constructor applies migrations 22 and 23 and verifies the schema.
   const database = new WorkbenchDatabase({ dataDirectory: dir });
   try {
     const applied = database.connection.prepare(
