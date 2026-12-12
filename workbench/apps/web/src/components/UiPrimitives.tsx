@@ -18,16 +18,18 @@ const confirmationText = { maxWidth: 360, whiteSpace: 'pre-line', wordBreak: 'br
  */
 export function ConfirmAction({
   label, title, description, okText = '确认', cancelText = '取消', onConfirm,
-  disabled = false, loading = false, danger = false, size = 'middle',
+  disabled = false, loading = false, danger = false, size = 'middle', ariaLabel,
 }: {
   label: string; title: string; description?: string; okText?: string; cancelText?: string;
   onConfirm: () => void | Promise<void>; disabled?: boolean; loading?: boolean; danger?: boolean;
   size?: 'small' | 'middle' | 'large';
+  /** REQ-48: the row actions' name-the-target convention, forwarded to the trigger button. */
+  ariaLabel?: string;
 }) {
   return <Popconfirm title={<div style={confirmationText}>{title}</div>}
     description={description && <div style={confirmationText}>{description}</div>}
     okText={okText} cancelText={cancelText} okButtonProps={{ danger }} cancelButtonProps={{ disabled: loading }}
     disabled={disabled} onConfirm={onConfirm}>
-    <Button danger={danger} disabled={disabled} loading={loading} size={size}>{label}</Button>
+    <Button danger={danger} disabled={disabled} loading={loading} size={size} aria-label={ariaLabel}>{label}</Button>
   </Popconfirm>;
 }

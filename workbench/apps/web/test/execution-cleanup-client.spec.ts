@@ -1,0 +1,189 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  ApiError, deleteApproval, deleteJob, deleteRecoveryOperation, deleteSchedulerTask, deleteTestRun,
+  deleteWorkflowRun, deleteWorkspace, purgeApprovals, purgeExecutionEvents,
+  purgeJobs, purgeRecoveryOperations, purgeSchedulerTasks, purgeTestRuns, purgeWorkflowRuns,
+  purgeWorkspaces,
+} from '../src/api/client.ts';
+
+/**
+ * The REQ-47 cleanup channels as the web client calls them (REQ-48): one-row deletes answer 204 and settle,
+ * batch purges answer 200 `{ deleted: n }` and answer the count, every ask names its actor `web`, a malformed
+ * id or an empty `before` never leaves the page, and a 409 refusal's reason is said in the page's words — an
+ * unknown reason falls back to the API's own message, a 404 says the row is gone.
+ */
+
+const JOB_ID = 'a1a1a1a1-0000-4000-8000-000000000001';
+const RUN_ID = 'b2b2b2b2-0000-4000-8000-000000000002';
+const APPROVAL_ID = 'c3c3c3c3-0000-4000-8000-000000000003';
+const TEST_RUN_ID = 'd4d4d4d4-0000-4000-8000-000000000004';
+const TASK_ID = 'e5e5e5e5-0000-4000-8000-000000000005';
+const OPERATION_ID = 'f6f6f6f6-0000-4000-8000-000000000006';
+const WORKSPACE_ID = 'a7a7a7a7-0000-4000-8000-000000000007';
+const BEFORE = '2026-12-12T00:00:00.000Z';
+
+/** Installs a fetch stub that answers every call with the given status and body, and records the asks. */
+function stubFetch(answer: () => { status: number; body?: unknown }): {
+  asked: string[];
+  restore(): void;
+} {
+  const asked: string[] = [];
+  const oldFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    asked.push(`${init?.method ?? 'GET'} ${String(input)}`);
+    const { status, body } = answer();
+    return body === undefined
+      ? new Response(undefined, { status })
+      : new Response(JSON.stringify(body), { status });
+  }) as typeof fetch;
+  return { asked, restore: () => { globalThis.fetch = oldFetch; } };
+}
+
+async function refuses(run: () => unknown, note: string): Promise<ApiError> {
+  try { await run(); }
+  catch (error) {
+    if (error instanceof ApiError) return error;
+    throw error;
+  }
+  assert.fail(`expected a refusal: ${note}`);
+}
+
+test('a one-row delete sends the web actor and settles on 204', async () => {
+  const stub = stubFetch(() => ({ status: 204 }));
+  try {
+    await deleteJob(JOB_ID);
+    assert.deepEqual(stub.asked, [`DELETE /api/jobs/${JOB_ID}?actor=web`]);
+    await deleteWorkflowRun(RUN_ID);
+    await deleteApproval(APPROVAL_ID);
+    await deleteTestRun(TEST_RUN_ID);
+    await deleteSchedulerTask(TASK_ID);
+    await deleteRecoveryOperation(OPERATION_ID);
+    await deleteWorkspace(WORKSPACE_ID);
+    assert.equal(stub.asked.length, 7);
+    assert.deepEqual(stub.asked.slice(1), [
+      `DELETE /api/workflows/runs/${RUN_ID}?actor=web`,
+      `DELETE /api/approvals/${APPROVAL_ID}?actor=web`,
+      `DELETE /api/test-runs/${TEST_RUN_ID}?actor=web`,
+      `DELETE /api/scheduler/tasks/${TASK_ID}?actor=web`,
+      `DELETE /api/recovery/operations/${OPERATION_ID}?actor=web`,
+      `DELETE /api/workspaces/${WORKSPACE_ID}?actor=web`,
+    ]);
+  } finally { stub.restore(); }
+});
+
+test('a malformed id never leaves the page', async () => {
+  let asked = 0;
+  const oldFetch = globalThis.fetch;
+  globalThis.fetch = (async () => { asked += 1; return new Response(undefined, { status: 204 }); }) as typeof fetch;
+  try {
+    await refuses(() => deleteJob('../escape'), 'path traversal id');
+    await refuses(() => deleteWorkflowRun(''), 'empty id');
+    await refuses(() => deleteApproval('not-a-uuid'), 'non-UUID id');
+    await refuses(() => deleteTestRun(JOB_ID.slice(1)), 'truncated id');
+    await refuses(() => deleteSchedulerTask('zz'), 'garbage id');
+    await refuses(() => deleteRecoveryOperation('123'), 'numeric id');
+    await refuses(() => deleteWorkspace('...'), 'dot id');
+    assert.equal(asked, 0, 'no request was made for a malformed id');
+  } finally { globalThis.fetch = oldFetch; }
+});
+
+test('a 409 refusal names its reason in the page\'s words and keeps the reason', async () => {
+  const cases: Array<[() => Promise<unknown>, string, string]> = [
+    [() => deleteJob(JOB_ID), 'job_state', '仅终态作业'],
+    [() => deleteWorkflowRun(RUN_ID), 'run_state', '仅终态运行'],
+    [() => deleteApproval(APPROVAL_ID), 'approval_channel', '删除不是决策'],
+    [() => deleteTestRun(TEST_RUN_ID), 'test_run_state', '执行中的套件运行'],
+    [() => deleteSchedulerTask(TASK_ID), 'scheduler_state', '仅终态调度任务'],
+    [() => deleteWorkspace(WORKSPACE_ID), 'workspace_state', '仅已移除的工作区记录'],
+  ];
+  for (const [run, reason, words] of cases) {
+    const stub = stubFetch(() => ({ status: 409, body: { error: 'raw api text', reason } }));
+    try {
+      const caught = await refuses(run, reason);
+      assert.equal(caught.status, 409);
+      assert.equal(caught.reason, reason);
+      assert.ok(caught.message.includes(words), `'${caught.message}' should say ${words}`);
+    } finally { stub.restore(); }
+  }
+  // The replay guard has its own words: an approved row is the audit's basis, never deleted.
+  const replay = stubFetch(() => ({ status: 409, body: { error: 'raw api text', reason: 'approval_replay' } }));
+  try {
+    const caught = await refuses(() => deleteApproval(APPROVAL_ID), 'approval_replay');
+    assert.ok(caught.message.includes('已批准的审批不能删除'));
+  } finally { replay.restore(); }
+});
+
+test('an unknown reason falls back to the API\'s own message; a bare 404 says the row is gone', async () => {
+  const unknown = stubFetch(() => ({ status: 409, body: { error: '原始原因文本', reason: 'future_reason' } }));
+  try {
+    const caught = await refuses(() => deleteJob(JOB_ID), 'unknown reason');
+    assert.equal(caught.message, '原始原因文本');
+    assert.equal(caught.status, 409);
+  } finally { unknown.restore(); }
+  const gone = stubFetch(() => ({ status: 404, body: { error: 'Job not found' } }));
+  try {
+    const caught = await refuses(() => deleteJob(JOB_ID), 'unknown row');
+    assert.equal(caught.message, '记录不存在或已被删除');
+    assert.equal(caught.status, 404);
+  } finally { gone.restore(); }
+});
+
+test('a batch purge sends the state/before/actor query and answers the deleted count', async () => {
+  const stub = stubFetch(() => ({ status: 200, body: { deleted: 4 } }));
+  try {
+    assert.equal(await purgeJobs(BEFORE), 4);
+    assert.equal(await purgeWorkflowRuns(BEFORE), 4);
+    assert.equal(await purgeApprovals(BEFORE), 4);
+    assert.equal(await purgeExecutionEvents(BEFORE), 4);
+    assert.equal(await purgeTestRuns(BEFORE), 4);
+    assert.equal(await purgeSchedulerTasks(BEFORE), 4);
+    assert.equal(await purgeRecoveryOperations(BEFORE), 4);
+    assert.equal(await purgeWorkspaces(BEFORE), 4);
+    assert.deepEqual(stub.asked, [
+      `DELETE /api/jobs?state=terminal&before=${encodeURIComponent(BEFORE)}&actor=web`,
+      `DELETE /api/workflows/runs?state=terminal&before=${encodeURIComponent(BEFORE)}&actor=web`,
+      `DELETE /api/approvals?decision=rejected,revoked&before=${encodeURIComponent(BEFORE)}&actor=web`,
+      `DELETE /api/execution-events?before=${encodeURIComponent(BEFORE)}&actor=web`,
+      `DELETE /api/test-runs?before=${encodeURIComponent(BEFORE)}&actor=web`,
+      `DELETE /api/scheduler/tasks?state=terminal&before=${encodeURIComponent(BEFORE)}&actor=web`,
+      `DELETE /api/recovery/operations?status=resolved,dismissed&before=${encodeURIComponent(BEFORE)}&actor=web`,
+      `DELETE /api/workspaces?state=removed&before=${encodeURIComponent(BEFORE)}&actor=web`,
+    ]);
+  } finally { stub.restore(); }
+});
+
+test('a batch purge without before never leaves the page; a broken answer is refused', async () => {
+  let asked = 0;
+  const oldFetch = globalThis.fetch;
+  globalThis.fetch = (async () => { asked += 1; return new Response('{"deleted":0}', { status: 200 }); }) as typeof fetch;
+  try {
+    await refuses(() => purgeJobs('  '), 'blank before');
+    await refuses(() => purgeExecutionEvents(''), 'empty before');
+    await refuses(() => purgeWorkspaces('   '), 'whitespace before');
+    assert.equal(asked, 0, 'no request was made without a before');
+  } finally { globalThis.fetch = oldFetch; }
+
+  const broken = stubFetch(() => ({ status: 200, body: { deleted: 'many' } }));
+  try {
+    await refuses(() => purgeJobs(BEFORE), 'deleted not a number');
+  } finally { broken.restore(); }
+  const negative = stubFetch(() => ({ status: 200, body: { deleted: -1 } }));
+  try {
+    await refuses(() => purgeJobs(BEFORE), 'deleted negative');
+  } finally { negative.restore(); }
+  const shape = stubFetch(() => ({ status: 200, body: { rows: 1 } }));
+  try { await refuses(() => purgeJobs(BEFORE), 'deleted missing'); }
+  finally { shape.restore(); }
+});
+
+test('a batch refusal without a mapped reason shows the API\'s own error line', async () => {
+  const stub = stubFetch(() => ({ status: 400, body: { error: 'before is required and must be an ISO date' } }));
+  try {
+    // A malformed before the client's own guard lets through (blank is refused, garbage is the API's call):
+    // the API's 400 text is what the page shows.
+    const caught = await refuses(() => purgeTestRuns('2026-13-99T00:00:00Z'), 'malformed before');
+    assert.equal(caught.message, 'before is required and must be an ISO date');
+    assert.equal(caught.status, 400);
+  } finally { stub.restore(); }
+});

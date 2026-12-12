@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, Button, Card, Input, Select, Space, Table, Tag, Typography } from 'antd';
+import { Alert, Button, Card, Input, message as antdMessage, Select, Space, Table, Tag, Typography } from 'antd';
 import {
-  ApiError, getHulaneTemplate, getWorkflowRun, listApprovals, listExecutionWorkItems,
-  listPublishedWorkflows, listWorkflowRuns, startWorkflowRun, submitApprovalDecision,
+  ApiError, deleteWorkflowRun, getHulaneTemplate, getWorkflowRun, listApprovals, listExecutionWorkItems,
+  listPublishedWorkflows, listWorkflowRuns, purgeWorkflowRuns, startWorkflowRun, submitApprovalDecision,
   type ApprovalRowView, type ExecutionWorkItemRow, type WorkflowPointerView,
   type WorkflowRunRow, type WorkflowStepRow,
 } from '../api/client';
@@ -60,6 +60,7 @@ export function WorkflowRunsPanel() {
   // buttons (the approval center's own pattern), keyed by run+step so a stale form never crosses runs.
   const [gateForm, setGateForm] = useState<{ key: string; login: string; item: string }>(
     { key: '', login: '', item: '' });
+  const [messageApi, contextHolder] = antdMessage.useMessage();
   const mounted = useRef(true);
 
   const refresh = useCallback(async (signal?: AbortSignal): Promise<void> => {
@@ -136,6 +137,38 @@ export function WorkflowRunsPanel() {
     }
   };
 
+  // REQ-48:删除一个终态运行（步骤与审批绑定由后端单事务解绑），或按当前时刻批量清理全部终态运行。
+  // 进行中的运行没有入口，也不进入批量集合；被删的展开行先收起，409 拒绝由 client 翻译成可读文案。
+  const remove = async (run: WorkflowRunRow): Promise<void> => {
+    setBusy(run.id);
+    setMessage('');
+    try {
+      await deleteWorkflowRun(run.id);
+      if (!mounted.current) return;
+      if (selection?.run.id === run.id) setSelection(null);
+      await refresh();
+    } catch (error) {
+      if (mounted.current) setMessage(error instanceof ApiError ? error.message : '删除失败，请重试');
+    } finally {
+      if (mounted.current) setBusy('');
+    }
+  };
+
+  const purge = async (): Promise<void> => {
+    setBusy('purge');
+    setMessage('');
+    try {
+      const deleted = await purgeWorkflowRuns(new Date().toISOString());
+      if (!mounted.current) return;
+      void messageApi.success(`已清理 ${deleted} 条`);
+      await refresh();
+    } catch (error) {
+      if (mounted.current) setMessage(error instanceof ApiError ? error.message : '清理失败，请重试');
+    } finally {
+      if (mounted.current) setBusy('');
+    }
+  };
+
   // REQ-7 受控通道:the gate decision the panel submits goes through the approval center's controlled
   // endpoint with the claimed login an explicit input — the hardcoded 「本机操作者」 bare actor is gone, and
   // the write happens only after the hulane-control verification. The gate's requested approval row is
@@ -177,9 +210,14 @@ export function WorkflowRunsPanel() {
     }
   };
 
-  return <Card title="工作流运行" extra={
+  return <>{contextHolder}<Card title="工作流运行" extra={
     <Space size="small">
       <Button href="/workflows/designer" aria-label="打开工作流设计器">设计器</Button>
+      <ConfirmAction label="清理终态运行" okText="确认清理" danger
+        title="确认清理终态运行？"
+        description="删除全部终态（已完成/已失败/已取消）运行及其步骤与审批绑定，按当前时刻截断，不可恢复。"
+        ariaLabel="清理终态运行" loading={busy === 'purge'} disabled={busy === 'purge'}
+        onConfirm={() => void purge()} />
       <Button aria-label="刷新运行列表" onClick={() => void refresh()}>刷新</Button>
     </Space>}>
     <Space direction="vertical" size="small" style={{ width: '100%' }}>
@@ -240,6 +278,20 @@ export function WorkflowRunsPanel() {
             <Text style={{ fontSize: 12 }}>{(row.frozen_sha256 ?? '').slice(0, 8)}</Text> },
           { title: '创建时间', dataIndex: 'created_at', key: 'created', render: (value: string) =>
             <Text style={{ fontSize: 12 }}>{new Date(value).toLocaleString()}</Text> },
+          { title: '操作', key: 'actions', render: (_, row: WorkflowRunRow) =>
+            ['succeeded', 'failed', 'cancelled'].includes(row.status)
+              ? <Space size="small">
+                  {/* REQ-48:终态运行的删除入口；点击不触发行展开。 */}
+                  <span onClick={event => event.stopPropagation()}>
+                    <ConfirmAction size="small" danger label="删除" okText="确认删除"
+                      title={`确认删除运行 ${row.definition_name} v${row.definition_version}？`}
+                      description="删除该终态运行及其步骤与审批绑定（后端单事务解绑），不可恢复。"
+                      ariaLabel={`删除运行 ${row.id.slice(0, 8)}`} loading={busy === row.id}
+                      disabled={busy === row.id}
+                      onConfirm={() => void remove(row)} />
+                  </span>
+                </Space>
+              : <Text type="secondary" style={{ fontSize: 12 }}>—</Text> },
         ]}
         expandable={{
           expandedRowKeys: selection === null ? [] : [selection.run.id],
@@ -285,7 +337,7 @@ export function WorkflowRunsPanel() {
           a collapsed list panel below the run table, never a second route. */}
       <WorkItemDagPanel />
     </Space>
-  </Card>;
+  </Card></>;
 }
 
 function InputWorkItem({ value, onChange }: { value: string; onChange: (value: string) => void }) {

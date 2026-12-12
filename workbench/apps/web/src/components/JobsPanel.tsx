@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, Button, Card, Select, Space, Table, Tag, Typography } from 'antd';
+import { Alert, Button, Card, message as antdMessage, Select, Space, Table, Tag, Typography } from 'antd';
 import {
-  ApiError, cancelJob, enqueueEchoJob, getJob, getProjects, listJobs,
+  ApiError, cancelJob, deleteJob, enqueueEchoJob, getJob, getProjects, listJobs, purgeJobs,
   type JobAttemptView, type JobView, type RegisteredProject,
 } from '../api/client';
+import { ConfirmAction } from './UiPrimitives';
 
 const { Text, Paragraph } = Typography;
 
@@ -36,6 +37,7 @@ export function JobsPanel() {
   const [busy, setBusy] = useState('');
   const [expanded, setExpanded] = useState<string | null>(null);
   const [attempts, setAttempts] = useState<Record<string, JobAttemptView[]>>({});
+  const [messageApi, contextHolder] = antdMessage.useMessage();
   const mounted = useRef(true);
 
   useEffect(() => {
@@ -99,6 +101,38 @@ export function JobsPanel() {
     }
   };
 
+  // REQ-48:删除一个终态任务（尝试记录与事件流随之级联），或按当前时刻批量清理全部终态任务。
+  // 进行中的任务没有删除入口，也不进入批量集合；409 拒绝由 client 翻译成可读文案。
+  const remove = async (job: JobView): Promise<void> => {
+    setBusy(job.id);
+    setMessage('');
+    try {
+      await deleteJob(job.id);
+      if (!mounted.current) return;
+      if (expanded === job.id) setExpanded(null);
+      await refresh();
+    } catch (error) {
+      if (mounted.current) setMessage(error instanceof ApiError ? error.message : '删除失败，请重试');
+    } finally {
+      if (mounted.current) setBusy('');
+    }
+  };
+
+  const purge = async (): Promise<void> => {
+    setBusy('purge');
+    setMessage('');
+    try {
+      const deleted = await purgeJobs(new Date().toISOString());
+      if (!mounted.current) return;
+      void messageApi.success(`已清理 ${deleted} 条`);
+      await refresh();
+    } catch (error) {
+      if (mounted.current) setMessage(error instanceof ApiError ? error.message : '清理失败，请重试');
+    } finally {
+      if (mounted.current) setBusy('');
+    }
+  };
+
   const toggleDetail = async (job: JobView): Promise<void> => {
     if (expanded === job.id) { setExpanded(null); return; }
     setExpanded(job.id);
@@ -108,13 +142,18 @@ export function JobsPanel() {
     } catch { if (mounted.current) setAttempts(current => ({ ...current, [job.id]: [] })); }
   };
 
-  return <Card title="执行任务" extra={
+  return <>{contextHolder}<Card title="执行任务" extra={
     <Space size="small" wrap>
       <Select style={{ width: 220 }} placeholder="项目（echo 入队用）" aria-label="选择 echo 项目"
         value={pickedProject} onChange={value => setPickedProject(value)} allowClear
         options={projects.map(project => ({ value: project.id, label: `${project.name}（${project.slug}）` }))} />
       <Button type="primary" aria-label="入队 echo 任务" loading={busy === 'echo'}
         disabled={pickedProject === undefined} onClick={() => void enqueueEcho()}>入队 echo 任务</Button>
+      <ConfirmAction label="清理已完成/已取消作业" okText="确认清理" danger
+        title="确认清理终态任务？"
+        description="删除全部终态（已成功/已失败/已取消）任务及其尝试记录与事件流，按当前时刻截断，不可恢复。"
+        ariaLabel="清理已完成/已取消作业" loading={busy === 'purge'} disabled={busy === 'purge'}
+        onConfirm={() => void purge()} />
       <Button aria-label="刷新任务列表" onClick={() => void refresh()}>刷新</Button>
     </Space>
   }>
@@ -127,6 +166,9 @@ export function JobsPanel() {
         value={states} onChange={value => setStates(value)}
         options={STATE_FILTERS.map(state => ({ value: state, label: STATE_TAG[state]?.text ?? state }))} />
       {failed && message && <Alert type="error" showIcon message={message} />}
+      {/* REQ-48:行级操作（删除/取消/入队）的失败也必须可见——终态删除被 409 拒绝时这里给出原因。 */}
+      {!failed && message && <Alert type="warning" showIcon message={message} closable
+        onClose={() => setMessage('')} />}
       <Table aria-label="任务列表" rowKey="id" size="small" dataSource={rows} pagination={{ pageSize: 10 }}
         onRow={record => ({ onClick: () => void toggleDetail(record) })}
         columns={[
@@ -147,6 +189,15 @@ export function JobsPanel() {
             {/* REQ-7 收口:裸批准按钮已移除——等待审批的作业只能经 /approvals 的受控核验通道恢复。 */}
             {row.state === 'waiting_approval' &&
               <Text type="secondary" style={{ fontSize: 12 }}>经人工审批中心恢复</Text>}
+            {/* REQ-48:终态任务的删除入口；点击不触发行的展开。 */}
+            {['succeeded', 'failed', 'cancelled'].includes(row.state) &&
+              <span onClick={event => event.stopPropagation()}>
+                <ConfirmAction size="small" danger label="删除" okText="确认删除"
+                  title={`确认删除任务 ${row.kind}？`}
+                  description="删除该终态任务及其尝试记录与事件流，不可恢复。"
+                  ariaLabel={`删除任务 ${row.kind}`} loading={busy === row.id} disabled={busy === row.id}
+                  onConfirm={() => void remove(row)} />
+              </span>}
           </Space> },
         ]}
         expandable={{
@@ -166,5 +217,5 @@ export function JobsPanel() {
           </Space>,
         }} />
     </Space>
-  </Card>;
+  </Card></>;
 }

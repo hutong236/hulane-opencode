@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { Alert, Badge, Button, Card, Empty, Space, Table, Tag, Typography, theme } from 'antd';
+import { Alert, Badge, Button, Card, Empty, message, Space, Table, Tag, Typography, theme } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import {
-  ApiError, getIntegrationTestRun, getIntegrationTestRuns, integrationReportUrl, integrationSegments,
-  pickDefaultExpanded, startIntegrationTestRun,
+  ApiError, deleteTestRun, getIntegrationTestRun, getIntegrationTestRuns, integrationReportUrl,
+  integrationSegments, pickDefaultExpanded, purgeTestRuns, startIntegrationTestRun,
   type IntegrationCaseStatus, type IntegrationCaseView, type IntegrationRunView,
 } from '../api/client';
+import { ConfirmAction } from './UiPrimitives';
 
 const { Text, Paragraph } = Typography;
 
@@ -103,6 +104,11 @@ export function IntegrationTestsPanel(options: {
   const [loadError, setLoadError] = useState(options.initialError ?? '');
   const [startError, setStartError] = useState('');
   const [starting, setStarting] = useState(false);
+  // REQ-48:终态运行的删除与历史清理——执行中的运行没有入口，也绝不进入批量集合（后端保证）。
+  const [deleting, setDeleting] = useState('');
+  const [cleaning, setCleaning] = useState(false);
+  const [cleanupError, setCleanupError] = useState('');
+  const [messageApi, contextHolder] = message.useMessage();
   // The newest failed run opens by default from the very first render — the static one included.
   const [expanded, setExpanded] = useState<string | null>(
     () => options.initialRuns === undefined || options.initialRuns === null
@@ -165,6 +171,37 @@ export function IntegrationTestsPanel(options: {
       }
     } finally {
       if (mounted.current) setStarting(false);
+    }
+  };
+
+  // REQ-48:删除一个终态运行（用例明细级联、报告目录后端尽力移除），或按当前时刻清理全部历史运行。
+  const remove = async (run: IntegrationRunView): Promise<void> => {
+    setDeleting(run.id);
+    setCleanupError('');
+    try {
+      await deleteTestRun(run.id);
+      if (!mounted.current) return;
+      if (expanded === run.id) setExpanded(null);
+      await refresh();
+    } catch (error) {
+      if (mounted.current) setCleanupError(error instanceof ApiError ? error.message : '删除失败，请重试');
+    } finally {
+      if (mounted.current) setDeleting('');
+    }
+  };
+
+  const purge = async (): Promise<void> => {
+    setCleaning(true);
+    setCleanupError('');
+    try {
+      const deleted = await purgeTestRuns(new Date().toISOString());
+      if (!mounted.current) return;
+      void messageApi.success(`已清理 ${deleted} 条`);
+      await refresh();
+    } catch (error) {
+      if (mounted.current) setCleanupError(error instanceof ApiError ? error.message : '清理失败，请重试');
+    } finally {
+      if (mounted.current) setCleaning(false);
     }
   };
 
@@ -240,6 +277,15 @@ export function IntegrationTestsPanel(options: {
               href={integrationReportUrl(run.id, 'report.json')} title="report.json" download
               aria-label={`下载运行 ${run.id.slice(0, 8)} 的 report.json 报告`}>json</Button>
           </Space> },
+    { title: '操作', key: 'actions', width: 80,
+      render: (_, run: IntegrationRunView) => run.status === 'running'
+        ? <Text type="secondary" style={{ fontSize: 12 }}>—</Text>
+        : <ConfirmAction size="small" danger label="删除" okText="确认删除"
+            title={`确认删除运行 ${run.id.slice(0, 8)}？`}
+            description="删除该终态运行及其用例明细与报告目录，不可恢复。"
+            ariaLabel={`删除运行 ${run.id.slice(0, 8)}`} loading={deleting === run.id}
+            disabled={deleting === run.id}
+            onConfirm={() => void remove(run)} /> },
   ];
 
   const suiteStrip = <div className="integration-suite-strip">
@@ -269,9 +315,14 @@ export function IntegrationTestsPanel(options: {
     </Text>}
   </div>;
 
-  return <Card size="small" aria-label="集成测试中心"
+  return <>{contextHolder}<Card size="small" aria-label="集成测试中心"
     title={<Space size={8}>集成测试中心 <Tag>WB-023 · REQ-001 业务链路验证</Tag></Space>}
     extra={<Space size={8}>
+      <ConfirmAction size="small" danger label="清理全部历史运行" okText="确认清理"
+        title="确认清理全部历史运行？"
+        description="删除全部已结束运行（全部通过/未通过/执行出错）及其用例明细与报告目录；执行中的运行不受影响，不可恢复。"
+        ariaLabel="清理全部历史运行" loading={cleaning} disabled={cleaning}
+        onConfirm={() => void purge()} />
       <Button size="small" aria-label="刷新测试运行列表" onClick={() => void refresh()}>刷新</Button>
       <Button type="primary" size="small" loading={starting}
         disabled={running || loadError !== ''}
@@ -292,6 +343,8 @@ export function IntegrationTestsPanel(options: {
         ? '尚有未结束的套件运行，重复触发已拒绝（409），结束后可再次发起。'
         : startError}
       onClose={() => setStartError('')} />}
+    {cleanupError !== '' && <Alert type="warning" showIcon role="alert" style={{ marginBottom: 12 }} closable
+      aria-label="清理或删除失败提示" message={cleanupError} onClose={() => setCleanupError('')} />}
     {runs === null && loadError === ''
       ? <div className="integration-state-body" aria-busy="true">{suiteStrip}
           <Table size="small" rowKey="id" aria-label="测试运行列表加载中" pagination={false}
@@ -341,5 +394,5 @@ export function IntegrationTestsPanel(options: {
               </Space>,
             }} />
         </>}
-  </Card>;
+  </Card></>;
 }
