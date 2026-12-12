@@ -1051,6 +1051,25 @@ END;
 CREATE INDEX ix_config_write_events_scope ON config_write_events(scope, created_at);
 `,
   },
+  {
+    version: 23,
+    name: 'requirement_domain_deletable',
+    // REQ-49 (Issue #179): the requirement domain joins the delete channels. The owner's 2026-12-11
+    // "all resources deletable" decision moves both tables off the trigger-level immutability the
+    // requirement_versions precedent (migration 4) and the requirement_acceptance_reports precedent
+    // (migration 19) imposed; the PR and the docs state this in the open. Only the two requirement-domain
+    // trigger pairs are dropped — workflow_publish_events / config_write_events keep their triggers here
+    // (their channel is C4's scope, not this migration's), and the repository layer still has no UPDATE
+    // path into either table. Historical rows keep their bytes: no ALTER, no rebuild, no backfill, no
+    // table touched. Irreversible by migration: restoring immutability later is a new migration (and a
+    // new ruling), never an un-drop.
+    sql: `
+DROP TRIGGER IF EXISTS requirement_versions_no_update;
+DROP TRIGGER IF EXISTS requirement_versions_no_delete;
+DROP TRIGGER IF EXISTS requirement_acceptance_reports_no_update;
+DROP TRIGGER IF EXISTS requirement_acceptance_reports_no_delete;
+`,
+  },
 ] as const;
 
 export const EXPECTED_TABLES = [

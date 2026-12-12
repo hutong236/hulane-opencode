@@ -105,8 +105,8 @@ test('a version-12 database gains the approval-center columns: legacy rows read 
     // workspace mapping) ride along.
     const applied = database.connection.prepare('SELECT version FROM schema_migrations ORDER BY version')
       .all() as Array<{ version: number }>;
-    assert.equal(applied.length, 22);
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 22);
+    assert.equal(applied.length, 23); // REQ-49: v23 需求域可删迁移落库。
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 23); // REQ-49
     const columns = (database.connection.prepare('PRAGMA table_info(approvals)').all() as
       Array<{ name: string }>).map(column => column.name);
     for (const column of ['source', 'gate_kind', 'target_repository', 'target_branch', 'target_pr_sha',

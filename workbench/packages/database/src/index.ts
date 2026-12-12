@@ -4,6 +4,7 @@ export { applyMigrations } from './migrate.js';
 export { BASE_MIGRATIONS, EXPECTED_TABLES, verifySchema } from './schema.js';
 export {
   RequirementRepository, RequirementValidationError, RequirementConflictError, RequirementNotFoundError,
+  RequirementStatusError, RequirementExecutionDomainError,
   REQUIREMENT_STATUSES, REQUIREMENT_PRIORITIES,
 } from './requirements.js';
 export type {
@@ -30,7 +31,7 @@ export type { NewProjectInterface, ProjectInterface } from './project-interfaces
 export { collectContentSignals, evidenceToReasons, interfacePathMatches, matchImpact, parseAiRecommendation } from './impact.js';
 export type { AiRecommendation, ParsedAiRecommendation } from './impact.js';
 export type { ImpactEvidence, ImpactMatch, ImpactProjectInput } from './impact.js';
-export { ImpactAnalysisRepository, ImpactCandidateConflictError } from './impact-analyses.js';
+export { ImpactAnalysisRepository, ImpactCandidateConflictError, ImpactSubtaskBindingError } from './impact-analyses.js';
 export type { ImpactAnalysisRecord, ImpactCandidateRecord } from './impact-analyses.js';
 export {
   SubtaskRepository, SubtaskConflictError, SubtaskDependencyError,
@@ -43,6 +44,8 @@ export type {
   WorkItemDependencyInput, WorkItemDagNode, WorkItemDagEdge,
   WorkItemDependencyEventRecord, WorkItemDagGraph,
 } from './work-item-dag.js';
+export { ExecutionWorkItemRepository, WorkItemActiveError } from './execution-work-items.js';
+export type { WorkItemActiveReason } from './execution-work-items.js';
 export {
   WorkspaceRepository, WorkspaceConflictError, WorkspaceStateError, WORKSPACE_STATES,
 } from './workspaces.js';

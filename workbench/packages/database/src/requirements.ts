@@ -79,6 +79,22 @@ export class RequirementNotFoundError extends Error {
   }
 }
 
+/** 需求尚未归档:REQ-49 删除通道只放行 archived(状态机 approved→archived 之后才能删)。 */
+export class RequirementStatusError extends Error {
+  constructor(message = '需求尚未归档,不可删除;仅 archived 状态的需求可删除') {
+    super(message);
+    this.name = 'RequirementStatusError';
+  }
+}
+
+/** 需求域仍被执行域引用:存在 work_items 或 scheduler_tasks 行指向该需求的任一版本,先清执行域再删。 */
+export class RequirementExecutionDomainError extends Error {
+  constructor(message = '需求仍被执行域引用(work_items 或 scheduler_tasks),先清理执行域再删除') {
+    super(message);
+    this.name = 'RequirementExecutionDomainError';
+  }
+}
+
 interface RequirementRow {
   id: string;
   requirement_key: string;
@@ -242,6 +258,60 @@ export class RequirementRepository {
   versions(id: string): RequirementVersion[] {
     const rows = this.db.prepare(`${VERSION_SELECT} WHERE requirement_id = ? ORDER BY version ASC`).all(id) as VersionRow[];
     return rows.map(mapVersion);
+  }
+
+  /**
+   * Deletes one whole requirement (REQ-49, Issue #179): the registry row, every content snapshot, the diffs,
+   * the impact analyses (candidates CASCADE), the subtasks (dependencies, events and dispatch edges CASCADE),
+   * the dispatches, the work-item links (external refs and link events CASCADE) and the acceptance domain
+   * (records, reports and their events) — all in one transaction, children first, in the approved order.
+   * Guards before the ten statements: only an `archived` requirement deletes (everything else walks the
+   * state machine first), and a requirement whose versions the execution domain still references — any
+   * `work_items` or `scheduler_tasks` row pointing at one of them — refuses until that domain is cleared.
+   * The v23 migration dropped the two tables' immutability triggers (the owner's 2026-12-11 "all resources
+   * deletable" ruling); the repository layer still has no UPDATE path, so this channel is the only remover.
+   * The read outside the transaction answers 404; the guards inside it keep a concurrent transition or
+   * execution-domain insert from being removed half-guarded, and the final CAS keeps an `archived` row that
+   * flipped away from the channel between the read and the write from disappearing.
+   */
+  delete(id: string): boolean {
+    const exists = this.db.prepare('SELECT 1 FROM requirements WHERE id = ?').get(id) !== undefined;
+    if (!exists) return false;
+    this.db.transaction((): void => {
+      const row = this.db.prepare('SELECT status FROM requirements WHERE id = ?').get(id) as
+        { status: RequirementStatus } | undefined;
+      if (row === undefined) throw new RequirementNotFoundError();
+      if (row.status !== 'archived') throw new RequirementStatusError();
+      const versionsOf = 'SELECT id FROM requirement_versions WHERE requirement_id = ?';
+      const executionReferenced =
+        this.db.prepare(`SELECT 1 FROM work_items WHERE requirement_version_id IN (${versionsOf})`).get(id) !==
+        undefined ||
+        this.db.prepare(`SELECT 1 FROM scheduler_tasks WHERE requirement_version_id IN (${versionsOf})`).get(id) !==
+        undefined;
+      if (executionReferenced) throw new RequirementExecutionDomainError();
+      // 批准顺序(子表在前):验收事件→验收记录→验收报表→子任务→派发→工单链接→影响分析→
+      // 版本差异→版本→需求本体。每一句都先于其 RESTRICT 引用的行消失。
+      this.db.prepare(`
+        DELETE FROM requirement_acceptance_events WHERE record_id IN (
+          SELECT id FROM requirement_acceptance_records WHERE requirement_id = ?)
+      `).run(id);
+      this.db.prepare('DELETE FROM requirement_acceptance_records WHERE requirement_id = ?').run(id);
+      this.db.prepare('DELETE FROM requirement_acceptance_reports WHERE requirement_id = ?').run(id);
+      this.db.prepare('DELETE FROM requirement_subtasks WHERE requirement_id = ?').run(id);
+      this.db.prepare('DELETE FROM requirement_dispatches WHERE requirement_id = ?').run(id);
+      this.db.prepare('DELETE FROM requirement_work_item_links WHERE requirement_id = ?').run(id);
+      this.db.prepare('DELETE FROM impact_analyses WHERE requirement_id = ?').run(id);
+      this.db.prepare(`
+        DELETE FROM requirement_diffs
+        WHERE base_version_id IN (${versionsOf}) OR target_version_id IN (${versionsOf})
+      `).run(id, id);
+      this.db.prepare('DELETE FROM requirement_versions WHERE requirement_id = ?').run(id);
+      const changed = this.db.prepare(`
+        DELETE FROM requirements WHERE id = ? AND status = 'archived'
+      `).run(id).changes === 1;
+      if (!changed) throw new RequirementStatusError('需求状态在读取后发生变化,不可删除');
+    }).immediate();
+    return true;
   }
 
   version(id: string, version: number): RequirementVersion | null {

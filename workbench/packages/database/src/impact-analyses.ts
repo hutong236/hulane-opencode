@@ -43,6 +43,14 @@ export class ImpactCandidateConflictError extends Error {
   }
 }
 
+/** 分析仍被子任务绑定:REQ-49 删除通道要求先解绑(或删除)绑定该分析的 requirement_subtasks 行。 */
+export class ImpactSubtaskBindingError extends Error {
+  constructor(message = '分析仍被子任务绑定,不可删除;先处理绑定的子任务再删除') {
+    super(message);
+    this.name = 'ImpactSubtaskBindingError';
+  }
+}
+
 function normalizeReasons(reasons: readonly string[]): string[] {
   if (!Array.isArray(reasons) || reasons.length > MAX_REASONS) {
     throw new Error(`A candidate carries at most ${MAX_REASONS} reasons`);
@@ -234,6 +242,29 @@ export class ImpactAnalysisRepository {
     return this.db.prepare(
       'DELETE FROM impact_candidates WHERE analysis_id = ? AND id = ?',
     ).run(analysisId, candidateId).changes === 1;
+  }
+
+  /**
+   * Deletes one whole analysis (REQ-49): its candidates go with it by CASCADE, and a re-analysis of the same
+   * requirement version afterwards starts from the rules again (the stored row was the person's truth; once
+   * deleted there is nothing to return to). One guard before the single DELETE: an analysis a subtask is still
+   * bound to refuses (`requirement_subtasks.analysis_id` is RESTRICT anyway — the guard answers 409 instead of
+   * leaking SQLite), because deleting the analysis under a bound subtask would orphan the version link the
+   * subtask proves itself with. The guard and the DELETE ride one transaction so a subtask created in between
+   * cannot slip past it.
+   */
+  deleteAnalysis(analysisId: string): boolean {
+    const exists = this.db.prepare('SELECT 1 FROM impact_analyses WHERE id = ?').get(analysisId) !== undefined;
+    if (!exists) return false;
+    this.db.transaction((): void => {
+      const bound = this.db.prepare(
+        'SELECT 1 FROM requirement_subtasks WHERE analysis_id = ?',
+      ).get(analysisId) !== undefined;
+      if (bound) throw new ImpactSubtaskBindingError();
+      const changed = this.db.prepare('DELETE FROM impact_analyses WHERE id = ?').run(analysisId).changes === 1;
+      if (!changed) throw new RequirementNotFoundError();
+    }).immediate();
+    return true;
   }
 
   /**

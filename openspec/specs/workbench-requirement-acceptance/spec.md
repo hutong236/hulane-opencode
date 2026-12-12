@@ -24,7 +24,9 @@ git/MCP 慢读事务外收集冻结，SQLite 事务内只复验库级项；决�
 ### Requirement: 验收决策每需求版本唯一且不可改
 系统 SHALL 将验收决策存储为独立于 requirements 状态机的审计层:每个需求版本至多一条
 accepted/rejected 决策记录,行上 SHALL 携带 requirement_version_id 与该版本内容 sha256;
-决策一经落库 MUST NOT 被修改或删除,重复决策 MUST 以冲突失败。
+决策一经落库,验收域自身 MUST NOT 提供任何修改或删除路径,决策记录 MUST NOT 经任何验收端点
+被删除——仅随整条需求的删除通道在同一事务离开系统(REQ-49,workbench-requirement-registry
+能力);重复决策 MUST 以冲突失败。
 
 #### Scenario: 同版本二次决策被拒
 - WHEN 对已有 accepted 决策的需求版本再次提交 accept 或 reject
@@ -33,6 +35,10 @@ accepted/rejected 决策记录,行上 SHALL 携带 requirement_version_id 与该
 #### Scenario: 决策绑定版本哈希
 - WHEN 读取任一验收决策
 - THEN 能同时得到 requirement_version_id 与该版本的 content_sha256
+
+#### Scenario: 决策记录仅随需求整删离开
+- WHEN 对验收记录单独调用任何验收端点寻求删除
+- THEN 不存在这样的端点，记录不变；仅整条需求删除时随同一事务消失
 
 ### Requirement: 验收受服务端硬性不变量强制
 验收 accept SHALL 由服务端在同一事务内逐项校验:该版本全部子任务已排队且其执行工作项
@@ -58,16 +64,18 @@ commit SHA 与当前工作台 HEAD 一致、全部代码证据交付状态为 pr
 
 ### Requirement: 验收报告版本化且可审计
 系统 SHALL 在决策时生成需求级 JSON 报告快照(含各项目证据、测试用例明细、审批与子任务
-汇总、逐项不变量结论)并落库,报告行 SHALL 携带 sha256 且 MUST NOT 可更新或删除;
-Web SHALL 提供可打印报告视图并支持按项目与测试用例钻取。
+汇总、逐项不变量结论)并落库,报告行 SHALL 携带 sha256 且行内容 MUST NOT 被更新——由内容
+哈希与存储层无 UPDATE 路径保证(迁移 23 按业主 2026-12-11 决策移除触发器级强制,PR 与迁移
+注释明示);报告行仅随整条需求删除通道离开(REQ-49);Web SHALL 提供可打印报告视图并支持
+按项目与测试用例钻取。
 
 #### Scenario: 三项目证据各归其位可钻取
 - WHEN REQ-001 三项目均有工作项证据与测试用例行
 - THEN 报告按项目分组给出交付状态与 per-case 明细,可按服务和用例展开
 
 #### Scenario: 报告快照防篡改
-- WHEN 读取任一历史报告
-- THEN 其内容 sha256 与存储一致,报告内容不可被改写
+- WHEN 读取任一历史报告并尝试直接改写报告行
+- THEN 其内容 sha256 与存储一致且存储层无更新路径,报告行仅随整条需求删除通道消失
 
 ### Requirement: 驳回产生可追踪返工记录
 驳回 SHALL 记录独立于验收决策的原因与 actor;返工 SHALL 以审计事件关联被驳版本,并在

@@ -300,3 +300,81 @@ test('requirement API rejects duplicate keys in any letter case without replacin
     rmSync(temp, { recursive: true, force: true });
   }
 });
+
+// REQ-49: the whole-requirement delete route. The matrix walks the guard order the repository answers
+// with — 400 for a missing actor, 404 for an unknown (or already deleted) id, 409 with a `reason` field
+// for each live guard, 204 once the archived row is removed for good.
+test('requirement DELETE answers 400/404/409 with reasons and 204 only for an archived requirement', async () => {
+  const temp = mkdtempSync(fixturePrefix('wb-requirement-delete-'));
+  const db = new WorkbenchDatabase({ dataDirectory: join(temp, 'data') });
+  const app = buildApp({ database: db });
+  try {
+    const created = (await app.inject({
+      method: 'POST', url: '/api/requirements', payload: requirement('Deletable', { requirementKey: 'REQ-049' }),
+    })).json();
+
+    // 400: the actor query is required, exactly like every REQ-47 delete route.
+    assert.equal((await app.inject({ method: 'DELETE', url: `/api/requirements/${created.id}` })).statusCode, 400);
+    // 404: an unknown id, and a non-UUID one is the route's own 400.
+    assert.equal((await app.inject({
+      method: 'DELETE', url: `/api/requirements/${unknownId}?actor=alice`,
+    })).statusCode, 404);
+    assert.equal((await app.inject({
+      method: 'DELETE', url: '/api/requirements/not-a-uuid?actor=alice',
+    })).statusCode, 400);
+    // 409 requirement_status: a draft requirement refuses — the state machine's exit is the transition route.
+    const draftRefusal = await app.inject({
+      method: 'DELETE', url: `/api/requirements/${created.id}?actor=alice`,
+    });
+    assert.equal(draftRefusal.statusCode, 409);
+    assert.equal(draftRefusal.json().reason, 'requirement_status');
+    assert.ok(!draftRefusal.body.includes('SQLITE'));
+
+    // 409 execution_domain: a work item referencing any version blocks the delete with zero rows changed.
+    const versionId = (await app.inject({
+      method: 'GET', url: `/api/requirements/${created.id}/versions`,
+    })).json().versions[0].id as string;
+    const project = db.projects.create({ slug: 'cmdb', name: 'CMDB', repoRoot: '/tmp/cmdb-delete' });
+    db.connection.prepare(`
+      INSERT INTO work_items(id, project_id, requirement_version_id, external_key, status, created_at, updated_at)
+      VALUES ('f1f1f1f1-0000-4000-8000-000000000001', ?, ?, 'wi-del', 'queued', ?, ?)
+    `).run(project.id, versionId, new Date().toISOString(), new Date().toISOString());
+    const reviewed = await app.inject({
+      method: 'POST', url: `/api/requirements/${created.id}/transitions`,
+      payload: { expectedRevision: 1, status: 'reviewed', actor: 'bob', summary: 'Ready' },
+    });
+    assert.equal(reviewed.statusCode, 200);
+    const approved = await app.inject({
+      method: 'POST', url: `/api/requirements/${created.id}/transitions`,
+      payload: { expectedRevision: 2, status: 'approved', actor: 'carol', summary: 'Approved' },
+    });
+    assert.equal(approved.statusCode, 200);
+    const archived = await app.inject({
+      method: 'POST', url: `/api/requirements/${created.id}/transitions`,
+      payload: { expectedRevision: 3, status: 'archived', actor: 'carol', summary: 'Archived' },
+    });
+    assert.equal(archived.statusCode, 200);
+    const domainRefusal = await app.inject({
+      method: 'DELETE', url: `/api/requirements/${created.id}?actor=alice`,
+    });
+    assert.equal(domainRefusal.statusCode, 409);
+    assert.equal(domainRefusal.json().reason, 'execution_domain');
+    assert.equal((await app.inject({ method: 'GET', url: `/api/requirements/${created.id}/versions` })).json().versions.length, 1,
+      'the refusal is a guard, not a partial delete');
+
+    // The execution domain's own route clears the blocker; then the delete lands.
+    const cleared = await app.inject({ method: 'DELETE', url: '/api/work-items/f1f1f1f1-0000-4000-8000-000000000001?actor=alice' });
+    assert.equal(cleared.statusCode, 204);
+    const gone = await app.inject({ method: 'DELETE', url: `/api/requirements/${created.id}?actor=alice` });
+    assert.equal(gone.statusCode, 204);
+    // 404: a repeated delete — the row is simply not there.
+    assert.equal((await app.inject({
+      method: 'DELETE', url: `/api/requirements/${created.id}?actor=alice`,
+    })).statusCode, 404);
+    assert.equal((await app.inject({ method: 'GET', url: '/api/requirements' })).json().requirements.length, 0);
+  } finally {
+    await app.close();
+    db.close();
+    rmSync(temp, { recursive: true, force: true });
+  }
+});

@@ -40,8 +40,9 @@ test('a version-16 database gains the recovery_operations table on the next star
   try {
     const applied = database.connection.prepare(
       'SELECT version, name FROM schema_migrations ORDER BY version').all() as Array<{ version: number; name: string }>;
-    assert.deepEqual(applied.at(-1), { version: 22, name: 'config_write_audit' });
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 22);
+    // REQ-49: v23 需求域可删迁移落库,钉扎顺延一位。
+    assert.deepEqual(applied.at(-1), { version: 23, name: 'requirement_domain_deletable' });
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 23); // REQ-49
     assert.equal(applyMigrations(database.connection), BASE_MIGRATIONS.length);
     // The scaffold rows the database already carried are byte-identical: migration 17 added a table only.
     const items = database.connection.prepare('SELECT id, status FROM work_items').all() as

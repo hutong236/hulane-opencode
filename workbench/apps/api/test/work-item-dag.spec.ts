@@ -234,3 +234,56 @@ test('the graph answer is capped at five hundred nodes and edges', async (t) => 
     assert.ok(graph.edges.length <= 500, `edges within the cap (got ${graph.edges.length})`);
   } finally { await f.dispose(); }
 });
+
+// REQ-49: the execution work item delete route, mounted on the /api/work-items resource this file owns.
+// Each live pointer refuses with its own reason field; a settled item leaves with its whole domain; a
+// missing actor is the shared 400 and an unknown (or already deleted) id a 404.
+test('work item DELETE answers the three reasons with reason fields and 204 for a settled item', async () => {
+  const h = fixture('wb-dag-delete-');
+  try {
+    // 400: actor required; 404: unknown id; 400: non-UUID.
+    assert.equal((await h.call('DELETE', `/api/work-items/${h.items.a}`)).status, 400);
+    assert.equal((await h.call('DELETE', `/api/work-items/${randomUUID()}?actor=alice`)).status, 404);
+    assert.equal((await h.call('DELETE', '/api/work-items/not-a-uuid?actor=alice')).status, 400);
+
+    // run_active: a non-terminal run blocks.
+    const { definition } = h.database.workflows.createDefinition('dag-delete-test', {
+      steps: [{ key: 'work', kind: 'code', payload: { command: 'echo done' } }],
+    });
+    const { run } = h.database.workflows.createRun(definition.id, h.items.a);
+    const runRefusal = await h.call('DELETE', `/api/work-items/${h.items.a}?actor=alice`);
+    assert.equal(runRefusal.status, 409);
+    assert.equal((runRefusal.json() as { reason?: string }).reason, 'run_active');
+    h.database.connection.prepare("UPDATE workflow_runs SET status = 'succeeded' WHERE id = ?").run(run.id);
+
+    // scheduler_active: a submitted task blocks.
+    h.database.scheduler.submit({ workItemId: h.items.b, actor: 'alice' });
+    const taskRefusal = await h.call('DELETE', `/api/work-items/${h.items.b}?actor=alice`);
+    assert.equal(taskRefusal.status, 409);
+    assert.equal((taskRefusal.json() as { reason?: string }).reason, 'scheduler_active');
+    h.database.connection.prepare("UPDATE scheduler_tasks SET state = 'cancelled' WHERE work_item_id = ?")
+      .run(h.items.b);
+
+    // workspace_active: an unmoved workspace row blocks.
+    const workspace = h.database.workspaces.create({
+      projectId: h.projects.docs, workItemId: h.items.c, hulaneWorkItemId: 'REQ-912',
+      repoRoot: '/tmp/dag-delete-docs', actor: 'worker',
+    });
+    const workspaceRefusal = await h.call('DELETE', `/api/work-items/${h.items.c}?actor=alice`);
+    assert.equal(workspaceRefusal.status, 409);
+    assert.equal((workspaceRefusal.json() as { reason?: string }).reason, 'workspace_active');
+    h.database.workspaces.markRemoved(workspace.id, 'operator', { note: '人工确认' });
+
+    // All three clear now — each with its whole domain (task events, workspace events, steps, streams).
+    for (const key of ['a', 'b', 'c']) {
+      assert.equal((await h.call('DELETE', `/api/work-items/${h.items[key]}?actor=alice`)).status, 204, key);
+    }
+    for (const table of ['work_items', 'scheduler_tasks', 'scheduler_task_events', 'work_item_workspaces',
+      'work_item_workspace_events', 'workflow_runs', 'workflow_steps', 'execution_events']) {
+      const left = (h.database.connection.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+      assert.equal(left, 0, `${table}`);
+    }
+    // A repeated delete is the not-found convention's 404.
+    assert.equal((await h.call('DELETE', `/api/work-items/${h.items.a}?actor=alice`)).status, 404);
+  } finally { await h.dispose(); }
+});
