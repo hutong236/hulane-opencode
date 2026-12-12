@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  ApiError, deleteApproval, deleteJob, deleteRecoveryOperation, deleteSchedulerTask, deleteTestRun,
-  deleteWorkflowRun, deleteWorkspace, purgeApprovals, purgeExecutionEvents,
-  purgeJobs, purgeRecoveryOperations, purgeSchedulerTasks, purgeTestRuns, purgeWorkflowRuns,
-  purgeWorkspaces,
+  ApiError, deleteApproval, deleteImpactAnalysis, deleteJob, deleteRecoveryOperation, deleteRequirement,
+  deleteSchedulerTask, deleteTestRun, deleteWorkflowRun, deleteWorkItem, deleteWorkspace, purgeApprovals,
+  purgeExecutionEvents, purgeJobs, purgeRecoveryOperations, purgeSchedulerTasks, purgeTestRuns,
+  purgeWorkflowRuns, purgeWorkspaces,
 } from '../src/api/client.ts';
 
 /**
@@ -21,6 +21,9 @@ const TEST_RUN_ID = 'd4d4d4d4-0000-4000-8000-000000000004';
 const TASK_ID = 'e5e5e5e5-0000-4000-8000-000000000005';
 const OPERATION_ID = 'f6f6f6f6-0000-4000-8000-000000000006';
 const WORKSPACE_ID = 'a7a7a7a7-0000-4000-8000-000000000007';
+const REQUIREMENT_ID = 'b8b8b8b8-0000-4000-8000-000000000008';
+const WORK_ITEM_ID = 'c9c9c9c9-0000-4000-8000-000000000009';
+const ANALYSIS_ID = 'd0d0d0d0-0000-4000-8000-00000000000a';
 const BEFORE = '2026-12-12T00:00:00.000Z';
 
 /** Installs a fetch stub that answers every call with the given status and body, and records the asks. */
@@ -186,4 +189,63 @@ test('a batch refusal without a mapped reason shows the API\'s own error line', 
     assert.equal(caught.message, 'before is required and must be an ISO date');
     assert.equal(caught.status, 400);
   } finally { stub.restore(); }
+});
+
+/* --------------------- REQ-50: the requirement domain's deletes --------------------- */
+
+test('a requirement-domain delete sends the web actor and settles on 204', async () => {
+  const stub = stubFetch(() => ({ status: 204 }));
+  try {
+    await deleteRequirement(REQUIREMENT_ID);
+    await deleteWorkItem(WORK_ITEM_ID);
+    await deleteImpactAnalysis(REQUIREMENT_ID, ANALYSIS_ID);
+    assert.deepEqual(stub.asked, [
+      `DELETE /api/requirements/${REQUIREMENT_ID}?actor=web`,
+      `DELETE /api/work-items/${WORK_ITEM_ID}?actor=web`,
+      `DELETE /api/requirements/${REQUIREMENT_ID}/impact/${ANALYSIS_ID}?actor=web`,
+    ]);
+  } finally { stub.restore(); }
+});
+
+test('a malformed requirement-domain id never leaves the page', async () => {
+  let asked = 0;
+  const oldFetch = globalThis.fetch;
+  globalThis.fetch = (async () => { asked += 1; return new Response(undefined, { status: 204 }); }) as typeof fetch;
+  try {
+    await refuses(() => deleteRequirement('../escape'), 'path traversal requirement id');
+    await refuses(() => deleteWorkItem(''), 'empty work item id');
+    await refuses(() => deleteImpactAnalysis('not-a-uuid', ANALYSIS_ID), 'non-UUID requirement id');
+    await refuses(() => deleteImpactAnalysis(REQUIREMENT_ID, 'zz'), 'garbage analysis id');
+    assert.equal(asked, 0, 'no request was made for a malformed id');
+  } finally { globalThis.fetch = oldFetch; }
+});
+
+test('a requirement-domain 409 refusal names its reason in the page\'s words and keeps the reason', async () => {
+  const cases: Array<[() => Promise<unknown>, string, string]> = [
+    [() => deleteRequirement(REQUIREMENT_ID), 'requirement_status', '仅已归档需求可删除'],
+    [() => deleteRequirement(REQUIREMENT_ID), 'execution_domain', '需求仍有关联执行工作项'],
+    [() => deleteImpactAnalysis(REQUIREMENT_ID, ANALYSIS_ID), 'subtask_binding', '分析被子任务绑定'],
+  ];
+  for (const [run, reason, words] of cases) {
+    const stub = stubFetch(() => ({ status: 409, body: { error: 'raw api text', reason } }));
+    try {
+      const caught = await refuses(run, reason);
+      assert.equal(caught.status, 409);
+      assert.equal(caught.reason, reason);
+      assert.ok(caught.message.includes(words), `'${caught.message}' should say ${words}`);
+    } finally { stub.restore(); }
+  }
+});
+
+test('an unmapped work-item refusal falls back to the API\'s own line', async () => {
+  // The work-item guards' own reasons (workspace_active/scheduler_active/run_active) are not in the map:
+  // the page then says what the API said, the same honest fallback the execution domain keeps.
+  for (const reason of ['workspace_active', 'scheduler_active', 'run_active']) {
+    const stub = stubFetch(() => ({ status: 409, body: { error: '工作项仍有活动指针', reason } }));
+    try {
+      const caught = await refuses(() => deleteWorkItem(WORK_ITEM_ID), reason);
+      assert.equal(caught.status, 409);
+      assert.equal(caught.message, '工作项仍有活动指针');
+    } finally { stub.restore(); }
+  }
 });

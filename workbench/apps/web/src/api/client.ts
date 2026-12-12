@@ -5502,6 +5502,10 @@ const CLEANUP_REFUSALS: Record<string, string> = {
   test_run_state: '执行中的套件运行不能删除，请等它结束',
   scheduler_state: '仅终态调度任务（失败/已取消/完成）可删除；进行中的任务不会被清理',
   workspace_state: '仅已移除的工作区记录可删除；活动工作区请走受控清理流程',
+  // The REQ-49 requirement-domain deletes (REQ-50 puts them on the page): a refusal's reason is said here.
+  requirement_status: '仅已归档需求可删除，请先在需求详情归档',
+  execution_domain: '需求仍有关联执行工作项，请先在工作流中心删除对应工作项',
+  subtask_binding: '分析被子任务绑定，请先删除整条需求',
 };
 
 /** One cleanup DELETE: settles to the response when the API accepted it, or throws the refusal in words. */
@@ -5658,4 +5662,31 @@ export async function deleteWorkspace(id: string, signal?: AbortSignal): Promise
 /** Purges the removed workspace rows that occurred before `before` (state=removed); the disk is never touched. */
 export async function purgeWorkspaces(before: string, signal?: AbortSignal): Promise<number> {
   return await cleanupBatch(`/api/workspaces?state=removed&before=${cleanupBefore(before)}&actor=${WEB_ACTOR}`, signal);
+}
+
+/* ----------------------- REQ-50 the requirement domain's deletes ----------------------- */
+
+/**
+ * The REQ-49 requirement-domain deletes as the page calls them (REQ-50): one ask answers 204 and settles,
+ * names its actor `web`, never sends a malformed id, and a 409 refusal's `reason` is said in the page's words
+ * through the same CLEANUP_REFUSALS mapping the execution domain's cleanup keeps.
+ */
+
+/** Deletes one whole archived requirement — versions, diffs, analyses, subtasks, links and acceptance cascade. */
+export async function deleteRequirement(id: string, signal?: AbortSignal): Promise<void> {
+  cleanupGuard(id, '需求');
+  await cleanupRow(`/api/requirements/${id}?actor=${WEB_ACTOR}`, signal);
+}
+
+/** Deletes one execution work item with its terminal residue — runs, scheduler rows, mappings, edges. */
+export async function deleteWorkItem(id: string, signal?: AbortSignal): Promise<void> {
+  cleanupGuard(id, '工作项');
+  await cleanupRow(`/api/work-items/${id}?actor=${WEB_ACTOR}`, signal);
+}
+
+/** Deletes one impact analysis; its candidates cascade and a subtask-bound analysis is a 409 refusal. */
+export async function deleteImpactAnalysis(requirementId: string, analysisId: string, signal?: AbortSignal): Promise<void> {
+  cleanupGuard(requirementId, '需求');
+  cleanupGuard(analysisId, '分析');
+  await cleanupRow(`/api/requirements/${requirementId}/impact/${analysisId}?actor=${WEB_ACTOR}`, signal);
 }

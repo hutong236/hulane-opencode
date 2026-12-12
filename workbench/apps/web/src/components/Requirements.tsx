@@ -11,9 +11,9 @@ import { EvidencePanel } from './EvidencePanel';
 import { AcceptancePanel } from './AcceptancePanel';
 import { SafeMarkdown } from './SafeMarkdown';
 import {
-  ALLOWED_TRANSITIONS, ApiError, compareRequirementVersions, createRequirement, getRequirement, getRequirementDiff,
-  getRequirementDiffs, getRequirements, getRequirementVersions, restoreRequirement, transitionRequirement,
-  updateRequirement,
+  ALLOWED_TRANSITIONS, ApiError, compareRequirementVersions, createRequirement, deleteRequirement, getRequirement,
+  getRequirementDiff, getRequirementDiffs, getRequirements, getRequirementVersions, restoreRequirement,
+  transitionRequirement, updateRequirement,
   type Requirement, type RequirementContent, type RequirementDiffRecord, type RequirementPriority,
   type RequirementVersion, type StoredRequirementDiff,
 } from '../api/client';
@@ -139,6 +139,9 @@ export function Requirements() {
   const [createOpen, setCreateOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [formError, setFormError] = useState('');
+  // The list-level delete of REQ-50: which archived row is going away, and the refusal it may come back with.
+  const [deleting, setDeleting] = useState('');
+  const [listError, setListError] = useState('');
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   // Transitions and restores append no content version, but the API still records who did it.
@@ -259,6 +262,22 @@ export function Requirements() {
     setEditOpen(true);
   };
 
+  // REQ-50: deletes one whole archived requirement — the cascade takes its versions, diffs, impact analyses,
+  // subtasks, work-item links and acceptance domain with it. Only an archived row carries the entry (the API
+  // would refuse anything else); the refusal arrives in the page's words and stays on the list.
+  const remove = async (requirement: Requirement): Promise<void> => {
+    setDeleting(requirement.id);
+    setListError('');
+    try {
+      await deleteRequirement(requirement.id);
+      refresh();
+    } catch (error) {
+      setListError(error instanceof ApiError ? error.message : '删除失败，请重试');
+    } finally {
+      setDeleting('');
+    }
+  };
+
   return <Card title="需求中心" extra={<Button aria-label="刷新" onClick={refresh} disabled={state.status === 'loading'}>刷新</Button>}>
     {state.status === 'error' && <Alert type="error" showIcon message="需求列表加载失败"
       description={<div><p>{state.message}</p><Button aria-label="重试" onClick={refresh}>重试</Button></div>} className="app-alert" />}
@@ -269,8 +288,11 @@ export function Requirements() {
         <Button type="primary" onClick={() => { createForm.resetFields(); setFormError(''); setCreateOpen(true); }}
           aria-label="新建需求">新建需求</Button>
       </Space>
+      {/* REQ-50:行级删除的失败也必须可见——被 409 拒绝（未归档/仍被执行域引用）时这里给出原因。 */}
+      {listError && <Alert type="warning" showIcon message={listError} closable
+        onClose={() => setListError('')} style={{ marginBottom: 12 }} />}
       <DataTable<Requirement> rowKey="id" aria-label="需求列表" dataSource={state.requirements}
-        tableLayout="fixed" scroll={{ x: 880 }} columns={[
+        tableLayout="fixed" scroll={{ x: 940 }} columns={[
           { title: '业务编号', dataIndex: 'requirement_key', width: 110 },
           { title: '标题', dataIndex: 'title', ellipsis: true },
           { title: '状态', dataIndex: 'status', width: 90,
@@ -279,12 +301,18 @@ export function Requirements() {
             render: (_, row) => PRIORITY_LABEL[row.content.priority] },
           { title: '当前版本', width: 90, render: (_, row) => `V${row.current_version}` },
           { title: '更新时间', dataIndex: 'updated_at', width: 190 },
-          { title: '操作', width: 260, render: (_, row) => <Space size="small">
+          { title: '操作', width: 320, render: (_, row) => <Space size="small" wrap>
             <Button size="small" onClick={() => openDetail(row)} aria-label="详情">详情</Button>
             <Button size="small" onClick={() => void openHistory(row)} aria-label="版本历史">版本历史</Button>
             <Button size="small" onClick={() => setImpactFor(row)} aria-label={`影响分析 ${row.requirement_key}`}>影响分析</Button>
             <Button size="small" onClick={() => setSplitFor(row)} aria-label={`任务拆分 ${row.requirement_key}`}>任务拆分</Button>
             <Button size="small" onClick={() => setSyncFor(row)} aria-label={`工单同步 ${row.requirement_key}`}>工单同步</Button>
+            {/* REQ-50:仅已归档需求可整删——级联范围在确认文案里说清，非归档行没有删除入口。 */}
+            {row.status === 'archived' && <ConfirmAction size="small" danger label="删除" okText="确认删除"
+              title={`确认删除需求 ${row.requirement_key}？`}
+              description="删除该需求及其全部版本、差分、影响分析、子任务、工单链接与验收事件/记录/报告，不可恢复。"
+              ariaLabel={`删除需求 ${row.requirement_key}`} loading={deleting === row.id}
+              disabled={deleting === row.id} onConfirm={() => void remove(row)} />}
           </Space> },
         ]} />
     </>}

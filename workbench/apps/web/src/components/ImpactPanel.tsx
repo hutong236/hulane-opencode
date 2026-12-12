@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Button, Card, Drawer, Empty, Input, Select, Space, Tag, Typography } from 'antd';
 import {
-  addImpactCandidate, analyzeImpact, ApiError, getProjects, patchImpactCandidate, recommendImpact,
-  removeImpactCandidate,
+  addImpactCandidate, analyzeImpact, ApiError, deleteImpactAnalysis, getProjects, patchImpactCandidate,
+  recommendImpact, removeImpactCandidate,
   type ImpactCandidateView, type ImpactRead, type RegisteredProject,
 } from '../api/client';
 import type { Requirement } from '../api/client';
+import { ConfirmAction } from './UiPrimitives';
 
 const { Text, Paragraph } = Typography;
 
@@ -38,6 +39,8 @@ export function ImpactPanel({ requirement, open, onClose }: { requirement: Requi
   const [editing, setEditing] = useState<string | null>(null);
   const [draftReasons, setDraftReasons] = useState('');
   const [saving, setSaving] = useState('');
+  // The REQ-50 delete of the analysis on show: the ask is in flight, the refusal shows where the others do.
+  const [deletingAnalysis, setDeletingAnalysis] = useState(false);
   const mounted = useRef(true);
 
   useEffect(() => {
@@ -142,6 +145,23 @@ export function ImpactPanel({ requirement, open, onClose }: { requirement: Requi
     await patch(candidate, { reasons });
     setEditing(null);
   };
+  // REQ-50: deletes the analysis on show — its candidates cascade, so the review states and reasons a person
+  // edited are lost with them. After the delete the drawer closes: reopening (or 重新分析) runs the rules
+  // again and builds a fresh analysis of the same version.
+  const removeAnalysis = async (): Promise<void> => {
+    if (state.status !== 'ready' || deletingAnalysis) return;
+    setDeletingAnalysis(true);
+    setActionError('');
+    try {
+      await deleteImpactAnalysis(requirement.id, state.read.analysis.id);
+      if (!mounted.current) return;
+      onClose();
+    } catch (error) {
+      if (mounted.current) setActionError(error instanceof ApiError ? error.message : '删除失败，请重试');
+    } finally {
+      if (mounted.current) setDeletingAnalysis(false);
+    }
+  };
 
   const versionNote = state.status === 'ready'
     ? `版本 ${new Date(state.read.analysis.created_at).toLocaleString()} 的分析结果`
@@ -161,7 +181,15 @@ export function ImpactPanel({ requirement, open, onClose }: { requirement: Requi
         description={<Space direction="vertical"><Text>{state.message}</Text>
           <Button size="small" onClick={() => void refresh()}>重试分析</Button></Space>} />}
       {state.status === 'ready' && <>
-        <Text type="secondary" aria-label="分析时间">{versionNote}</Text>
+        {/* REQ-50:删除本次分析本体——候选随删与人工编辑丢失在确认文案里说清；删除后抽屉关闭，重新打开即重分析。 */}
+        <Space size="small" wrap style={{ width: '100%' }} aria-label="本次分析">
+          <Text type="secondary" aria-label="分析时间">{versionNote}</Text>
+          <ConfirmAction size="small" danger label="删除本次分析" okText="确认删除"
+            title="确认删除本次分析？"
+            description="删除该分析本体，其全部候选随之删除，人工编辑的评审状态与理由一并丢失；删除后可重新分析当前版本。"
+            ariaLabel="删除本次分析" loading={deletingAnalysis} disabled={deletingAnalysis}
+            onConfirm={() => void removeAnalysis()} />
+        </Space>
         {state.read.candidates.length === 0
           ? <Empty description="规则未命中任何项目；可手动添加候选" aria-label="无候选" />
           : <Space direction="vertical" size="small" style={{ width: '100%' }} aria-label="影响候选列表">

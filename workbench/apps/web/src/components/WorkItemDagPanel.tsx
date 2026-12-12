@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Button, Collapse, Select, Space, Table, Tag, Typography } from 'antd';
 import {
-  ApiError, addWorkItemDependency, listWorkItemDag, removeWorkItemDependency,
+  ApiError, addWorkItemDependency, deleteWorkItem, listWorkItemDag, removeWorkItemDependency,
   type WorkItemDagView,
 } from '../api/client';
+import { ConfirmAction } from './UiPrimitives';
 
 const { Text } = Typography;
 
@@ -116,6 +117,29 @@ export function WorkItemDagPanel() {
     }
   };
 
+  // REQ-50: deletes one whole execution work item — the scheduler overlay, workspace mappings, terminal runs
+  // and both directions of its dependency edges go in one transaction, the disk worktree is never touched.
+  // A live pointer (an active workspace/scheduler row or run) is the API's 409 refusal; the graph refreshes.
+  const removeItem = async (node: WorkItemDagView['nodes'][number]): Promise<void> => {
+    if (busy !== '') return;
+    setBusy(node.id);
+    setMessage('');
+    try {
+      await deleteWorkItem(node.id);
+      if (!mounted.current) return;
+      if (pickWorkItem === node.id) setPickWorkItem(undefined);
+      if (pickDependsOn === node.id) setPickDependsOn(undefined);
+      setMessage('工作项已删除');
+      await refresh();
+    } catch (error) {
+      if (mounted.current) {
+        setMessage(error instanceof ApiError ? `删除工作项失败：${error.message}` : '删除工作项失败，请重试');
+      }
+    } finally {
+      if (mounted.current) setBusy('');
+    }
+  };
+
   const nodeOptions = (graph?.nodes ?? []).map(node => ({
     value: node.id, label: `${nodeLabel(node)}（${node.project_name}）`,
   }));
@@ -159,6 +183,13 @@ export function WorkItemDagPanel() {
                 {WORK_ITEM_STATUS_TAG[node.status]?.text ?? node.status}</Tag> },
             { title: '标题', key: 'title', render: (_: unknown, node) =>
               <Text style={{ fontSize: 12 }}>{nodeLabel(node)}</Text> },
+            { title: '操作', key: 'actions', width: 90, render: (_: unknown, node) =>
+              /* REQ-50:整删一个工作项——清空终态残留（运行/调度/工作区映射/依赖边）在确认文案里说清。 */
+              <ConfirmAction size="small" danger label="删除" okText="确认删除"
+                title={`确认删除工作项 ${nodeLabel(node)}？`}
+                description="删除该工作项及其调度任务、工作区映射、终态运行（步骤/事件/审批/作业）与双向依赖边，清空执行域终态残留，不可恢复。"
+                ariaLabel={`删除工作项 ${nodeLabel(node)}`} loading={busy === node.id}
+                disabled={busy !== ''} onConfirm={() => void removeItem(node)} /> },
           ]} />}
         {graph !== null && graph.edges.length > 0 &&
           <Space direction="vertical" size={0} aria-label="跨项目依赖边列表" style={{ width: '100%' }}>
