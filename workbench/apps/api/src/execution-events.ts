@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { ExecutionEventEnvelope, WorkbenchDatabase } from '@hulane/workbench-database';
+import { actorGuard, beforeGuard } from './query-guards.js';
 
 const DEFAULT_PAGE = 200;
 const MAX_PAGE = 1_000;
@@ -149,4 +150,19 @@ export function registerExecutionEventRoutes(app: FastifyInstance, database: () 
         (after, limit) => database().executionEvents.eventsOfJob(jobId, after, limit));
     },
   );
+
+  // REQ-47: the batch cleanup channel — everything that occurred before `before` leaves the store, the
+  // count comes back. There is deliberately no single-event delete (a one-row removal would punch a seq
+  // hole into a stream the SSE contract replays without gaps), and an emptied stream renumbers from 1 on
+  // its next append — a reconnecting reader resumes from cursor 0.
+  app.delete<{ Querystring: { before?: string; actor?: string } }>('/api/execution-events',
+    async (request, reply) => {
+      const query = request.query as { before?: string; actor?: string };
+      if (actorGuard(query.actor) === null) {
+        return reply.code(400).send({ error: 'Invalid execution event request' });
+      }
+      const before = beforeGuard(query.before);
+      if (before === null) return reply.code(400).send({ error: 'before is required and must be an ISO date' });
+      return { deleted: database().executionEvents.purgeBefore(before) };
+    });
 }

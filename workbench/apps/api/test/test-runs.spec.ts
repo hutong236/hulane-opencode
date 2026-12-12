@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -384,6 +384,52 @@ test('run reads and reports map their errors: unknown id is 404, malformed id is
       { status: 409, body: { error: 'The run has no report yet' } });
     const noReportJson = await fx.api.inject({ method: 'GET', url: `/api/test-runs/${opened.id}/report/report.json` });
     assert.equal(noReportJson.statusCode, 409);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+// REQ-47:删除终态运行是权威事实——行与 case 行清零,磁盘报告目录尽力删除,报告下载端点随后 404。
+test('deleting a finished run removes the row, the case rows and the report directory; downloads turn 404', async () => {
+  const fx = fixture();
+  try {
+    const started = await fx.api.inject({ method: 'POST', url: '/api/test-runs', payload: {} });
+    assert.equal(started.statusCode, 201);
+    const runId = (started.json() as { id: string }).id;
+    const done = await waitForTerminal(fx.api, runId);
+    assert.ok(done.run.report_dir !== null);
+    assert.ok(existsSync(done.run.report_dir!), '落盘的报告目录先在');
+    const junitBefore = await fx.api.inject({ method: 'GET', url: `/api/test-runs/${runId}/report/junit.xml` });
+    assert.equal(junitBefore.statusCode, 200);
+
+    // 一个 running 行(仓储直建,无在途执行)拒绝删除,行与状态不变。
+    const blocked = fx.database.testRuns.create({
+      suiteId: 'req-047-running-guard', suiteVersion: 3, suite: {}, suiteSha256: 'c'.repeat(64),
+      codeCommitSha: 'a'.repeat(40), contractSha256: 'b'.repeat(64),
+      transport: 'in-process', services: {},
+    });
+    const runningRefused = await fx.api.inject({ method: 'DELETE', url: `/api/test-runs/${blocked.id}?actor=alice` });
+    assert.equal(runningRefused.statusCode, 409);
+    assert.equal((runningRefused.json() as { reason: string }).reason, 'test_run_state');
+    assert.equal(fx.database.testRuns.find(blocked.id)!.status, 'running');
+
+    // 单删:204,行清零,目录消失,下载端点与详情端点随后 404,重复删 404,非 UUID 400。
+    const deleted = await fx.api.inject({ method: 'DELETE', url: `/api/test-runs/${runId}?actor=alice` });
+    assert.equal(deleted.statusCode, 204);
+    assert.equal(fx.database.testRuns.find(runId), null);
+    assert.deepEqual(fx.database.testRuns.listCases(runId), []);
+    assert.equal(existsSync(done.run.report_dir!), false, '磁盘报告目录已删除');
+    assert.equal((await fx.api.inject({ method: 'GET', url: `/api/test-runs/${runId}` })).statusCode, 404);
+    const junitAfter = await fx.api.inject({ method: 'GET', url: `/api/test-runs/${runId}/report/junit.xml` });
+    assert.equal(junitAfter.statusCode, 404);
+    const reportJsonAfter = await fx.api.inject({ method: 'GET', url: `/api/test-runs/${runId}/report/report.json` });
+    assert.equal(reportJsonAfter.statusCode, 404);
+    const repeat = await fx.api.inject({ method: 'DELETE', url: `/api/test-runs/${runId}?actor=alice` });
+    assert.equal(repeat.statusCode, 404);
+    const malformed = await fx.api.inject({ method: 'DELETE', url: '/api/test-runs/not-a-uuid?actor=alice' });
+    assert.equal(malformed.statusCode, 400);
+    const noActor = await fx.api.inject({ method: 'DELETE', url: `/api/test-runs/${blocked.id}` });
+    assert.equal(noActor.statusCode, 400);
   } finally {
     fx.cleanup();
   }

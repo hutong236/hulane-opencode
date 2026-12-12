@@ -48,6 +48,22 @@ export class JobConflictError extends Error {
   }
 }
 
+/**
+ * The deletion guard of REQ-47: only a terminal job (succeeded/failed/cancelled) leaves the queue through the
+ * delete channel. A pending/running/waiting_approval job is in flight, a needs_attention one is the recovery
+ * channel's park — deleting either would erase a live or parked execution; both refuse here and the queue's own
+ * cancel path remains the way a not-yet-terminal job stops.
+ */
+export class JobStateError extends Error {
+  constructor(message = '只有终态(succeeded/failed/cancelled)作业可删除;非终态作业请先经取消通道停止') {
+    super(message);
+    this.name = 'JobStateError';
+  }
+}
+
+/** The job states the delete and purge channels may remove; everything else is live or parked. */
+export const TERMINAL_JOB_STATES = ['succeeded', 'failed', 'cancelled'] as const;
+
 interface JobRow extends Omit<JobRecord, 'payload' | 'result' | 'cancellation_requested' | 'project_slug' | 'project_name'> {
   payload_json: string;
   result_json: string | null;
@@ -121,6 +137,16 @@ export class JobRepository {
       throw new Error('An idempotency key is 8–128 characters');
     }
     if (this.projects.find(input.projectId) === null) throw new Error('Project not found');
+    // REQ-47 归属校验（scope_question 6）：作业携带 workflowRunId 时，运行必须存在且与作业同项目——
+    // 运行删除通道按 workflow_run_id 圈定作业，跨项目孤儿作业会既删不到也清不到（BUG-46 评审发现）。
+    if (input.workflowRunId !== undefined && input.workflowRunId !== null) {
+      const run = this.db.prepare(`
+        SELECT w.project_id AS project_id FROM workflow_runs r
+        JOIN work_items w ON w.id = r.work_item_id WHERE r.id = ?
+      `).get(input.workflowRunId) as { project_id: string } | undefined;
+      if (run === undefined) throw new Error('Workflow run not found');
+      if (run.project_id !== input.projectId) throw new Error('Workflow run does not belong to this project');
+    }
     const stored = this.byIdempotencyKey(input.idempotencyKey);
     if (stored) return { job: stored, created: false };
 
@@ -371,6 +397,60 @@ export class JobRepository {
     return this.db.prepare(
       'SELECT * FROM job_attempts WHERE job_id = ? ORDER BY started_at ASC, rowid ASC',
     ).all(jobId) as AttemptRow[];
+  }
+
+  /**
+   * Deletes one terminal job (REQ-47): its attempts and its execution-event stream go with it by CASCADE,
+   * and the scheduler's execution pointer is released in the same transaction (`scheduler_tasks.execution_job_id`
+   * is RESTRICT, and settlement never nulls the column — the delete channel owns the release). A recovery
+   * finding naming the job loses its reference automatically (`job_id` is SET NULL). The read outside the
+   * transaction answers 404 and the state guard answers 409; the CAS inside keeps a job that turned
+   * non-terminal between the read and the write from being removed.
+   */
+  delete(jobId: string): boolean {
+    const row = this.db.prepare('SELECT id, state FROM jobs WHERE id = ?').get(jobId) as
+      { id: string; state: JobState } | undefined;
+    if (row === undefined) return false;
+    if (!TERMINAL_JOB_STATES.includes(row.state as (typeof TERMINAL_JOB_STATES)[number])) {
+      throw new JobStateError(`作业状态为 ${row.state},不可删除`);
+    }
+    this.db.transaction((): void => {
+      // last_dispatched_at 与 execution_job_id 同置空:schema CHECK 规定派发时刻只在执行作业存在时为真,
+      // 指针的所指被删除后,派发时刻随之失真。
+      this.db.prepare(`
+        UPDATE scheduler_tasks SET execution_job_id = NULL, last_dispatched_at = NULL WHERE execution_job_id = ?
+      `).run(jobId);
+      const changed = this.db.prepare(`
+        DELETE FROM jobs WHERE id = ? AND state IN ('succeeded','failed','cancelled')
+      `).run(jobId).changes === 1;
+      if (!changed) throw new JobStateError('作业状态在读取后发生变化,不可删除');
+    }).immediate();
+    return true;
+  }
+
+  /**
+   * Purges terminal jobs created before `before` (REQ-47), in one transaction: every referenced scheduler
+   * pointer is released first, then the rows go. `states` may narrow the set to one terminal state; anything
+   * outside the terminal set — or an empty list — is refused, so a purge can never widen beyond the terminal
+   * states. Returns the deleted count; active jobs and newer rows are never touched.
+   */
+  purgeTerminal(before: string, states: readonly JobState[] = [...TERMINAL_JOB_STATES]): number {
+    const set = [...new Set(states)];
+    if (set.length === 0 || set.some(state => !TERMINAL_JOB_STATES.includes(state as (typeof TERMINAL_JOB_STATES)[number]))) {
+      throw new JobStateError('批量清理只接受终态作业状态(succeeded/failed/cancelled)');
+    }
+    const list = set.map(state => `'${state}'`).join(',');
+    return this.db.transaction((): number => {
+      this.db.prepare(`
+        UPDATE scheduler_tasks SET execution_job_id = NULL, last_dispatched_at = NULL
+        WHERE execution_job_id IN (
+          SELECT id FROM jobs WHERE state IN (${list}) AND created_at < ?
+        )
+      `).run(before);
+      return this.db.prepare(`
+        DELETE FROM jobs WHERE state IN (${list}) AND created_at < ?
+      `).run(before).changes;
+    }).immediate();
   }
 
   private finish(

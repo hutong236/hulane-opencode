@@ -301,3 +301,47 @@ test('the workflow API: define, start a run, the advance rides the queue, the ga
     });
   } finally { await f.dispose(); }
 });
+
+// REQ-47 归属校验:enqueue 携带 workflowRunId 时,运行必须存在且与作业同项目——闭合"删不掉也清不到"的
+// 跨项目孤儿作业路径(BUG-46 评审发现)。
+test('enqueue with workflowRunId verifies the run exists and belongs to the same project', async (t) => {
+  const f = fixture();
+  try {
+    const itemId = 'd1d1d1d1-0000-4000-8000-000000000001';
+    f.database.connection.prepare(`
+      INSERT INTO work_items(id, project_id, requirement_version_id, external_key, status, created_at, updated_at)
+      VALUES (?, ?, ?, 'req-47-ownership', 'queued', ?, ?)
+    `).run(itemId, f.cmdb.id, f.versionId, new Date().toISOString(), new Date().toISOString());
+    const defined = await f.call('POST', '/api/workflows', {
+      name: 'ownership-suite', document: { steps: [{ key: 'intake', kind: 'intake' }] },
+    });
+    assert.equal(defined.status, 201);
+    const started = await f.call('POST', '/api/workflows/runs', { definitionId: defined.json().id, workItemId: itemId });
+    assert.equal(started.status, 201);
+    const runId = started.json().run.id;
+
+    // 同项目运行:入队成功。
+    const ok = await f.call('POST', '/api/jobs', {
+      kind: 'k1', projectId: f.cmdb.id, idempotencyKey: 'api-key-own-0001', workflowRunId: runId,
+    });
+    assert.equal(ok.status, 201);
+    assert.equal(ok.json().workflow_run_id, runId);
+
+    // 未知运行:404。
+    const unknown = await f.call('POST', '/api/jobs', {
+      kind: 'k1', projectId: f.cmdb.id, idempotencyKey: 'api-key-own-0002',
+      workflowRunId: '00000000-0000-0000-0000-000000000000',
+    });
+    assert.equal(unknown.status, 404);
+    assert.equal(unknown.json().error, 'Workflow run not found');
+
+    // 跨项目运行:400,reason 点名归属不符。
+    const other = f.database.projects.create({ slug: 'other-own', name: 'Other', repoRoot: '/tmp/other-own' });
+    const cross = await f.call('POST', '/api/jobs', {
+      kind: 'k1', projectId: other.id, idempotencyKey: 'api-key-own-0003', workflowRunId: runId,
+    });
+    assert.equal(cross.status, 400);
+    assert.equal(cross.json().reason, 'workflow_run_project_mismatch');
+    void content;
+  } finally { await f.dispose(); }
+});

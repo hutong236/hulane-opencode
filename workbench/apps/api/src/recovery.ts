@@ -4,6 +4,7 @@ import {
   RecoveryConflictError, WorkflowStepConflictError, WorkbenchDatabase,
   type RecoveryClassification, type RecoveryResolution, type RecoveryScope, type RecoveryStatus,
 } from '@hulane/workbench-database';
+import { actorGuard, beforeGuard, nameListGuard } from './query-guards.js';
 
 /** The next advance rides the job queue (the approval API's own import shape — the page is never the owner). */
 const enqueueAdvance = async (
@@ -261,6 +262,39 @@ export function registerRecoveryRoutes(app: FastifyInstance, database: () => Wor
         return reply.code(200).send({
           run_id: request.params.runId, status: live?.status ?? 'unknown', applied,
         });
+      } catch (error) { return failure(reply, error); }
+    });
+
+  // REQ-47: deletes one finding in any status — open included, by the owner's all-resources-deletable
+  // ruling. A parked run keeps its park: its only exit stays the controlled resume route above. The
+  // finding's frozen facts and disposal history go with the row.
+  app.delete<{ Params: { id: string }; Querystring: { actor?: string } }>('/api/recovery/operations/:id',
+    async (request, reply) => {
+      if (!UUID.test(request.params.id)) return reply.code(400).send({ error: 'Invalid recovery operation ID' });
+      if (actorGuard((request.query as { actor?: string }).actor) === null) {
+        return reply.code(400).send({ error: 'Invalid recovery request' });
+      }
+      try {
+        return database().recovery.deleteOperation(request.params.id)
+          ? reply.code(204).send()
+          : reply.code(404).send({ error: 'Recovery operation not found' });
+      } catch (error) { return failure(reply, error); }
+    });
+
+  // REQ-47: the disposed findings' batch purge — resolved/dismissed only; `status=open` is a 400, because a
+  // batch channel must never blanket-erase undisposed crash discoveries; `before` required.
+  app.delete<{ Querystring: { status?: string; before?: string; actor?: string } }>('/api/recovery/operations',
+    async (request, reply) => {
+      const query = request.query as { status?: string; before?: string; actor?: string };
+      if (actorGuard(query.actor) === null) return reply.code(400).send({ error: 'Invalid recovery request' });
+      const statuses = nameListGuard(query.status, ['resolved', 'dismissed']) as RecoveryStatus[] | null;
+      if (statuses === null) {
+        return reply.code(400).send({ error: 'Unknown recovery status' });
+      }
+      const before = beforeGuard(query.before);
+      if (before === null) return reply.code(400).send({ error: 'before is required and must be an ISO date' });
+      try {
+        return { deleted: database().recovery.purgeDisposed(before, statuses) };
       } catch (error) { return failure(reply, error); }
     });
 }

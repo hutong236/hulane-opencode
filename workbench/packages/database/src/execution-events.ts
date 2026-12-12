@@ -137,6 +137,19 @@ export class ExecutionEventRepository {
     return this.count('job_id = ? AND run_id IS NULL', jobId);
   }
 
+  /**
+   * The batch cleanup channel of REQ-47: every event that occurred before `before` leaves the store. There is
+   * deliberately no single-event delete — a one-row removal would punch a `seq` hole into a stream the SSE
+   * contract replays without gaps. Because a stream's `seq` is allocated as its own in-transaction
+   * MAX(seq)+1, a stream the purge emptied simply renumbers from 1 on its next append; existing streams keep
+   * their strict increase and the UNIQUE constraints hold.
+   */
+  purgeBefore(before: string): number {
+    return this.db.transaction((): number =>
+      this.db.prepare('DELETE FROM execution_events WHERE occurred_at < ?').run(before).changes,
+    ).immediate();
+  }
+
   /** The highest `seq` of a stream, or 0 when it has none — a reader's first cursor. */
   lastSeqOfRun(runId: string): number {
     return this.lastSeq('SELECT COALESCE(MAX(seq), 0) AS seq FROM execution_events WHERE run_id = ?', runId);

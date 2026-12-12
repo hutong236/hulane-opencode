@@ -209,6 +209,51 @@ export class TestRunRepository {
     return rows.map(runOf);
   }
 
+  /**
+   * Deletes one finished test run (REQ-47): only succeeded/failed/error rows leave — a running run refuses,
+   * its in-flight execution untouched. The run's per-case rows go with it by CASCADE. The repository reads and
+   * returns the run's report directory but never touches the disk: row deletion is the authority, and the
+   * best-effort directory removal belongs to the route layer.
+   */
+  delete(id: string): { reportDir: string | null } {
+    const row = this.find(id);
+    if (row === null) throw new Error(`Test run not found: ${id}`);
+    if (row.status === 'running') {
+      throw new TestRunConflictError(`Test run ${id} is still running; only a finished run can be deleted`);
+    }
+    const reportDir = this.connection.transaction((): string | null => {
+      const collected = this.connection.prepare('SELECT report_dir FROM test_runs WHERE id = ?').get(id) as
+        { report_dir: string | null };
+      const changed = this.connection.prepare(`
+        DELETE FROM test_runs WHERE id = ? AND status IN ('succeeded','failed','error')
+      `).run(id).changes === 1;
+      if (!changed) throw new TestRunConflictError(`Test run ${id} changed after it was read; not deleted`);
+      return collected.report_dir;
+    }).immediate();
+    return { reportDir };
+  }
+
+  /**
+   * Purges finished runs created before `before` (REQ-47), case rows cascading. Running rows never enter the
+   * batch, whatever their age. The report directories are returned for the route layer's best-effort removal —
+   * the repository stays off the disk. Returns the deleted count and the directories to clean.
+   */
+  purgeFinished(before: string): { deleted: number; reportDirs: string[] } {
+    return this.connection.transaction((): { deleted: number; reportDirs: string[] } => {
+      const rows = this.connection.prepare(`
+        SELECT report_dir FROM test_runs
+        WHERE status IN ('succeeded','failed','error') AND created_at < ?
+      `).all(before) as Array<{ report_dir: string | null }>;
+      const deleted = this.connection.prepare(`
+        DELETE FROM test_runs WHERE status IN ('succeeded','failed','error') AND created_at < ?
+      `).run(before).changes;
+      return {
+        deleted,
+        reportDirs: rows.map(row => row.report_dir).filter((dir): dir is string => dir !== null),
+      };
+    }).immediate();
+  }
+
   find(id: string): TestRunRecord | null {
     const row = this.connection.prepare('SELECT * FROM test_runs WHERE id = ?').get(id) as RunRow | undefined;
     return row === undefined ? null : runOf(row);

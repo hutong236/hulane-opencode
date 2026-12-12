@@ -102,6 +102,9 @@ export interface RoundOutcome {
 /** The queue states that keep a run's execution channel alive (an advance or a delegate still moving). */
 const LIVE_JOB_STATES = "('pending','running','waiting_approval')";
 
+/** The task states the delete and purge channels (REQ-47) may remove; every other state is active. */
+export const TERMINAL_TASK_STATES = ['failed', 'cancelled', 'completed'] as const;
+
 interface TaskRow extends Omit<SchedulerTaskRecord, 'project_slug' | 'project_name'> {
   project_slug: string;
   project_name: string;
@@ -230,6 +233,45 @@ export class SchedulerRepository {
     return (this.db.prepare(
       'SELECT * FROM scheduler_task_events WHERE task_id = ? ORDER BY created_at ASC, rowid ASC',
     ).all(taskId) as EventRow[]).map(eventOf);
+  }
+
+  /**
+   * Deletes one terminal task (REQ-47): only failed/cancelled/completed rows leave the schedule — an active
+   * task cannot disappear through the delete channel, and a scheduling round would trip over the hole. The
+   * task's event rows go with it by CASCADE; the rounds themselves never read a deleted row, so a terminal
+   * row's deletion is invisible to scheduling. `recovery_operations.task_id` releases automatically (SET NULL).
+   */
+  deleteTask(id: string): boolean {
+    const row = this.db.prepare('SELECT id, state FROM scheduler_tasks WHERE id = ?').get(id) as
+      { id: string; state: SchedulerTaskState } | undefined;
+    if (row === undefined) return false;
+    if (!TERMINAL_TASK_STATES.includes(row.state as (typeof TERMINAL_TASK_STATES)[number])) {
+      throw new SchedulerStateError(`任务状态为 ${row.state},活跃任务不可删除`);
+    }
+    return this.db.transaction((): boolean => {
+      const changed = this.db.prepare(`
+        DELETE FROM scheduler_tasks WHERE id = ? AND state IN ('failed','cancelled','completed')
+      `).run(id).changes === 1;
+      if (!changed) throw new SchedulerStateError('任务状态在读取后发生变化,不可删除');
+      return true;
+    }).immediate();
+  }
+
+  /**
+   * Purges terminal tasks created before `before` (REQ-47), event rows cascading with them. `states` may
+   * narrow the set within the terminal states; anything active — or an empty list — is refused. Returns the
+   * deleted count; active tasks and newer rows are never touched.
+   */
+  purgeTerminal(before: string, states: readonly SchedulerTaskState[] = [...TERMINAL_TASK_STATES]): number {
+    const set = [...new Set(states)];
+    if (set.length === 0 ||
+        set.some(state => !TERMINAL_TASK_STATES.includes(state as (typeof TERMINAL_TASK_STATES)[number]))) {
+      throw new SchedulerStateError('批量清理只接受终态任务状态(failed/cancelled/completed)');
+    }
+    const list = set.map(state => `'${state}'`).join(',');
+    return this.db.prepare(`
+      DELETE FROM scheduler_tasks WHERE state IN (${list}) AND created_at < ?
+    `).run(before).changes;
   }
 
   /**

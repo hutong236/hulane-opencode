@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { FastifyInstance } from 'fastify';
@@ -9,6 +9,7 @@ import {
   INJECTION_MODES, SERVICES_SCHEMA_VERSIONS, contractSha256Of, executeTestRun, getSuite, suiteSha256,
   workbenchHeadSha, type InjectionMode,
 } from './integration-tests/runner.js';
+import { actorGuard, beforeGuard } from './query-guards.js';
 
 /**
  * The integration test run API (WB-023): start a suite run, list the runs, read one run with its per-case
@@ -39,6 +40,20 @@ function runView(run: TestRunRecord): Record<string, unknown> {
 
 function caseView(row: TestRunCaseRecord): Record<string, unknown> {
   return { ...row };
+}
+
+/**
+ * The report directory's best-effort removal (REQ-47): the row deletion is the authority, so a failing
+ * directory removal only warns — it never fails the request. The error is folded for the log: no local path
+ * travels with it.
+ */
+function removeReportDir(app: FastifyInstance, dir: string): void {
+  try {
+    rmSync(dir, { recursive: true, force: true });
+  } catch (error) {
+    app.log.warn({ reason: error instanceof Error ? error.message : String(error) },
+      'test run report directory removal failed; the row deletion stands');
+  }
 }
 
 /** Serves one report file after re-verifying its sha256 against the stored one; bytes only, never a path. */
@@ -131,4 +146,40 @@ export function registerTestRunRoutes(
 
   reportReply(app, database, 'junit.xml');
   reportReply(app, database, 'report.json');
+
+  // REQ-47: deletes one finished run — its case rows cascade and its report directory is removed
+  // best-effort (a failure warns, the row deletion stands). A running run is a 409 with its in-flight
+  // execution untouched; a non-UUID id is a 400, an unknown or already-deleted one a 404.
+  app.delete<{ Params: { id: string }; Querystring: { actor?: string } }>('/api/test-runs/:id',
+    async (request, reply) => {
+      const id = request.params.id;
+      if (!UUID.test(id)) return reply.code(400).send({ error: 'Invalid test run ID' });
+      if (actorGuard((request.query as { actor?: string }).actor) === null) {
+        return reply.code(400).send({ error: 'Invalid test run request' });
+      }
+      try {
+        const { reportDir } = database().testRuns.delete(id);
+        if (reportDir !== null) removeReportDir(app, reportDir);
+        return reply.code(204).send();
+      } catch (error) {
+        if (error instanceof TestRunConflictError) {
+          return reply.code(409).send({ error: error.message, reason: 'test_run_state' });
+        }
+        const message = error instanceof Error ? error.message : '';
+        if (message.startsWith('Test run not found')) return reply.code(404).send({ error: 'Test run not found' });
+        return reply.code(400).send({ error: 'Invalid test run request' });
+      }
+    });
+
+  // REQ-47: the finished runs' batch purge — running rows never enter it whatever their age; `before`
+  // required. Each purged run's report directory gets the same best-effort removal.
+  app.delete<{ Querystring: { before?: string; actor?: string } }>('/api/test-runs', async (request, reply) => {
+    const query = request.query as { before?: string; actor?: string };
+    if (actorGuard(query.actor) === null) return reply.code(400).send({ error: 'Invalid test run request' });
+    const before = beforeGuard(query.before);
+    if (before === null) return reply.code(400).send({ error: 'before is required and must be an ISO date' });
+    const { deleted, reportDirs } = database().testRuns.purgeFinished(before);
+    for (const dir of reportDirs) removeReportDir(app, dir);
+    return { deleted };
+  });
 }

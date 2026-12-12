@@ -305,6 +305,36 @@ export class WorkspaceRepository {
     }).immediate();
   }
 
+  /**
+   * Hard-deletes one workspace mapping row (REQ-47): only a `removed` row — the soft-deleted history a
+   * finished cleanup leaves behind — leaves the table. An active row refuses here and points at the
+   * controlled cleanup flow (confirm-cleanup → markRemoved → this delete); the row's event history goes with
+   * it by CASCADE, and the worktree on disk is never touched — the BUG-46 trade (unregistering never cleans
+   * the filesystem), accepted again by the owner's ruling together with the orphaned worktree directory.
+   */
+  deleteRemoved(id: string): boolean {
+    const row = this.find(id);
+    if (row === null) return false;
+    if (row.state !== 'removed') {
+      throw new WorkspaceStateError(
+        `工作区状态为 ${row.state},仅 removed 行可硬删除;活动工作区请走受控清理流程(确认清理 → markRemoved → 硬删)`);
+    }
+    this.db.transaction((): void => {
+      const changed = this.db.prepare(
+        "DELETE FROM work_item_workspaces WHERE id = ? AND state = 'removed'",
+      ).run(id).changes === 1;
+      if (!changed) throw new WorkspaceStateError('工作区状态在读取后发生变化,不可删除');
+    }).immediate();
+    return true;
+  }
+
+  /** Purges removed rows created before `before` (REQ-47), event rows cascading; disk untouched. Returns the count. */
+  purgeRemoved(before: string): number {
+    return this.db.prepare(`
+      DELETE FROM work_item_workspaces WHERE state = 'removed' AND created_at < ?
+    `).run(before).changes;
+  }
+
   /** One workspace row, or null. */
   find(id: string): WorkspaceRecord | null {
     const row = this.db.prepare(`SELECT ${COLUMNS} FROM work_item_workspaces WHERE id = ?`).get(id) as
