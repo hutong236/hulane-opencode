@@ -92,11 +92,14 @@ export class ProjectRepository {
   /**
    * Removes the registration row together with the project-scoped execution domain: its jobs (and attempts),
    * execution work items, their workflow runs (steps, events, approvals, gate decisions), the per-project
-   * subtask and work-item-link rows, and the dispatch edges into them — all in one transaction, children
-   * first. Bound workflow drafts are unbound (`project_id = NULL`), never deleted: a draft is a global user
-   * asset and its project reference is only a publish-time environment seed. Requirement-domain data
-   * (requirements, versions, diffs) is never touched: a requirement outlives any one project. Never accesses
-   * the repository filesystem.
+   * subtask and work-item-link rows, the scheduler tasks, the recovery findings and the workspace mappings,
+   * and the dispatch edges into them — all in one transaction, children first. Workspace rows go with the
+   * unregister (removed history rows included), and the worktree on disk is not cleaned up: unregistering
+   * never touches the filesystem, and refusing to unregister while workspace rows exist would make every
+   * project that ever used a workspace impossible to unregister. Bound workflow drafts are unbound
+   * (`project_id = NULL`), never deleted: a draft is a global user asset and its project reference is only a
+   * publish-time environment seed. Requirement-domain data (requirements, versions, diffs) is never touched:
+   * a requirement outlives any one project. Never accesses the repository filesystem.
    */
   delete(id: string): boolean {
     const exists = this.db.prepare('SELECT id FROM projects WHERE id = ?').get(id);
@@ -106,6 +109,14 @@ export class ProjectRepository {
       // 解绑，否则删除带绑定草稿的项目会 500。CASCADE 被明确排除：草稿是全局用户资产，project_id
       // 仅作发布期环境发现种子，静默删除用户草稿违反 fail-closed 取向——解绑保留草稿。
       this.db.prepare('UPDATE workflow_drafts SET project_id = NULL WHERE project_id = ?').run(id);
+      // v15/v16/v17 补口：三张对 projects/work_items/jobs/runs 带 RESTRICT 的表，注销时随执行域清除。
+      // 三表均带 NOT NULL project_id 且与工作项严格同域（scheduler submit 与 workspace create 均校验），
+      // 按 project_id 圈定即完备；先于 jobs / workflow_runs / work_items / projects 删除，
+      // 一次性满足全部 RESTRICT 失效顺序（scheduler_tasks.execution_job_id→jobs、
+      // recovery_operations.run_id→workflow_runs、work_item_workspaces.work_item_id→work_items）。
+      this.db.prepare('DELETE FROM recovery_operations WHERE project_id = ?').run(id);
+      this.db.prepare('DELETE FROM scheduler_tasks WHERE project_id = ?').run(id);
+      this.db.prepare('DELETE FROM work_item_workspaces WHERE project_id = ?').run(id);
       // 项目自己的执行工作项上的审批与运行（含步骤/事件）：先删子表，再删运行
       this.db.prepare(`
         DELETE FROM approvals WHERE run_id IN (

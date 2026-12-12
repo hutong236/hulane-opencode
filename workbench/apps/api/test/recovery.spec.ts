@@ -223,8 +223,15 @@ test('a job finding resolution re-queues exactly that job; the repository confli
     assert.equal(recorded.status, 200);
     assert.deepEqual(recorded.json<{ applied: string[] }>().applied, [],
       'workspace remediation rides the workspace channels; the decision is recorded alone');
-    // The repository refuses the delete of a project a finding still references.
-    assert.throws(() => f.database.projects.delete(f.project.id), /FOREIGN KEY constraint/);
+    // BUG-46: the unregister cascades — even with a pending workspace finding riding this project, the
+    // delete succeeds and the project-scoped recovery rows (and workspace mappings) go with it.
+    assert.equal(f.database.projects.delete(f.project.id), true);
+    assert.equal((f.database.connection.prepare(
+      'SELECT COUNT(*) AS n FROM recovery_operations WHERE project_id = ?').get(f.project.id) as
+      { n: number }).n, 0);
+    assert.equal((f.database.connection.prepare(
+      'SELECT COUNT(*) AS n FROM work_item_workspaces WHERE project_id = ?').get(f.project.id) as
+      { n: number }).n, 0);
   } finally { await f.dispose(); }
 });
 

@@ -355,3 +355,103 @@ test('unregistering a project purges its execution domain and keeps the requirem
     assert.deepEqual(after, { wi: 0, jobs: 0, st: 0, runs: 0, req: 1 });
   } finally { f.dispose(); }
 });
+
+test('unregistering a project also purges scheduler, workspace and recovery rows', () => {
+  const f = fixture('wb-wf-unregister-cascade-');
+  try {
+    // 项目 A 的调度任务与工作区映射（同一执行工作项），再加一条运行供 recovery 的 workflow_run 目标
+    const { task } = f.database.scheduler.submit({ workItemId: f.itemId, actor: 'alice' });
+    const workspace = f.database.workspaces.create({
+      projectId: f.cmdb.id, workItemId: f.itemId, hulaneWorkItemId: 'REQ-901',
+      repoRoot: f.cmdb.repo_root, actor: 'worker',
+    });
+    const definition = f.database.workflows.createDefinition('cascade-purge-flow', {
+      steps: [{ key: 'intake', kind: 'intake' }],
+    }).definition;
+    const { run } = f.database.workflows.createRun(definition.id, f.itemId);
+    // 三条 recovery finding：scope 分别覆盖 run / task / workspace 三个目标
+    f.database.recovery.createFinding({
+      projectId: f.cmdb.id, scope: 'workflow_run', runId: run.id,
+      local: { attempt: 1 }, classification: 'needs_attention', actor: 'recovery-reconcile',
+    });
+    f.database.recovery.createFinding({
+      projectId: f.cmdb.id, scope: 'scheduler_task', taskId: task.id,
+      local: {}, classification: 'needs_attention', actor: 'recovery-reconcile',
+    });
+    f.database.recovery.createFinding({
+      projectId: f.cmdb.id, scope: 'workspace', workspaceId: workspace.id,
+      local: {}, classification: 'needs_attention', actor: 'recovery-reconcile',
+    });
+    // 绑定项目 A 的草稿：注销时应仅解绑（project_id = NULL），不删除
+    const draft = f.database.workflowDesigner.createDraft({
+      name: 'cascade-draft', source: 'blank', actor: 'alice', projectId: f.cmdb.id,
+    });
+    assert.equal(draft.project_id, f.cmdb.id);
+
+    // 隔离项目 B：自己的执行工作项（subtasks 全公开 API 链）+ 调度任务 + 工作区映射
+    const monitor = f.database.projects.create({ slug: 'monitor', name: 'Monitor', repoRoot: '/tmp/monitor' });
+    const analyzed = f.database.impactAnalyses.analyze(f.requirementId, f.versionId);
+    f.database.impactAnalyses.addCandidate(analyzed.analysis.id, monitor.id, ['验收'], 'manual');
+    const candidate = f.database.impactAnalyses.candidatesOf(analyzed.analysis.id)
+      .find(row => row.project_id === monitor.id)!;
+    f.database.impactAnalyses.setCandidateStatus(analyzed.analysis.id, candidate.id, candidate.revision, 'approved');
+    const drafted = f.database.subtasks.draft(f.requirementId, f.versionId,
+      [{ projectId: monitor.id, title: 'Monitor 侧子任务', objective: '隔离观察' }], 'alice');
+    const confirmed = f.database.subtasks.dispatch(f.requirementId, f.versionId, 'cascade-purge-dispatch-01',
+      [{ subtaskId: drafted.subtasks[0]!.id, expectedRevision: drafted.subtasks[0]!.revision }], 'alice');
+    const confirmedTask = confirmed.subtasks[0]!;
+    f.database.subtasks.queue(confirmedTask.id, confirmedTask.revision, 'alice');
+    const monitorItemId = (f.database.connection.prepare(
+      'SELECT id FROM work_items WHERE external_key = ?').get(confirmedTask.id) as { id: string }).id;
+    f.database.scheduler.submit({ workItemId: monitorItemId, actor: 'alice' });
+    f.database.workspaces.create({
+      projectId: monitor.id, workItemId: monitorItemId, hulaneWorkItemId: 'REQ-901',
+      repoRoot: monitor.repo_root, actor: 'worker',
+    });
+
+    // 注销前：A 的三表与需求域都在位
+    const before = f.database.connection.prepare(`
+      SELECT
+        (SELECT COUNT(*) FROM scheduler_tasks WHERE project_id = ?) AS sched,
+        (SELECT COUNT(*) FROM work_item_workspaces WHERE project_id = ?) AS ws,
+        (SELECT COUNT(*) FROM recovery_operations WHERE project_id = ?) AS rec,
+        (SELECT COUNT(*) FROM requirements WHERE id = ?) AS req,
+        (SELECT COUNT(*) FROM requirement_versions WHERE requirement_id = ?) AS versions,
+        (SELECT COUNT(*) FROM workflow_drafts WHERE id = ?) AS drafts
+    `).get(f.cmdb.id, f.cmdb.id, f.cmdb.id, f.requirementId, f.requirementId, draft.id);
+    assert.deepEqual(before, { sched: 1, ws: 1, rec: 3, req: 1, versions: 1, drafts: 1 });
+
+    assert.equal(f.database.projects.delete(f.cmdb.id), true);
+
+    // 注销后：A 作用域三表与工作项归零；两事件表随 CASCADE 只剩 B 各自的 1 条
+    const after = f.database.connection.prepare(`
+      SELECT
+        (SELECT COUNT(*) FROM scheduler_tasks WHERE project_id = ?) AS sched,
+        (SELECT COUNT(*) FROM work_item_workspaces WHERE project_id = ?) AS ws,
+        (SELECT COUNT(*) FROM recovery_operations WHERE project_id = ?) AS rec,
+        (SELECT COUNT(*) FROM work_items WHERE project_id = ?) AS wi,
+        (SELECT COUNT(*) FROM scheduler_task_events) AS schedEvents,
+        (SELECT COUNT(*) FROM work_item_workspace_events) AS wsEvents
+    `).get(f.cmdb.id, f.cmdb.id, f.cmdb.id, f.cmdb.id);
+    assert.deepEqual(after, { sched: 0, ws: 0, rec: 0, wi: 0, schedEvents: 1, wsEvents: 1 });
+
+    // 隔离：B 的调度任务、工作区映射与 work_items 计数不变
+    const kept = f.database.connection.prepare(`
+      SELECT
+        (SELECT COUNT(*) FROM scheduler_tasks WHERE project_id = ?) AS sched,
+        (SELECT COUNT(*) FROM work_item_workspaces WHERE project_id = ?) AS ws,
+        (SELECT COUNT(*) FROM work_items WHERE project_id = ?) AS wi
+    `).get(monitor.id, monitor.id, monitor.id);
+    assert.deepEqual(kept, { sched: 1, ws: 1, wi: 1 });
+
+    // 需求域保留；workflow_drafts 仅解绑
+    const domain = f.database.connection.prepare(`
+      SELECT
+        (SELECT COUNT(*) FROM requirements WHERE id = ?) AS req,
+        (SELECT COUNT(*) FROM requirement_versions WHERE requirement_id = ?) AS versions,
+        (SELECT COUNT(*) FROM workflow_drafts WHERE id = ?) AS drafts,
+        (SELECT COUNT(*) FROM workflow_drafts WHERE id = ? AND project_id IS NULL) AS unbound
+    `).get(f.requirementId, f.requirementId, draft.id, draft.id);
+    assert.deepEqual(domain, { req: 1, versions: 1, drafts: 1, unbound: 1 });
+  } finally { f.dispose(); }
+});
