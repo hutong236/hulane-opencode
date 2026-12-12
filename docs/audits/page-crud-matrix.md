@@ -155,3 +155,5 @@ CASCADE 与 SET NULL 仅用于明确的从属表（如 execution_events、job_at
 - 移除审计触发器 = 放弃 4 张表（requirement_versions、requirement_acceptance_reports、workflow_publish_events、config_write_events）的不可变保证，属业主明确选择，PR 与文档须明示。
 - workflow_runs 删除需先解决 jobs.workflow_run_id 的 RESTRICT（顺序 approvals → jobs → runs）。
 - config_write_events 清空后审计链不可回溯，由同一业主决策覆盖。
+
+**C3 交付备注(REQ-49,2026-12-12)**:第三节 C3 行的后端已交付——v23 `requirement_domain_deletable` 实际移除四触发器为 `requirement_versions_no_update/no_delete` 与 `requirement_acceptance_reports_no_update/no_delete`(workflow_publish_events / config_write_events 触发器归 C4 未动);需求整删/work_items 真 DELETE/impact 分析删除三通道 409 reason 见 `openspec/changes/archive/REQ-49/decisions.md`;前端入口随 C3b。

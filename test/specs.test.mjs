@@ -147,7 +147,7 @@ test("dogfood specs in this repository pass their own validator", () => {
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  assert.deepEqual(capabilities, ["hulane-execution-discipline", "hulane-release-workflow", "hulane-spec-layer", "hulane-work-item-lifecycle", "workbench-api-hardening", "workbench-approval-center", "workbench-code-evidence", "workbench-config-management", "workbench-crash-recovery", "workbench-cross-project-dag", "workbench-cross-project-scheduler", "workbench-execution-event-stream", "workbench-hulane-diagnostics", "workbench-integration-test-runner", "workbench-job-queue-runtime", "workbench-opencode-executor", "workbench-requirement-acceptance", "workbench-requirement-subtasks", "workbench-work-item-sync", "workbench-workflow-engine", "workbench-workspace-manager"]);
+  assert.deepEqual(capabilities, ["hulane-execution-discipline", "hulane-release-workflow", "hulane-spec-layer", "hulane-work-item-lifecycle", "workbench-api-hardening", "workbench-approval-center", "workbench-code-evidence", "workbench-config-management", "workbench-crash-recovery", "workbench-cross-project-dag", "workbench-cross-project-scheduler", "workbench-execution-event-stream", "workbench-hulane-diagnostics", "workbench-integration-test-runner", "workbench-job-queue-runtime", "workbench-opencode-executor", "workbench-requirement-acceptance", "workbench-requirement-registry", "workbench-requirement-subtasks", "workbench-work-item-sync", "workbench-workflow-engine", "workbench-workspace-manager"]); // REQ-49: capabilities 字母序插 workbench-requirement-registry
   const requirementCounts = {};
   for (const capability of capabilities) {
     const spec = validateSpecFile(
@@ -198,7 +198,12 @@ test("dogfood specs in this repository pass their own validator", () => {
   // REQ-11(WB-016)跨项目任务 DAG:五个需求、十个场景(存在性与禁自引用/加边即环校验留审计/
   //   查询拓扑序无本地路径/坏图如实不伪报/删除保护+队列语义不变,按实读代码校准);
   //   REQ-17(WB-018)MODIFIED 末位需求(正文替换+新增派发消费场景,delta 未提及的既有场景保留)需求数不变
-  assert.equal(requirementCounts["workbench-cross-project-dag"], 5);
+  // REQ-49(C3 需求域删除)执行工作项受控删除通道 +1(2 场景,ADDED),需求数 5→6;
+  //   被依赖保护需求 MODIFIED 整块替换(直库语义改写+删除通道清双边边,两个既有队列场景保留)需求数不变
+  assert.equal(requirementCounts["workbench-cross-project-dag"], 6);
+  // REQ-49(C3 需求域删除)需求登记域新能力:两个需求、六个场景(需求整删 4 + 影响分析删除 2,
+  //   按 Gate A delta 正文逐字校准,见 archive/REQ-49/decisions.md D9)
+  assert.equal(requirementCounts["workbench-requirement-registry"], 2);
   // REQ-17(WB-018)跨项目调度:新能力九个需求、十八个场景(显式提交持久化/派发时依赖强制/快照唯一
   //   权威/单写者与配额/公平防饥饿/取消暂停重试/决策可审计/API 受控暴露/运行态视图,按 Gate A delta
   //   正文逐字校准——包首"ADDED 8R"计数与正文 9 需求不符,以正文为准,见 REQ-17 decisions.md D7)
@@ -259,7 +264,9 @@ test("dogfood specs in this repository pass their own validator", () => {
     .map((entry) => entry.name)
     .sort();
   // REQ-47(C2 执行域清理)归档 1 包落位(工单 REQ-47 与归档目录同号),archivedIds 钉扎 +REQ-47
-  assert.deepEqual(archivedIds, ["REQ-1", "REQ-11", "REQ-12", "REQ-13", "REQ-14", "REQ-15", "REQ-16", "REQ-17", "REQ-18", "REQ-19", "REQ-20", "REQ-21", "REQ-22", "REQ-23", "REQ-24", "REQ-25", "REQ-26", "REQ-27", "REQ-28", "REQ-29", "REQ-3", "REQ-30", "REQ-31", "REQ-32", "REQ-4", "REQ-47", "REQ-5", "REQ-6", "REQ-7", "REQ-8", "REQ-9"]);
+  // REQ-49(C3 需求域删除)归档 1 包落位(工单 REQ-49 与归档目录同号;REQ-48 已被 C2b 占用,
+  //   归档号按批复修正为 REQ-49,见 archive/REQ-49/decisions.md D2),archivedIds 钉扎 +REQ-49
+  assert.deepEqual(archivedIds, ["REQ-1", "REQ-11", "REQ-12", "REQ-13", "REQ-14", "REQ-15", "REQ-16", "REQ-17", "REQ-18", "REQ-19", "REQ-20", "REQ-21", "REQ-22", "REQ-23", "REQ-24", "REQ-25", "REQ-26", "REQ-27", "REQ-28", "REQ-29", "REQ-3", "REQ-30", "REQ-31", "REQ-32", "REQ-4", "REQ-47", "REQ-49", "REQ-5", "REQ-6", "REQ-7", "REQ-8", "REQ-9"]);
   // REQ-7 的 delta 是首个 MODIFIED 归档:两个能力各一个 MODIFIED 组;
   // REQ-11 的 delta:新能力四个 ADDED + 两个能力各展期一个 MODIFIED 条目;
   // REQ-1 的 delta 是追溯性补规格:两个 workbench 能力合并为一个 ADDED 组;
@@ -285,7 +292,10 @@ test("dogfood specs in this repository pass their own validator", () => {
   // REQ-47 的 delta:C2 执行域清理,八能力同包——每能力 1 条 ADDED 需求(八个 ADDED 组,
   //   组序按 delta 文件内出现序:作业队列/工作流引擎/审批中心/执行事件流/集成测试运行器/
   //   跨项目调度/崩溃恢复/工作区管理;工单 REQ-47 与归档目录同号,见其 decisions.md)
-  const expectedGroups = { "REQ-1": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-12": ["ADDED"], "REQ-13": ["ADDED"], "REQ-14": ["ADDED", "MODIFIED"], "REQ-15": ["ADDED"], "REQ-16": ["ADDED", "MODIFIED"], "REQ-17": ["ADDED", "MODIFIED"], "REQ-18": ["ADDED", "MODIFIED"], "REQ-19": ["ADDED"], "REQ-20": ["ADDED"], "REQ-21": ["ADDED"], "REQ-22": ["ADDED"], "REQ-23": ["MODIFIED", "ADDED"], "REQ-24": ["ADDED"], "REQ-25": ["MODIFIED", "ADDED"], "REQ-26": ["MODIFIED", "ADDED"], "REQ-27": ["MODIFIED", "ADDED"], "REQ-28": ["MODIFIED", "ADDED", "MODIFIED"], "REQ-29": ["ADDED"], "REQ-3": ["ADDED"], "REQ-30": ["ADDED"], "REQ-32": ["MODIFIED", "MODIFIED", "MODIFIED", "ADDED"], "REQ-4": ["ADDED"], "REQ-47": ["ADDED", "ADDED", "ADDED", "ADDED", "ADDED", "ADDED", "ADDED", "ADDED"], "REQ-5": ["ADDED"], "REQ-6": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-8": ["ADDED", "MODIFIED"], "REQ-9": ["ADDED"] };
+  // REQ-49 的 delta:C3 需求域删除,三能力同包——registry 1 组 ADDED(2 需求)/acceptance 1 组
+  //   MODIFIED(2 需求)/dag MODIFIED(1 需求)+ADDED(1 需求),组序按 delta 文件内出现序
+  //   (validateDeltaSpec 实测,见 archive/REQ-49/decisions.md D9;工单 REQ-49 与归档目录同号)
+  const expectedGroups = { "REQ-1": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-12": ["ADDED"], "REQ-13": ["ADDED"], "REQ-14": ["ADDED", "MODIFIED"], "REQ-15": ["ADDED"], "REQ-16": ["ADDED", "MODIFIED"], "REQ-17": ["ADDED", "MODIFIED"], "REQ-18": ["ADDED", "MODIFIED"], "REQ-19": ["ADDED"], "REQ-20": ["ADDED"], "REQ-21": ["ADDED"], "REQ-22": ["ADDED"], "REQ-23": ["MODIFIED", "ADDED"], "REQ-24": ["ADDED"], "REQ-25": ["MODIFIED", "ADDED"], "REQ-26": ["MODIFIED", "ADDED"], "REQ-27": ["MODIFIED", "ADDED"], "REQ-28": ["MODIFIED", "ADDED", "MODIFIED"], "REQ-29": ["ADDED"], "REQ-3": ["ADDED"], "REQ-30": ["ADDED"], "REQ-32": ["MODIFIED", "MODIFIED", "MODIFIED", "ADDED"], "REQ-4": ["ADDED"], "REQ-47": ["ADDED", "ADDED", "ADDED", "ADDED", "ADDED", "ADDED", "ADDED", "ADDED"], "REQ-49": ["ADDED", "MODIFIED", "MODIFIED", "ADDED"], "REQ-5": ["ADDED"], "REQ-6": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-8": ["ADDED", "MODIFIED"], "REQ-9": ["ADDED"] };
   // REQ-31 是首个 design-only 归档(REQ-42 project_task 执行通道权限链设计文档,业主 R1–R5 批准):
   //   仅 proposal.md + decisions.md,无 delta spec——设计-only 交付 specs 零改动,
   //   不参与 delta 组校验(工单号 42 与归档目录号解耦:实查 archive max=REQ-30,落位 max+1=REQ-31,

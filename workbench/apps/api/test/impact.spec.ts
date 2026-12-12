@@ -299,3 +299,54 @@ test('the AI recommendation degrades without any held server', async (t) => {
   assert.deepEqual((answered.json().added as Array<{ project_slug: string }>).map(row => row.project_slug), ['cmdb']);
 });
 
+
+// REQ-49: the whole-analysis delete route. An analysis not under the route's requirement is the
+// analysisOf convention's 404; a subtask still bound to the analysis is a 409 with a `reason` field;
+// the candidates go with the analysis; a re-analysis afterwards starts from the rules again.
+test('analysis DELETE answers 400/404/409 subtask_binding and 204, and a re-analysis starts fresh', async () => {
+  const h = fixture();
+  try {
+    const first = await h.call('POST', impact(h.requirement.id), { version: 1 });
+    assert.equal(first.status, 201);
+    const analysisId = (first.json() as { analysis: { id: string } }).analysis.id;
+
+    // 400: the actor query is required.
+    assert.equal((await h.call('DELETE', `${impact(h.requirement.id)}/${analysisId}`)).status, 400);
+    // 404: an unknown analysis id, and one that belongs to a different requirement.
+    assert.equal((await h.call('DELETE', `${impact(h.requirement.id)}/${NO_ANALYSIS}?actor=alice`)).status, 404);
+    const other = h.database.requirements.create({
+      requirementKey: 'REQ-602', content, actor: 'alice', summary: '初稿',
+    });
+    assert.equal((await h.call('DELETE', `${impact(other.id)}/${analysisId}?actor=alice`)).status, 404);
+
+    // 204: the analysis leaves with its candidates by CASCADE.
+    assert.equal((await h.call('GET', `${impact(h.requirement.id)}/${analysisId}`)).status, 200);
+    const removed = await h.call('DELETE', `${impact(h.requirement.id)}/${analysisId}?actor=alice`);
+    assert.equal(removed.status, 204);
+    assert.equal((await h.call('GET', `${impact(h.requirement.id)}/${analysisId}`)).status, 404);
+    const emptyAnalyses = await h.call('GET', impact(h.requirement.id));
+    assert.deepEqual((emptyAnalyses.json() as { analyses: unknown[] }).analyses, []);
+    // The candidates table is empty too: the CASCADE is not a leak.
+    assert.equal(
+      (h.database.connection.prepare('SELECT COUNT(*) AS n FROM impact_candidates').get() as { n: number }).n, 0);
+
+    // Re-analysis: the stored row is gone, so the rules speak again and a fresh analysis lands.
+    const again = await h.call('POST', impact(h.requirement.id), { version: 1 });
+    assert.equal(again.status, 201);
+    const againId = (again.json() as { analysis: { id: string }; created: boolean }).analysis.id;
+    assert.notEqual(againId, analysisId);
+
+    // 409 subtask_binding: approve a candidate, draft a subtask from it, and the analysis refuses.
+    const candidates = (again.json() as { candidates: Array<{ id: string; revision: number }> }).candidates;
+    assert.equal((await h.call('PATCH', `${impact(h.requirement.id)}/${againId}/candidates/${candidates[0]!.id}`,
+      { status: 'approved', expectedRevision: candidates[0]!.revision })).status, 200);
+    const drafted = h.database.subtasks.draft(h.requirement.id, h.versionId,
+      [{ projectId: h.cmdb.id, title: '绑定子任务', objective: '交给执行域' }], 'alice');
+    const binding = await h.call('DELETE', `${impact(h.requirement.id)}/${againId}?actor=alice`);
+    assert.equal(binding.status, 409);
+    assert.equal((binding.json() as { reason?: string }).reason, 'subtask_binding');
+    assert.ok(!binding.body.includes('SQLITE'));
+    assert.ok(h.database.subtasks.find(drafted.subtasks[0]!.id) !== null);
+    assert.ok(h.database.impactAnalyses.find(againId) !== null);
+  } finally { h.dispose(); }
+});

@@ -1,7 +1,9 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import {
-  WorkbenchDatabase, WorkItemDependencyError, WorkItemDependencyRepository,
+  ExecutionWorkItemRepository, WorkbenchDatabase, WorkItemActiveError, WorkItemDependencyError,
+  WorkItemDependencyRepository,
 } from '@hulane/workbench-database';
+import { actorGuard } from './query-guards.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -13,6 +15,10 @@ function bodyOf(value: unknown): Record<string, unknown> {
 function failure(reply: FastifyReply, error: unknown) {
   if (error instanceof WorkItemDependencyError) {
     return reply.code(409).send({ error: error.message, reason: 'dependency' });
+  }
+  // REQ-49 删除通道的三个活指针守卫,error.reason 原样作为 409 的 reason 字段。
+  if (error instanceof WorkItemActiveError) {
+    return reply.code(409).send({ error: error.message, reason: error.reason });
   }
   const message = error instanceof Error ? error.message : '';
   if (message === 'Execution work item not found') return reply.code(404).send({ error: message });
@@ -29,6 +35,26 @@ function failure(reply: FastifyReply, error: unknown) {
  */
 export function registerWorkItemDagRoutes(app: FastifyInstance, database: () => WorkbenchDatabase): void {
   const repo = () => new WorkItemDependencyRepository(database().connection);
+  const executionRepo = () => new ExecutionWorkItemRepository(database().connection);
+
+  // REQ-49: deletes one execution work item with its whole execution domain — the scheduler overlay, the
+  // workspace mappings, the terminal runs (steps, events, approvals, bound jobs), the recovery findings
+  // naming any of them, and both directions of its dependency edges — in one transaction. A live pointer
+  // refuses with its own reason: `workspace_active` (a non-removed workspace row), `scheduler_active`
+  // (a task outside the terminal states), `run_active` (a run outside them). An unknown — or already
+  // deleted — id is a 404, so a repeated delete is 404 too.
+  app.delete<{ Params: { id: string }; Querystring: { actor?: string } }>('/api/work-items/:id',
+    async (request, reply) => {
+      if (!UUID.test(request.params.id)) return reply.code(400).send({ error: 'Invalid work item ID' });
+      if (actorGuard((request.query as { actor?: string }).actor) === null) {
+        return reply.code(400).send({ error: 'Invalid work item request' });
+      }
+      try {
+        return executionRepo().deleteWorkItem(request.params.id)
+          ? reply.code(204).send()
+          : reply.code(404).send({ error: 'Execution work item not found' });
+      } catch (error) { return failure(reply, error); }
+    });
 
   // The whole stored graph (or one project's focus with its cross-project neighbours), validated honestly:
   // `topo_order` when the graph is a DAG, `cycle` when it is not.

@@ -1,5 +1,9 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
-import { ImpactCandidateConflictError, RequirementNotFoundError, type WorkbenchDatabase } from '@hulane/workbench-database';
+import {
+  ImpactCandidateConflictError, ImpactSubtaskBindingError, RequirementNotFoundError,
+  type WorkbenchDatabase,
+} from '@hulane/workbench-database';
+import { actorGuard } from './query-guards.js';
 import { sessionFailure, type OpenCodeServers } from './opencode.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -14,6 +18,10 @@ function failure(reply: FastifyReply, error: unknown) {
   if (error instanceof RequirementNotFoundError) return reply.code(404).send({ error: 'Requirement not found' });
   if (error instanceof ImpactCandidateConflictError) {
     return reply.code(409).send({ error: 'The candidate changed since it was loaded; reload and retry' });
+  }
+  // REQ-49 删除通道守卫:分析仍被子任务绑定时 409 携带 reason 字段。
+  if (error instanceof ImpactSubtaskBindingError) {
+    return reply.code(409).send({ error: error.message, reason: 'subtask_binding' });
   }
   const message = error instanceof Error ? error.message : '';
   if (message === 'Project not found') return reply.code(404).send({ error: 'Project not found' });
@@ -88,6 +96,27 @@ export function registerImpactRoutes(
       ...withApproved(database, analysis.id),
     };
   });
+
+  // REQ-49: deletes one whole analysis — its candidates go by CASCADE, and a re-analysis of the same
+  // version afterwards starts from the rules again. An analysis that is unknown, or not under the
+  // requirement the route names (the analysisOf convention), is a 404; one a subtask is still bound to is
+  // a 409 `subtask_binding`.
+  app.delete<{ Params: { id: string; analysisId: string }; Querystring: { actor?: string } }>(
+    `${BASE}/:analysisId`, async (request, reply) => {
+      const requirementId = request.params.id;
+      if (!UUID.test(requirementId) || !UUID.test(request.params.analysisId)) {
+        return reply.code(400).send({ error: 'Invalid requirement ID' });
+      }
+      if (actorGuard((request.query as { actor?: string }).actor) === null) {
+        return reply.code(400).send({ error: 'Invalid impact request' });
+      }
+      if (analysisOf(database, requirementId, request.params.analysisId) === null) return notFoundUnder(reply);
+      try {
+        return database().impactAnalyses.deleteAnalysis(request.params.analysisId)
+          ? reply.code(204).send()
+          : notFoundUnder(reply);
+      } catch (error) { return failure(reply, error); }
+    });
 
   app.post<{ Params: { id: string; analysisId: string }; Body: unknown }>(`${BASE}/:analysisId/candidates`,
     async (request, reply) => {

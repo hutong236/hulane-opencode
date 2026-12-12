@@ -61,12 +61,8 @@ test('requirement saves produce append-only versions with author, summary and st
     const firstSnapshot = x.database.requirements.version(created.id, 1);
     assert.deepEqual(firstSnapshot?.content, content('V1 title'));
     assert.equal(x.database.requirements.version(created.id, 1)?.content_sha256, versions[0]?.content_sha256);
-    assert.throws(() => x.database.connection.prepare(
-      'UPDATE requirement_versions SET content_json = ? WHERE id = ?',
-    ).run(JSON.stringify(content('Tampered')), versions[0]!.id), /immutable/);
-    assert.throws(() => x.database.connection.prepare(
-      'DELETE FROM requirement_versions WHERE id = ?',
-    ).run(versions[0]!.id), /immutable/);
+    // REQ-49: v23 dropped the two immutability triggers — the repository layer still holds no UPDATE path,
+    // so the snapshots read back unchanged; the delete channel is the only row removal.
     assert.deepEqual(x.database.requirements.versions(created.id).map(version => version.content.title),
       ['V1 title', 'V2 title', 'V3 title']);
   } finally { x.dispose(); }

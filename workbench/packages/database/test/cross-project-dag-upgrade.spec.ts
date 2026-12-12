@@ -59,8 +59,10 @@ test('a version-13 database gains the DAG tables on the next start: its scaffold
       [20, 'workflow_designer'],
       [21, 'workflow_publish_draft_deleted'],
       [22, 'config_write_audit'],
+      // REQ-49: v23 需求域可删——四条需求域触发器 DROP。
+      [23, 'requirement_domain_deletable'],
     ]);
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 22);
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 23); // REQ-49
     assert.equal(applyMigrations(database.connection), BASE_MIGRATIONS.length);
     // The scaffold rows the database already carried are byte-identical: migration 14 added tables only.
     const items = database.connection.prepare(

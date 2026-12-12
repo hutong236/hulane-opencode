@@ -23,8 +23,8 @@ test('a fresh database carries the three acceptance tables and verifies', () => 
     const applied = database.connection.prepare(
       'SELECT version, name FROM schema_migrations ORDER BY version').all() as
       Array<{ version: number; name: string }>;
-    assert.deepEqual(applied.at(-1), { version: 22, name: 'config_write_audit' });
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 22);
+    assert.deepEqual(applied.at(-1), { version: 23, name: 'requirement_domain_deletable' });
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 23);
     verifySchema(database.connection);
     const tables = database.connection.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as
       Array<{ name: string }>;
@@ -32,11 +32,12 @@ test('a fresh database carries the three acceptance tables and verifies', () => 
       'requirement_acceptance_events']) {
       assert.ok(tables.some(row => row.name === table), `the ${table} table is missing`);
     }
-    // The report snapshot is immutable by trigger, like the requirement versions before it.
+    // REQ-49: v23 dropped both report immutability triggers — the delete channel owns row removal now,
+    // and the repository layer still has no UPDATE path into the table.
     const triggers = database.connection.prepare(
       "SELECT name FROM sqlite_master WHERE type = 'trigger'").all() as Array<{ name: string }>;
     for (const trigger of ['requirement_acceptance_reports_no_update', 'requirement_acceptance_reports_no_delete']) {
-      assert.ok(triggers.some(row => row.name === trigger), `the ${trigger} trigger is missing`);
+      assert.ok(!triggers.some(row => row.name === trigger), `the ${trigger} trigger is still present`);
     }
   } finally {
     database.close();
@@ -70,8 +71,8 @@ test('a version-18 database gains the acceptance tables on the next start: its r
     const applied = database.connection.prepare(
       'SELECT version, name FROM schema_migrations ORDER BY version').all() as
       Array<{ version: number; name: string }>;
-    assert.deepEqual(applied.at(-1), { version: 22, name: 'config_write_audit' });
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 22);
+    assert.deepEqual(applied.at(-1), { version: 23, name: 'requirement_domain_deletable' });
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 23);
     assert.equal(applyMigrations(database.connection), BASE_MIGRATIONS.length);
     // The scaffold rows the database already carried are byte-identical: migration 19 added tables only.
     const versions = database.connection.prepare(
@@ -133,12 +134,22 @@ test('the decision row shape refuses malformed writes: decision list, rejection 
     // The version hash is exactly 64 hex characters.
     assert.throws(() => insert({ id: 'a1a1a1a1-0000-4000-8000-000000000016',
       version_sha256: 'short' }), /CHECK constraint/);
-    // The report snapshot is immutable: UPDATE and DELETE both abort.
-    assert.throws(() => connection.prepare(
-      'UPDATE requirement_acceptance_reports SET report_json = ? WHERE id = ?')
-      .run('{}', reportId), /immutable/);
-    assert.throws(() => connection.prepare(
-      'DELETE FROM requirement_acceptance_reports WHERE id = ?').run(reportId), /immutable/);
+    // REQ-49: v23 dropped the report immutability triggers — a direct UPDATE no longer aborts, and an
+    // unreferenced report deletes without one (the repository layer still exposes no such path; the
+    // record's RESTRICT reference is schema, unchanged here, so the referenced row stays).
+    connection.prepare('UPDATE requirement_acceptance_reports SET report_json = ? WHERE id = ?')
+      .run('{"kind":"rewritten"}', reportId);
+    const orphanReportId = 'a1a1a1a1-0000-4000-8000-000000000017';
+    connection.prepare(`
+      INSERT INTO requirement_acceptance_reports(
+        id, requirement_id, requirement_version_id, version_sha256, report_json, report_sha256,
+        invariants_json, actor, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'alice', ?)
+    `).run(orphanReportId, ID.requirement, ID.version, SHA64, '{}', SHA64, '[]', NOW);
+    connection.prepare('DELETE FROM requirement_acceptance_reports WHERE id = ?').run(orphanReportId);
+    assert.equal((connection.prepare(
+      'SELECT COUNT(*) AS n FROM requirement_acceptance_reports WHERE id = ?').get(orphanReportId) as
+      { n: number }).n, 0);
     // The audit event's action list is closed and its detail must be valid JSON.
     const recordId = 'a1a1a1a1-0000-4000-8000-000000000011';
     connection.prepare(`

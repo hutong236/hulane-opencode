@@ -260,7 +260,7 @@ test('a version-11 database gains the event streams on the next start: its event
   try {
     // Migrations 13–15 (the approval center, the cross-project DAG, the workspace mapping) ride along on the
     // same start; the stream rebuild is unchanged.
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 22);
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 23); // REQ-49
     const columns = (database.connection.prepare('PRAGMA table_info(execution_events)').all() as Array<{ name: string }>)
       .map(column => column.name);
     for (const column of ['job_id', 'project_id']) assert.ok(columns.includes(column), column);

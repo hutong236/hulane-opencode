@@ -41,9 +41,11 @@ test('a version-21 database gains the config write audit table on the next start
     const applied = database.connection.prepare(
       'SELECT version, name FROM schema_migrations ORDER BY version').all() as
       Array<{ version: number; name: string }>;
-    assert.deepEqual(applied.at(-2), { version: 21, name: 'workflow_publish_draft_deleted' });
-    assert.deepEqual(applied.at(-1), { version: 22, name: 'config_write_audit' });
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 22);
+    assert.deepEqual(applied.at(-3), { version: 21, name: 'workflow_publish_draft_deleted' });
+    assert.deepEqual(applied.at(-2), { version: 22, name: 'config_write_audit' });
+    // REQ-49: v23 需求域可删迁移落库,钉扎顺延一位。
+    assert.deepEqual(applied.at(-1), { version: 23, name: 'requirement_domain_deletable' });
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 23); // REQ-49
     assert.equal(applyMigrations(database.connection), BASE_MIGRATIONS.length);
     // ① The table exists under its approved name and EXPECTED_TABLES now requires it.
     const tables = (database.connection.prepare(
@@ -158,7 +160,7 @@ test('a failing migration-22 script rolls back with zero residue and a corrected
   // The corrected retry lands cleanly on the very same database file.
   const database = new WorkbenchDatabase({ dataDirectory: dir });
   try {
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 22);
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 23); // REQ-49
     verifySchema(database.connection);
   } finally { database.close(); rmSync(dir, { recursive: true, force: true }); }
 });
