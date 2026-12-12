@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { Alert, Button, Card, Select, Space, Table, Tag, Typography } from 'antd';
+import { Alert, Button, Card, message, Select, Space, Table, Tag, Typography } from 'antd';
 import {
-  ApiError, RECOVERY_RESOLUTIONS, RECOVERY_STATUS_FILTERS, dismissRecoveryOperation, getProjects,
-  getRecoveryOperation, listRecoveryOperations, resolveRecoveryOperation,
+  ApiError, deleteRecoveryOperation, RECOVERY_RESOLUTIONS, RECOVERY_STATUS_FILTERS,
+  dismissRecoveryOperation, getProjects, getRecoveryOperation, listRecoveryOperations,
+  purgeRecoveryOperations, resolveRecoveryOperation,
   type RecoveryHistoryView, type RecoveryOperationView, type RecoveryResolutionView,
   type RecoveryStatusView, type RegisteredProject,
 } from '../api/client';
+import { ConfirmAction } from './UiPrimitives';
 
 const { Text } = Typography;
 
@@ -75,6 +77,7 @@ export function RecoveryPanel() {
   const [busy, setBusy] = useState('');
   const [expanded, setExpanded] = useState<string | null>(null);
   const [details, setDetails] = useState<Record<string, RecoveryHistoryView[]>>({});
+  const [messageApi, contextHolder] = message.useMessage();
   const mounted = useRef(true);
 
   useEffect(() => {
@@ -141,11 +144,54 @@ export function RecoveryPanel() {
       resolveRecoveryOperation(id, { resolution, ...input }, signal) as
         Promise<{ operation: RecoveryOperationView; replayed: boolean }>, label);
 
-  const buttons = (operation: RecoveryOperationView): ReactNode => {
-    if (operation.status !== 'open') {
-      return <Text type="secondary">{operation.resolution === null ? '—' : RESOLUTION_TEXT[operation.resolution]}</Text>;
+  // REQ-48:删除一条恢复发现——任何状态都可删（open 行后端也允许），冻结事实与处置历史随之删除；
+  // 或按当前时刻批量清理已处置（resolved/dismissed）的发现，open 行绝不进入批量集合。
+  const remove = async (operationId: string): Promise<void> => {
+    setBusy(`${operationId}:删除`);
+    setActionError('');
+    try {
+      await deleteRecoveryOperation(operationId);
+      if (!mounted.current) return;
+      if (expanded === operationId) setExpanded(null);
+      await refresh();
+    } catch (error) {
+      if (mounted.current) setActionError(error instanceof ApiError ? error.message : '删除失败');
+    } finally {
+      if (mounted.current) setBusy('');
     }
+  };
+
+  const purge = async (): Promise<void> => {
+    setBusy('purge');
+    setActionError('');
+    try {
+      const deleted = await purgeRecoveryOperations(new Date().toISOString());
+      if (!mounted.current) return;
+      void messageApi.success(`已清理 ${deleted} 条`);
+      await refresh();
+    } catch (error) {
+      if (mounted.current) setActionError(error instanceof ApiError ? error.message : '清理失败');
+    } finally {
+      if (mounted.current) setBusy('');
+    }
+  };
+
+  const buttons = (operation: RecoveryOperationView): ReactNode => {
     const busyCheck = (label: string) => busy === `${operation.id}:${label}`;
+    // REQ-48:任何状态的发现都有删除入口（后端允许 open 行单删）；已处置行显示其处置结论。
+    const deleteButton =
+      <ConfirmAction key="delete" size="small" danger label="删除" okText="确认删除"
+        title={`确认删除恢复发现 ${operation.id.slice(0, 8)}？`}
+        description="删除该发现及其冻结事实与处置历史，不可恢复；open 状态的发现也可删除。"
+        ariaLabel={`删除恢复发现 ${operation.id.slice(0, 8)}`}
+        disabled={busyCheck('删除')} loading={busyCheck('删除')}
+        onConfirm={() => void remove(operation.id)} />;
+    if (operation.status !== 'open') {
+      return <Space size={4} wrap>
+        <Text type="secondary">{operation.resolution === null ? '—' : RESOLUTION_TEXT[operation.resolution]}</Text>
+        {deleteButton}
+      </Space>;
+    }
     const items: ReactNode[] = actionsFor(operation).map(resolution => (
       <Button key={resolution} size="small" danger={resolution === 'retried'}
         aria-label={`${RESOLUTION_TEXT[resolution]}恢复发现 ${operation.id.slice(0, 8)}`}
@@ -158,6 +204,7 @@ export function RecoveryPanel() {
       <Button key="dismiss" size="small" aria-label={`忽略恢复发现 ${operation.id.slice(0, 8)}`}
         disabled={busyCheck('忽略')} loading={busyCheck('忽略')}
         onClick={() => void act(operation, dismissRecoveryOperation, '忽略')}>忽略</Button>,
+      deleteButton,
     );
     return <Space size={4} wrap>{items}</Space>;
   };
@@ -165,9 +212,16 @@ export function RecoveryPanel() {
   const expandedOperation = operations.find(operation => operation.id === expanded);
   const timeline = expanded !== null ? details[expanded] : undefined;
 
-  return <Card size="small" aria-label="崩溃恢复状态"
+  return <>{contextHolder}<Card size="small" aria-label="崩溃恢复状态"
     title={<Space size={8}>崩溃恢复 <Tag>WB-019 · 恢复发现与人工处置</Tag></Space>}
-    extra={<Button size="small" aria-label="刷新恢复状态" onClick={() => void refresh()}>刷新</Button>}>
+    extra={<Space size={8}>
+      <ConfirmAction size="small" danger label="清理已处置发现" okText="确认清理"
+        title="确认清理已处置恢复发现？"
+        description="删除全部已处置与已忽略的发现及其冻结事实与处置历史；待处置行绝不进入清理，按当前时刻截断。"
+        ariaLabel="清理已处置发现" loading={busy === 'purge'} disabled={busy === 'purge'}
+        onConfirm={() => void purge()} />
+      <Button size="small" aria-label="刷新恢复状态" onClick={() => void refresh()}>刷新</Button>
+    </Space>}>
     <Space direction="vertical" size={12} style={{ width: '100%' }}>
       <Space wrap size={10} aria-label="恢复筛选">
         <Select style={{ minWidth: 200 }} placeholder="全部项目" aria-label="按项目筛选恢复发现" allowClear
@@ -271,5 +325,5 @@ export function RecoveryPanel() {
       </Text>
       <span style={{ display: 'none' }}>{RECOVERY_RESOLUTIONS.length}</span>
     </Space>
-  </Card>;
+  </Card></>;
 }

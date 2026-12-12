@@ -1720,3 +1720,23 @@ npm test
 - 已知边界: test-runs 删除 running 且有在途执行时,executeTestRun 的 finish 兜底会对已删行二次抛错(unhandled rejection 风险)——测试以仓储直建 running 行覆盖 409,未删 HTTP 在途行;生产语义为「行删除权威,在途执行收尾报错仅日志」,后续如需可给 runner 加行消失容错。workspaces/deleteRemoved 与 purgeRemoved 不校验 worktree_path 指向磁盘的实际状态(按裁决不触盘)。approvals 批量汇总事件含完整 id/decision 清单,极端大量行时载荷偏大(裁决接受)。
 - Commit: 见 PR(分支 `req-47-execution-cleanup-api`,基线 `0e167a1` = main)。
 - Next: push → PR → CI → Tester 独立复核;前端入口随 C2b 另票;C5 存量清理以本批端点为前置。
+
+### REQ-48 实现段 — 执行域清理前端入口：7 组件行删除与批量按钮(C2b 纯前端)(2026-12-12)
+- Step / acceptance: Issue #177 Gate A 已批(纯前端,免 Planner small 快车道)。为 REQ-47 已合并的 15 个执行域 DELETE 端点补齐前端入口:API client 补 8 资源 delete/purge 函数(单条 204、批量 200 `{deleted:n}`),7 个组件按守卫对齐补行删除与批量按钮。无 schema/API/鉴权改动,不加新依赖。
+- API client(`workbench/apps/web/src/api/client.ts` 末尾新增 REQ-48 段,+174 行):共享 `cleanupSend/cleanupRow/cleanupBatch` 三层——DELETE 统一带 `?actor=web`(对齐既有 `WEB_ACTOR` 惯例);409 拒绝按 reason 映射可读文案(`CLEANUP_REFUSALS`:job_state/run_state/approval_channel/approval_replay/test_run_state/scheduler_state/workspace_state 七条,对应后端实际扁平形状 `{error,reason}`),未知 reason 回落 API 自述 error,404 统一「记录不存在或已被删除」;批量解码严格校验 `deleted` 为非负安全整数;非 UUID id 与空 before 在客户端即拒绝、不发请求(沿用 getSchedulerTask 的 `Promise.reject` 惯例)。导出 15 函数:deleteJob/purgeJobs(state=terminal)、deleteWorkflowRun/purgeWorkflowRuns(terminal)、deleteApproval/purgeApprovals(decision=rejected,revoked)、purgeExecutionEvents(before)、deleteTestRun/purgeTestRuns(before)、deleteSchedulerTask/purgeSchedulerTasks(terminal)、deleteRecoveryOperation/purgeRecoveryOperations(status=resolved,dismissed)、deleteWorkspace/purgeWorkspaces(state=removed)。
+- 组件改动(全部走 `ConfirmAction`(UiPrimitives)确认弹层;批量 before=调用时刻 `new Date().toISOString()`;批量成功统一 `messageApi.success(`已清理 ${deleted} 条`)`;单删成功走各组件既有刷新路径;失败走各组件既有错误展示,409 reason 由 client 翻译):
+  - JobsPanel:终态(succeeded/failed/cancelled)行加「删除」;工具区加「清理已完成/已取消作业」(danger,确认文案如实说明覆盖全部终态含已失败)。行内删除包 `stopPropagation` span 防误触发行展开。
+  - WorkflowRunsPanel:终态(succeeded/failed/cancelled)行加「删除」(新增操作列);工具区加「清理终态运行」;被删运行若正展开先收起 selection。
+  - ApprovalCenterPanel:rejected/revoked 行操作列加「删除」(requested 行无入口,删除不是决策);审批队列卡 extra 加「清理已拒/已撤销审批」。
+  - SchedulerPanel:终态(failed/cancelled/completed)行加「删除」;卡 extra 加「清理终态任务」;busy 键沿用 `${id}:${label}` 惯例。
+  - RecoveryPanel:任意状态行都有「删除」(后端允许 open 单删,保留既有处置按钮);已处置行显示处置结论+删除;卡 extra 加「清理已处置发现」。
+  - IntegrationTestsPanel:终态(succeeded/failed/error)运行行加「删除」(running 行显示 —);工具区加「清理全部历史运行」;新增 cleanupError 警示 Alert(沿 startError 模式);被删运行若正展开先收起。
+  - RunMonitorPanel:工具区加「清理历史事件」;成功 `messageApi.success(`已清理 ${deleted} 条事件`)` 并清空当前事件表、置空 total、`retryNonce+1` 触发选中流重放(整流后 seq 从 1 重编号);新增 purgeError 警示 Alert。折叠面板两处 Tag 由「既有组件 · 未改动」改为「既有组件 · 含清理入口」(面板确已改动,标签保持诚实)。
+  - UiPrimitives.tsx:ConfirmAction 增加可选 `ariaLabel` prop(向后兼容,既有调用不动),转发给触发按钮,对齐既有 aria-label 惯例。
+  - 各面板批量成功需 antd message:统一 `message.useMessage()` + contextHolder(ApprovalCenterPanel 已有;React 19 下静态 message.success 不渲染,故沿用受控实例)。JobsPanel/WorkflowRunsPanel 存在本地 `message` state,antd 导入以 `antdMessage` 别名避让。JobsPanel 补一行 `{!failed && message && <Alert type="warning" .../>}`:此前行级操作错误(取消/入队)只写 state 不显示,REQ-48 删除失败必须可见,顺带修复该既有缺口。
+- Files: `workbench/apps/web/src/api/client.ts`;`workbench/apps/web/src/components/{JobsPanel,WorkflowRunsPanel,ApprovalCenterPanel,SchedulerPanel,RecoveryPanel,IntegrationTestsPanel,RunMonitorPanel,UiPrimitives}.tsx`;测试 `workbench/apps/web/test/execution-cleanup-client.spec.ts`(新增);本文件。
+- Tests: 新增 `execution-cleanup-client.spec.ts` 7 例:单删 7 资源请求形状(`DELETE /api/<resource>/<id>?actor=web`)与 204;非 UUID/空 id 七资源拒绝且零请求;七条 409 reason 映射文案+reason 保留+approval_replay 独立文案;未知 reason 回落 API error、404 统一文案;批量 8 资源查询串(state/decision/status/before+actor)与计数;空 before 拒绝零请求+`deleted` 非数字/负数/缺失拒绝;400 自述文案透传。既有 137 例全数保持通过(144=137+7)。
+- Validation: `workbench/apps/web npm run typecheck` 退出 0;`npm test` 144/144 通过 0 失败(含 integration-client 的 renderToStaticMarkup 静态渲染——`message.useMessage()` SSR 安全已实证);`npm run build`(web)退出 0;`workbench npm ci` 后 `npm run build`(全仓五包)退出 0。docs/frontend-ui-guidelines.md 不存在(已查),样式沿用仓库既有 antd 惯例与共享 Tag 色板,无新增 CSS/无硬编码色值。
+- 已知边界: workspaces 的 delete/purge 函数暂无 UI 挂点(web 端本就没有工作区面板),按调度单「client 补 8 资源」要求落库待后续面板接入;批量按钮确认文案与按钮名如实存在口径差(JobsPanel 批量按钮名按已批方案为「清理已完成/已取消作业」,确认弹层文案明确覆盖含已失败的全部终态);ApprovalCenterPanel requested 行无删除入口且后端 approval_channel 拒绝,两道守卫一致。
+- Commit: 见 PR(分支 `req-48-execution-cleanup-ui`,基线 `afab9ac` = main)。
+- Next: push → PR → CI → Tester 独立复核(对照 Issue #177 十条验收);合并后 C5 存量清理可复用本批入口。

@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { Alert, Button, Card, Select, Space, Table, Tag, Typography } from 'antd';
+import { Alert, Button, Card, message, Select, Space, Table, Tag, Typography } from 'antd';
 import {
-  ApiError, cancelSchedulerTask, getSchedulerTask, getProjects, listSchedulerTasks, pauseSchedulerTask,
-  resumeSchedulerTask, retrySchedulerTask, SCHEDULER_STATE_FILTERS,
+  ApiError, cancelSchedulerTask, deleteSchedulerTask, getSchedulerTask, getProjects, listSchedulerTasks,
+  pauseSchedulerTask, purgeSchedulerTasks, resumeSchedulerTask, retrySchedulerTask, SCHEDULER_STATE_FILTERS,
   type RegisteredProject, type SchedulerEventView, type SchedulerTaskStateView, type SchedulerTaskView,
 } from '../api/client';
+import { ConfirmAction } from './UiPrimitives';
 
 const { Text } = Typography;
 
@@ -63,6 +64,7 @@ export function SchedulerPanel() {
   const [busy, setBusy] = useState('');
   const [expanded, setExpanded] = useState<string | null>(null);
   const [events, setEvents] = useState<Record<string, SchedulerEventView[]>>({});
+  const [messageApi, contextHolder] = message.useMessage();
   const mounted = useRef(true);
 
   useEffect(() => {
@@ -123,6 +125,38 @@ export function SchedulerPanel() {
     }
   };
 
+  // REQ-48:删除一个终态调度任务（决策事件随之级联），或按当前时刻批量清理全部终态任务。
+  // 进行中的任务没有入口，也不进入批量集合；409 拒绝由 client 翻译成可读文案。
+  const remove = async (taskId: string): Promise<void> => {
+    setBusy(`${taskId}:删除`);
+    setActionError('');
+    try {
+      await deleteSchedulerTask(taskId);
+      if (!mounted.current) return;
+      if (expanded === taskId) setExpanded(null);
+      await refresh();
+    } catch (error) {
+      if (mounted.current) setActionError(error instanceof ApiError ? error.message : '删除失败');
+    } finally {
+      if (mounted.current) setBusy('');
+    }
+  };
+
+  const purge = async (): Promise<void> => {
+    setBusy('purge');
+    setActionError('');
+    try {
+      const deleted = await purgeSchedulerTasks(new Date().toISOString());
+      if (!mounted.current) return;
+      void messageApi.success(`已清理 ${deleted} 条`);
+      await refresh();
+    } catch (error) {
+      if (mounted.current) setActionError(error instanceof ApiError ? error.message : '清理失败');
+    } finally {
+      if (mounted.current) setBusy('');
+    }
+  };
+
   const buttons = (task: SchedulerTaskView): ReactNode => {
     const busyCheck = (label: string) => busy === `${task.id}:${label}`;
     const items: ReactNode[] = [];
@@ -150,15 +184,32 @@ export function SchedulerPanel() {
           disabled={busyCheck('取消')} loading={busyCheck('取消')}
           onClick={() => void act(task.id, cancelSchedulerTask, '取消')}>取消</Button>);
     }
+    // REQ-48:终态任务的删除入口——决策事件随之级联，调度轮次不受影响。
+    if (['failed', 'cancelled', 'completed'].includes(task.state)) {
+      items.push(
+        <ConfirmAction key="delete" size="small" danger label="删除" okText="确认删除"
+          title={`确认删除调度任务 ${task.id.slice(0, 8)}？`}
+          description="删除该终态任务及其决策事件，调度轮次不受影响，不可恢复。"
+          ariaLabel={`删除调度任务 ${task.id.slice(0, 8)}`}
+          disabled={busyCheck('删除')} loading={busyCheck('删除')}
+          onConfirm={() => void remove(task.id)} />);
+    }
     return items.length > 0 ? <Space size={4} wrap>{items}</Space> : <Text type="secondary">—</Text>;
   };
 
   const expandedTask = tasks.find(task => task.id === expanded);
   const timeline = expanded !== null ? events[expanded] : undefined;
 
-  return <Card size="small" aria-label="跨项目调度状态"
+  return <>{contextHolder}<Card size="small" aria-label="跨项目调度状态"
     title={<Space size={8}>跨项目调度 <Tag>WB-018 · 调度状态与决策</Tag></Space>}
-    extra={<Button size="small" aria-label="刷新调度状态" onClick={() => void refresh()}>刷新</Button>}>
+    extra={<Space size={8}>
+      <ConfirmAction size="small" danger label="清理终态任务" okText="确认清理"
+        title="确认清理终态调度任务？"
+        description="删除全部终态（失败/已取消/完成）任务及其决策事件，进行中的任务不受影响，按当前时刻截断。"
+        ariaLabel="清理终态任务" loading={busy === 'purge'} disabled={busy === 'purge'}
+        onConfirm={() => void purge()} />
+      <Button size="small" aria-label="刷新调度状态" onClick={() => void refresh()}>刷新</Button>
+    </Space>}>
     <Space direction="vertical" size={12} style={{ width: '100%' }}>
       <Space wrap size={10} aria-label="调度筛选">
         <Select style={{ minWidth: 200 }} placeholder="全部项目" aria-label="按项目筛选调度任务" allowClear
@@ -249,5 +300,5 @@ export function SchedulerPanel() {
           { title: '操作', key: 'actions', width: 220, render: (_, task: SchedulerTaskView) => buttons(task) },
         ]} />
     </Space>
-  </Card>;
+  </Card></>;
 }

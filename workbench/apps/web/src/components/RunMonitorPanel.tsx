@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { Alert, Badge, Button, Card, Col, Collapse, Empty, Row, Select, Space, Table, Tag, Tree, Typography } from 'antd';
+import { Alert, Badge, Button, Card, Col, Collapse, Empty, message, Row, Select, Space, Table, Tag, Tree, Typography } from 'antd';
 import type { DataNode } from 'antd/es/tree';
 import {
-  ApiError, getJob, getProjects, getWorkflowRun, listJobs, listRunEvents, listWorkflowRuns, streamRunEvents,
+  ApiError, getJob, getProjects, getWorkflowRun, listJobs, listRunEvents, listWorkflowRuns,
+  purgeExecutionEvents, streamRunEvents,
   type EventStreamStatus, type ExecutionEventView, type JobAttemptView, type JobView,
   type RegisteredProject, type WorkflowRunRow, type WorkflowStepRow,
 } from '../api/client';
+import { ConfirmAction } from './UiPrimitives';
 import { JobsPanel, STATE_TAG } from './JobsPanel';
 import { RUN_TAG, STEP_TAG, WorkflowRunsPanel } from './WorkflowRunsPanel';
 
@@ -153,6 +155,10 @@ export function RunMonitorPanel() {
   const [eventTotal, setEventTotal] = useState<number | null>(null);
   const [stream, setStream] = useState<StreamStatusState>({ status: 'idle' });
   const [retryNonce, setRetryNonce] = useState(0);
+  // REQ-48:执行事件的历史清理——事件流没有单条删除（避免 seq 空洞），批量按当前时刻截断。
+  const [purging, setPurging] = useState(false);
+  const [purgeError, setPurgeError] = useState('');
+  const [messageApi, contextHolder] = message.useMessage();
   const mounted = useRef(true);
 
   useEffect(() => {
@@ -290,6 +296,25 @@ export function RunMonitorPanel() {
     return { running, waiting, failed };
   }, [jobs, runs]);
 
+  // REQ-48:清理当前时刻之前落库的全部执行事件（跨所有流）。清空后新事件从 seq 1 重新编号，
+  // 当前选中的流立即重放；失败显示 API 已翻译的原因。
+  const purgeEvents = async (): Promise<void> => {
+    setPurging(true);
+    setPurgeError('');
+    try {
+      const deleted = await purgeExecutionEvents(new Date().toISOString());
+      if (!mounted.current) return;
+      void messageApi.success(`已清理 ${deleted} 条事件`);
+      setEvents(new Map());
+      setEventTotal(null);
+      setRetryNonce(value => value + 1);
+    } catch (error) {
+      if (mounted.current) setPurgeError(error instanceof ApiError ? error.message : '清理失败，请重试');
+    } finally {
+      if (mounted.current) setPurging(false);
+    }
+  };
+
   const treeData: DataNode[] = useMemo(() => {
     const statuses = statusFilter === undefined ? null : [statusFilter];
     const jobNode = (job: JobView, withFailBox: boolean): DataNode => {
@@ -400,6 +425,7 @@ export function RunMonitorPanel() {
       : null;
 
   return <Space direction="vertical" size={16} style={{ width: '100%' }}>
+    {contextHolder}
     <Card size="small" aria-label="筛选与连接状态">
       <Space wrap style={{ width: '100%', justifyContent: 'space-between' }}>
         <Space wrap size={10} aria-label="筛选">
@@ -419,11 +445,18 @@ export function RunMonitorPanel() {
           <Text type="secondary" style={{ ...MONO, fontSize: 12 }} aria-label="当前时间">
             {new Date(now).toLocaleTimeString('zh-CN', { hour12: false })}
           </Text>
+          <ConfirmAction size="small" danger label="清理历史事件" okText="确认清理"
+            title="确认清理执行事件历史？"
+            description="删除当前时刻之前落库的全部执行事件（跨所有流）；事件流没有单条删除，清空后新事件从 seq 1 重新编号。"
+            ariaLabel="清理历史事件" loading={purging} disabled={purging}
+            onConfirm={() => void purgeEvents()} />
           <Button size="small" aria-label="刷新监控数据" onClick={() => void refresh()}>刷新</Button>
         </Space>
       </Space>
     </Card>
     {loadError && <Alert type="error" showIcon message={loadError} />}
+    {purgeError && <Alert type="warning" showIcon role="alert" message={purgeError} closable
+      aria-label="清理历史事件失败提示" onClose={() => setPurgeError('')} />}
     <Row gutter={16}>
       <Col xs={24} xl={10} aria-label="任务树">
         <Card size="small" title={<Space size={8}>任务树 <Tag>运行 → 步骤 → 作业</Tag></Space>}>
@@ -486,9 +519,9 @@ export function RunMonitorPanel() {
     {/* Both folded panels open by default, as the prototype's details element does: the echo enqueue controls
       stay reachable on /runs without an extra click, and folding one away remains one click. */}
     <Collapse aria-label="既有面板" defaultActiveKey={['workflow-runs', 'jobs']} items={[
-      { key: 'workflow-runs', label: <Space size={8}>工作流运行 <Tag>既有组件 · 未改动</Tag></Space>,
+      { key: 'workflow-runs', label: <Space size={8}>工作流运行 <Tag>既有组件 · 含清理入口</Tag></Space>,
         children: <WorkflowRunsPanel /> },
-      { key: 'jobs', label: <Space size={8}>执行任务 <Tag>既有组件 · 未改动</Tag></Space>,
+      { key: 'jobs', label: <Space size={8}>执行任务 <Tag>既有组件 · 含清理入口</Tag></Space>,
         children: <JobsPanel /> },
     ]} />
   </Space>;

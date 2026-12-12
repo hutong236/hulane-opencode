@@ -5485,3 +5485,177 @@ export function importDesignerEnvelope(
   return designerRequest(`${DESIGNER_BASE}/imports`, 'POST',
     { envelope, actor: 'web', ...input }, decodeDraft, signal);
 }
+
+/* ------------------- REQ-48 the execution domain's cleanup ------------------ */
+
+/**
+ * The REQ-47 cleanup channels (15 DELETE endpoints over 8 resources), as the page calls them: one-row deletes
+ * answer 204 and settle; batch purges answer 200 `{ deleted: n }` and answer the count. Every ask names its
+ * actor `web` (the scheduler action's precedent), a malformed id never leaves the page, and a 409 refusal's
+ * `reason` is said in the page's words — the same mapping idea the project registration's REJECTIONS keeps.
+ */
+const CLEANUP_REFUSALS: Record<string, string> = {
+  job_state: '仅终态作业（已成功/已失败/已取消）可删除；进行中的作业请先取消',
+  run_state: '仅终态运行（已完成/已失败/已取消）可删除；进行中的运行不会被清理',
+  approval_channel: '待批审批不能删除：删除不是决策，请在受控通道批准或拒绝',
+  approval_replay: '已批准的审批不能删除：它是运行重放与审计的依据',
+  test_run_state: '执行中的套件运行不能删除，请等它结束',
+  scheduler_state: '仅终态调度任务（失败/已取消/完成）可删除；进行中的任务不会被清理',
+  workspace_state: '仅已移除的工作区记录可删除；活动工作区请走受控清理流程',
+};
+
+/** One cleanup DELETE: settles to the response when the API accepted it, or throws the refusal in words. */
+async function cleanupSend(path: string, signal?: AbortSignal): Promise<Response> {
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method: 'DELETE', signal, cache: 'no-store', headers: { Accept: 'application/json' },
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new ApiError('无法连接本地 API，请确认服务已启动');
+  }
+  if (response.ok) return response;
+  let described = '';
+  let reason = '';
+  try {
+    const payload = (await response.json()) as { error?: unknown; reason?: unknown } | null;
+    if (typeof payload?.error === 'string') described = payload.error;
+    if (typeof payload?.reason === 'string') reason = payload.reason;
+  } catch { /* the failure is the status */ }
+  if (reason !== '' && Object.hasOwn(CLEANUP_REFUSALS, reason)) {
+    throw new ApiError(CLEANUP_REFUSALS[reason]!, response.status, reason);
+  }
+  if (response.status === 404) throw new ApiError('记录不存在或已被删除', 404);
+  if (described) throw new ApiError(described, response.status);
+  throw new ApiError(`API 请求失败：HTTP ${response.status}`, response.status);
+}
+
+/** One row's delete: the API answers 204 and nothing else. */
+async function cleanupRow(path: string, signal?: AbortSignal): Promise<void> {
+  const response = await cleanupSend(path, signal);
+  if (response.status !== 204) throw new ApiError('API 返回意外的删除结果', response.status);
+}
+
+/** One batch purge: the answer names how many rows left the store. */
+async function cleanupBatch(path: string, signal?: AbortSignal): Promise<number> {
+  const response = await cleanupSend(path, signal);
+  let payload: unknown;
+  try { payload = await response.json(); }
+  catch { throw new ApiError('API 返回无效 JSON', response.status); }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new ApiError('API 返回的数据结构不正确', response.status);
+  }
+  const deleted = (payload as { deleted?: unknown }).deleted;
+  if (!Number.isSafeInteger(deleted) || (deleted as number) < 0) {
+    throw new ApiError('API 返回的数据结构不正确', response.status);
+  }
+  return deleted as number;
+}
+
+const cleanupGuard = (id: string, what: string): void => {
+  if (!UUID.test(id)) throw new ApiError(`${what} ID 无效`, 400);
+};
+
+const cleanupBefore = (before: string): string => {
+  if (before.trim() === '') throw new ApiError('清理时间无效：before 必须是 ISO 时刻', 400);
+  return encodeURIComponent(before);
+};
+
+/* ----------------------------------- jobs ---------------------------------- */
+
+/** Deletes one terminal job: its attempts and event stream cascade; a live job is the API's 409 refusal. */
+export async function deleteJob(jobId: string, signal?: AbortSignal): Promise<void> {
+  cleanupGuard(jobId, '任务');
+  await cleanupRow(`/api/jobs/${jobId}?actor=${WEB_ACTOR}`, signal);
+}
+
+/** Purges every terminal job that occurred before `before` (state=terminal); the answer counts the rows. */
+export async function purgeJobs(before: string, signal?: AbortSignal): Promise<number> {
+  return await cleanupBatch(`/api/jobs?state=terminal&before=${cleanupBefore(before)}&actor=${WEB_ACTOR}`, signal);
+}
+
+/* ------------------------------- workflow runs ------------------------------ */
+
+/** Deletes one terminal run: the API unbinds every RESTRICT reference in one transaction; a live run is 409. */
+export async function deleteWorkflowRun(runId: string, signal?: AbortSignal): Promise<void> {
+  cleanupGuard(runId, '运行');
+  await cleanupRow(`/api/workflows/runs/${runId}?actor=${WEB_ACTOR}`, signal);
+}
+
+/** Purges every terminal run that occurred before `before` (state=terminal). */
+export async function purgeWorkflowRuns(before: string, signal?: AbortSignal): Promise<number> {
+  return await cleanupBatch(`/api/workflows/runs?state=terminal&before=${cleanupBefore(before)}&actor=${WEB_ACTOR}`, signal);
+}
+
+/* --------------------------------- approvals -------------------------------- */
+
+/** Deletes one decided approval row (rejected/revoked); requested and approved rows are 409 refusals. */
+export async function deleteApproval(approvalId: string, signal?: AbortSignal): Promise<void> {
+  cleanupGuard(approvalId, '审批');
+  await cleanupRow(`/api/approvals/${approvalId}?actor=${WEB_ACTOR}`, signal);
+}
+
+/** Purges the rejected and revoked approvals that occurred before `before`; requested never enters the set. */
+export async function purgeApprovals(before: string, signal?: AbortSignal): Promise<number> {
+  return await cleanupBatch(`/api/approvals?decision=rejected,revoked&before=${cleanupBefore(before)}&actor=${WEB_ACTOR}`, signal);
+}
+
+/* ------------------------------ execution events ----------------------------- */
+
+/** Purges the execution events that occurred before `before`; there is deliberately no single-event delete. */
+export async function purgeExecutionEvents(before: string, signal?: AbortSignal): Promise<number> {
+  return await cleanupBatch(`/api/execution-events?before=${cleanupBefore(before)}&actor=${WEB_ACTOR}`, signal);
+}
+
+/* --------------------------------- test runs --------------------------------- */
+
+/** Deletes one finished test run: its case rows cascade and the report directory is removed; a live run is 409. */
+export async function deleteTestRun(id: string, signal?: AbortSignal): Promise<void> {
+  cleanupGuard(id, '运行');
+  await cleanupRow(`/api/test-runs/${id}?actor=${WEB_ACTOR}`, signal);
+}
+
+/** Purges every finished test run that occurred before `before`; running rows never enter the set. */
+export async function purgeTestRuns(before: string, signal?: AbortSignal): Promise<number> {
+  return await cleanupBatch(`/api/test-runs?before=${cleanupBefore(before)}&actor=${WEB_ACTOR}`, signal);
+}
+
+/* ------------------------------- scheduler tasks ------------------------------ */
+
+/** Deletes one terminal scheduler task: its decision events cascade; an active task is a 409 refusal. */
+export async function deleteSchedulerTask(taskId: string, signal?: AbortSignal): Promise<void> {
+  cleanupGuard(taskId, '调度任务');
+  await cleanupRow(`/api/scheduler/tasks/${taskId}?actor=${WEB_ACTOR}`, signal);
+}
+
+/** Purges every terminal scheduler task that occurred before `before` (state=terminal). */
+export async function purgeSchedulerTasks(before: string, signal?: AbortSignal): Promise<number> {
+  return await cleanupBatch(`/api/scheduler/tasks?state=terminal&before=${cleanupBefore(before)}&actor=${WEB_ACTOR}`, signal);
+}
+
+/* ----------------------------- recovery operations ---------------------------- */
+
+/** Deletes one recovery finding in any status — open included, by the owner's all-resources-deletable ruling. */
+export async function deleteRecoveryOperation(operationId: string, signal?: AbortSignal): Promise<void> {
+  cleanupGuard(operationId, '恢复发现');
+  await cleanupRow(`/api/recovery/operations/${operationId}?actor=${WEB_ACTOR}`, signal);
+}
+
+/** Purges the disposed findings (resolved/dismissed) that occurred before `before`; open rows never enter it. */
+export async function purgeRecoveryOperations(before: string, signal?: AbortSignal): Promise<number> {
+  return await cleanupBatch(`/api/recovery/operations?status=resolved,dismissed&before=${cleanupBefore(before)}&actor=${WEB_ACTOR}`, signal);
+}
+
+/* --------------------------------- workspaces --------------------------------- */
+
+/** Deletes one removed workspace mapping row; an active row is a 409 pointing at the controlled cleanup flow. */
+export async function deleteWorkspace(id: string, signal?: AbortSignal): Promise<void> {
+  cleanupGuard(id, '工作区');
+  await cleanupRow(`/api/workspaces/${id}?actor=${WEB_ACTOR}`, signal);
+}
+
+/** Purges the removed workspace rows that occurred before `before` (state=removed); the disk is never touched. */
+export async function purgeWorkspaces(before: string, signal?: AbortSignal): Promise<number> {
+  return await cleanupBatch(`/api/workspaces?state=removed&before=${cleanupBefore(before)}&actor=${WEB_ACTOR}`, signal);
+}

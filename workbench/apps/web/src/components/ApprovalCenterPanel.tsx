@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { Alert, Button, Card, Empty, Input, Select, Space, Table, Tag, Typography, message } from 'antd';
 import {
-  ApiError, getProjects, getWorkflowRun, listApprovals, submitApprovalDecision,
+  ApiError, deleteApproval, getProjects, getWorkflowRun, listApprovals, purgeApprovals,
+  submitApprovalDecision,
   type ApprovalRowView, type HulaneTicketView, type RegisteredProject, type TicketSourceView,
   type WorkflowEventRow,
 } from '../api/client';
@@ -134,6 +135,10 @@ export function ApprovalCenterPanel() {
   const [expanded, setExpanded] = useState<string | null>(null);
   const [events, setEvents] = useState<Record<string, WorkflowEventRow[]>>({});
   const [forms, setForms] = useState<Record<string, DecisionForm>>({});
+  // REQ-48:已决策（拒绝/已失效）审批行的删除与批量清理——待批行没有入口（删除不是决策），
+  // 已批准行由后端的重放保护拒绝；入口的忙碌与错误走本组件既有的 messageApi 展示。
+  const [deleting, setDeleting] = useState('');
+  const [purging, setPurging] = useState(false);
   const [messageApi, contextHolder] = message.useMessage();
   const mounted = useRef(true);
 
@@ -245,6 +250,36 @@ export function ApprovalCenterPanel() {
     }
   };
 
+  // REQ-48:删除一条已决策审批，或按当前时刻批量清理已拒绝/已撤销（含超时）的审批记录。
+  // 运行审计流保留一条 approval_removed 摘要；成功后走既有刷新路径，失败显示可读原因。
+  const remove = async (row: ApprovalRowView): Promise<void> => {
+    setDeleting(row.id);
+    try {
+      await deleteApproval(row.id);
+      if (!mounted.current) return;
+      void messageApi.success(`已删除审批 ${row.id.slice(0, 8)}`);
+      await refresh();
+    } catch (error) {
+      if (mounted.current) void messageApi.error(error instanceof ApiError ? error.message : '删除失败，请重试');
+    } finally {
+      if (mounted.current) setDeleting('');
+    }
+  };
+
+  const purge = async (): Promise<void> => {
+    setPurging(true);
+    try {
+      const deleted = await purgeApprovals(new Date().toISOString());
+      if (!mounted.current) return;
+      void messageApi.success(`已清理 ${deleted} 条`);
+      await refresh();
+    } catch (error) {
+      if (mounted.current) void messageApi.error(error instanceof ApiError ? error.message : '清理失败，请重试');
+    } finally {
+      if (mounted.current) setPurging(false);
+    }
+  };
+
   const statCells = (row: ApprovalRowView): Array<[string, string]> => [
     ['目标仓库', row.target_repository ?? '—'],
     ['目标分支', row.target_branch ?? '—'],
@@ -348,7 +383,14 @@ export function ApprovalCenterPanel() {
     </Card>
     {loadError && <Alert type="error" showIcon message={loadError} />}
     <Card size="small" title={<Space size={8}>审批队列 <Tag>工作流门禁 · hulane 工单</Tag></Space>}
-      extra={<Text type="secondary" style={{ fontSize: 12 }}>共 {total} 条本地审批</Text>}>
+      extra={<Space size={10}>
+        <Text type="secondary" style={{ fontSize: 12 }}>共 {total} 条本地审批</Text>
+        <ConfirmAction size="small" danger label="清理已拒/已撤销审批" okText="确认清理"
+          title="确认清理已拒/已撤销审批？"
+          description="删除全部已拒绝与已失效（含超时）审批记录；待批行绝不进入清理，已批准行受重放保护，按当前时刻截断。"
+          ariaLabel="清理已拒/已撤销审批" loading={purging} disabled={purging}
+          onConfirm={() => void purge()} />
+      </Space>}>
       <Table aria-label="审批队列" rowKey="id" size="small" dataSource={queue}
         pagination={{ pageSize: 10, showSizeChanger: false }}
         locale={{ emptyText: <Empty description="当前没有符合筛选的审批事项" /> }}
@@ -379,9 +421,21 @@ export function ApprovalCenterPanel() {
                   {formatRemain(remain)}</Text>;
           } },
           { title: '操作', key: 'action', render: (_, row: ApprovalRowView) =>
-            row.decision === 'requested'
-              ? <Text type="secondary" style={{ fontSize: 12 }}>在展开的证据卡中提交受控决策</Text>
-              : <Text type="secondary" style={{ fontSize: 12 }}>{row.verified_by ?? '—'}</Text> },
+            <Space direction="vertical" size={4}>
+              {row.decision === 'requested'
+                ? <Text type="secondary" style={{ fontSize: 12 }}>在展开的证据卡中提交受控决策</Text>
+                : <Text type="secondary" style={{ fontSize: 12 }}>{row.verified_by ?? '—'}</Text>}
+              {/* REQ-48:已拒/已撤销行的删除入口；requested 行没有入口（删除不是决策）。 */}
+              {(row.decision === 'rejected' || row.decision === 'revoked') &&
+                <span onClick={event => event.stopPropagation()}>
+                  <ConfirmAction size="small" danger label="删除" okText="确认删除"
+                    title={`确认删除该审批（${statusOf(row).text}）？`}
+                    description="删除该已决策审批记录；运行审计流保留一条 approval_removed 摘要，不可恢复。"
+                    ariaLabel={`删除审批 ${row.id.slice(0, 8)}`} loading={deleting === row.id}
+                    disabled={deleting === row.id}
+                    onConfirm={() => void remove(row)} />
+                </span>}
+            </Space> },
         ]}
         expandable={{
           expandedRowKeys: expanded === null ? [] : [expanded],
