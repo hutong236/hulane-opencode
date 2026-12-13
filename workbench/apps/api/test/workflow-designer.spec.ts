@@ -322,6 +322,91 @@ test('pointer routes: read, default rollback, explicit rollback and its conflict
   assert.equal(nothing.statusCode, 404);
 });
 
+// REQ-51: the published delete route. The run fixture is the runs table's handover shape (a work item
+// binding a requirement version) — the guard counts every run state, terminal included.
+function seedRun(db: WorkbenchDatabase, definitionId: string): string {
+  const projectId = db.projects.create({ slug: 'cmdb', name: 'CMDB', repoRoot: '/tmp/cmdb' }).id;
+  const requirement = db.requirements.create({
+    requirementKey: 'REQ-951', content: {
+      title: '审计删除', background: '', goal: '', scope: '', priority: 'high', risk: '低',
+      environment: '', acceptanceCriteria: [{ id: 'AC-1', text: 'a' }],
+    }, actor: 'alice', summary: '初稿',
+  });
+  const versionId = db.requirements.versions(requirement.id).at(-1)!.id;
+  const itemId = 'd7d7d7d7-0000-4000-8000-000000000001';
+  db.connection.prepare(`
+    INSERT INTO work_items(id, project_id, requirement_version_id, external_key, created_at, updated_at)
+    VALUES (?, ?, ?, 'req-951-run-1', ?, ?)
+  `).run(itemId, projectId, versionId, '2026-12-13T00:00:00.000Z', '2026-12-13T00:00:00.000Z');
+  const runId = 'd7d7d7d7-0000-4000-8000-000000000002';
+  db.connection.prepare(`
+    INSERT INTO workflow_runs(id, definition_id, work_item_id, status, frozen_json, frozen_sha256, created_at)
+    VALUES (?, ?, ?, 'succeeded', '{}', ?, ?)
+  `).run(runId, definitionId, itemId, 'a'.repeat(64), '2026-12-13T00:00:00.000Z');
+  return runId;
+}
+
+test('the published delete route: 400 guards, 204 clears three tables, a run reference is a 409, unknown is 404', async (t) => {
+  const f = await setup('wb-api-designer-delpub-');
+  t.after(() => f.dispose());
+  const draft = await (await f.createDraft({ name: 'del-flow', document: SIMPLE })).json();
+  const v1 = (await f.app.inject({
+    method: 'POST', url: `/api/workflows/designer/drafts/${draft.id}/publish`, payload: {},
+  })).json();
+  const sibling = await (await f.createDraft({ name: 'keep-flow', document: SIMPLE })).json();
+  await f.app.inject({
+    method: 'POST', url: `/api/workflows/designer/drafts/${sibling.id}/publish`, payload: {},
+  });
+  const runId = seedRun(f.db, v1.definition.id);
+
+  // The guards: a non-name path and a missing actor are 400s, before anything is looked up.
+  const badName = await f.app.inject({ method: 'DELETE', url: '/api/workflows/designer/published/NOT-A-NAME?actor=bob' });
+  assert.equal(badName.statusCode, 400);
+  const noActor = await f.app.inject({ method: 'DELETE', url: '/api/workflows/designer/published/del-flow' });
+  assert.equal(noActor.statusCode, 400);
+  const emptyActor = await f.app.inject({ method: 'DELETE', url: '/api/workflows/designer/published/del-flow?actor=%20%20' });
+  assert.equal(emptyActor.statusCode, 400);
+
+  // The run-reference refusal: even a terminal run pins the name, 409 with the fixed reason and the
+  // referencing run ids, and nothing anywhere has moved.
+  const tablesBefore = [
+    countOf(f.db, 'workflow_definitions'), countOf(f.db, 'workflow_published'),
+    countOf(f.db, 'workflow_publish_events'), countOf(f.db, 'workflow_runs'),
+  ];
+  const referenced = await f.app.inject({ method: 'DELETE', url: '/api/workflows/designer/published/del-flow?actor=bob' });
+  assert.equal(referenced.statusCode, 409);
+  assert.equal(referenced.json().reason, 'run_reference');
+  assert.deepEqual(referenced.json().runs, [runId]);
+  assert.deepEqual([
+    countOf(f.db, 'workflow_definitions'), countOf(f.db, 'workflow_published'),
+    countOf(f.db, 'workflow_publish_events'), countOf(f.db, 'workflow_runs'),
+  ], tablesBefore, 'the refusal is a guard, not a partial delete');
+
+  // The run cleanup channel unblocks it; then the delete clears all three tables in one transaction,
+  // leaves the sibling name whole, and a repeat and an unknown name are 404s.
+  f.db.connection.prepare('DELETE FROM workflow_runs WHERE id = ?').run(runId);
+  const deleted = await f.app.inject({ method: 'DELETE', url: '/api/workflows/designer/published/del-flow?actor=bob' });
+  assert.equal(deleted.statusCode, 204);
+  assert.equal(deleted.body, '');
+  assert.equal(countOf(f.db, 'workflow_definitions'), 1);
+  assert.equal(countOf(f.db, 'workflow_published'), 1);
+  assert.ok(countOf(f.db, 'workflow_publish_events') >= 1, 'the sibling keeps its audit rows');
+  assert.equal((f.db.connection.prepare(
+    'SELECT COUNT(*) AS n FROM workflow_publish_events WHERE name = ?').get('del-flow') as { n: number }).n, 0);
+  const pointer = await f.app.inject({ url: '/api/workflows/designer/published/keep-flow' });
+  assert.equal(pointer.statusCode, 200);
+  const repeat = await f.app.inject({ method: 'DELETE', url: '/api/workflows/designer/published/del-flow?actor=bob' });
+  assert.equal(repeat.statusCode, 404);
+  const unknown = await f.app.inject({ method: 'DELETE', url: '/api/workflows/designer/published/never-published?actor=bob' });
+  assert.equal(unknown.statusCode, 404);
+  // After the delete the name can publish fresh from version 1.
+  const freshDraft = await (await f.createDraft({ name: 'del-flow', document: SIMPLE })).json();
+  const fresh = (await f.app.inject({
+    method: 'POST', url: `/api/workflows/designer/drafts/${freshDraft.id}/publish`, payload: {},
+  })).json();
+  assert.equal(fresh.definition.version, 1);
+});
+
 test('export and import routes round-trip the canonical bytes; the format guard refuses', async (t) => {
   const f = await setup('wb-api-designer-envelope-');
   t.after(() => f.dispose());

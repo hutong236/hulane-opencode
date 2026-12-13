@@ -70,4 +70,18 @@ export class OpenCodeSessionRepository {
     `).all(projectId) as Array<Omit<OpenCodeSessionRecord, 'on_server'> & { on_server: number }>)
       .map(({ on_server, ...rest }) => ({ ...rest, on_server: on_server === 1 }));
   }
+
+  /**
+   * REQ-51: forgets one recorded session — the composite-primary-key DELETE, nothing else. This removes
+   * only the Workbench's own record row: the session on the OpenCode host is deliberately out of reach
+   * (no adapter delete face exists or is added), which is exactly why the API route refuses while this
+   * process holds the project's server — a deleted row would be re-recorded by the next `see` from the
+   * still-listed server sessions. An unknown pair answers false; repeating a delete of a forgotten
+   * session answers false again (idempotent).
+   */
+  forget(projectId: string, sessionId: string): boolean {
+    return this.db.prepare(
+      'DELETE FROM opencode_sessions WHERE project_id = ? AND session_id = ?',
+    ).run(projectId, sessionId).changes === 1;
+  }
 }

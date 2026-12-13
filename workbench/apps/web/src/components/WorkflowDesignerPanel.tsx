@@ -10,10 +10,10 @@ import {
 } from '@xyflow/react';
 import {
   DESIGNER_REFUSAL_MESSAGES, WorkflowDefinitionErrorsError, createDesignerDraft,
-  exportDesignerDefinition, getDesignerDraft, getProjects, importDesignerEnvelope,
-  listDesignerDrafts, listPublishedWorkflows, previewDesignerDraft, publishDesignerDraft,
-  updateDesignerDraft, type RegisteredProject, type WorkflowDraftView, type WorkflowPointerView,
-  type WorkflowPreviewView,
+  deletePublishedDefinition, exportDesignerDefinition, getDesignerDraft, getProjects,
+  importDesignerEnvelope, listDesignerDrafts, listPublishedWorkflows, previewDesignerDraft,
+  publishDesignerDraft, updateDesignerDraft, type RegisteredProject, type WorkflowDraftView,
+  type WorkflowPointerView, type WorkflowPreviewView,
 } from '../api/client';
 import {
   MAX_CANVAS_STEPS, STEP_KIND_GROUPS, WORKFLOW_STEP_KINDS, addStep, connect, dependsOnCandidates,
@@ -177,6 +177,29 @@ export function WorkflowDesignerPanel() {
   }, [refreshLists]);
 
   useEffect(() => () => window.clearTimeout(rejectTimer.current), []);
+
+  /* ------------------------- REQ-51: the published delete ------------------------- */
+
+  const [deletingPublished, setDeletingPublished] = useState<string | null>(null);
+
+  // One published name is deleted outright — versions, pointer and publish-chain audit events leave
+  // together (the approved channel). A run still referencing any version of the name is the API's 409
+  // `run_reference`, said in the page's words by the client's CLEANUP_REFUSALS mapping; the notice is
+  // the stateful one (the toast path is unreliable under React 19).
+  const deletePublishedAction = useCallback(async (name: string): Promise<void> => {
+    if (deletingPublished !== null) return;
+    setDeletingPublished(name);
+    try {
+      await deletePublishedDefinition(name);
+      setNotice({ type: 'success', text: `已删除已发布定义 ${name}：其发布链审计事件、发布指针与全部版本定义一并消失` });
+      await refreshLists();
+    } catch (error) {
+      const text = error instanceof Error ? error.message : '已发布定义删除失败';
+      setNotice({ type: 'error', text });
+    } finally {
+      setDeletingPublished(null);
+    }
+  }, [deletingPublished, refreshLists]);
 
   /* --------------------------- canvas ⇄ document ---------------------------- */
 
@@ -853,6 +876,13 @@ export function WorkflowDesignerPanel() {
                   onClick={() => void copyAsDraft(row.name, row.definition_id)}>复制为草稿</Button>
                 <Button size="small" aria-label={`导出 ${row.name} 信封`}
                   onClick={() => void exportEnvelope(row.definition_id, row.name)}>导出信封</Button>
+                {/* REQ-51: 已发布行的删除入口；run 引用拒绝的文案由客户端映射给出。 */}
+                <ConfirmAction size="small" danger label="删除" okText="确认删除"
+                  title={`确认删除已发布定义 ${row.name}？`}
+                  description="删除其全部版本定义、发布指针与发布链审计事件，不可恢复；存在引用该定义的运行（含终态）时将被拒绝，请先在执行监控删除对应运行。"
+                  ariaLabel={`删除已发布定义 ${row.name}`} loading={deletingPublished === row.name}
+                  disabled={deletingPublished !== null}
+                  onConfirm={() => void deletePublishedAction(row.name)} />
               </Space> },
           ]} />
       </Card>

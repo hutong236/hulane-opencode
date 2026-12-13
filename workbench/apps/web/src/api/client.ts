@@ -5057,6 +5057,53 @@ export function restoreConfiguration(
   return configDraftRequest(configDraftPath(projectId, '/restore'), 'POST', input, decodeRestoreResult, signal);
 }
 
+/* ---------------- REQ-51 the configuration write audit trail on the page ---------------- */
+
+/** One audit row of the write trail, exactly the fields the read-only route answers (no path, no credential). */
+export interface ConfigAuditEventView {
+  id: string;
+  scope: 'project' | 'global';
+  operation: 'save' | 'restore';
+  result: 'succeeded' | 'refused';
+  reason: string | null;
+  content_sha256: string;
+  backup_file: string | null;
+  actor: string;
+  created_at: string;
+}
+
+function decodeAuditEvent(value: unknown): ConfigAuditEventView {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid audit event');
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== 'string' || !UUID.test(row.id) ||
+      (row.scope !== 'project' && row.scope !== 'global') ||
+      (row.operation !== 'save' && row.operation !== 'restore') ||
+      (row.result !== 'succeeded' && row.result !== 'refused') ||
+      !(row.reason === null || typeof row.reason === 'string') ||
+      typeof row.content_sha256 !== 'string' || !SHA256.test(row.content_sha256) ||
+      !(row.backup_file === null || typeof row.backup_file === 'string') ||
+      typeof row.actor !== 'string' || row.actor === '' ||
+      typeof row.created_at !== 'string' || row.created_at === '') {
+    throw new Error('Invalid audit event');
+  }
+  return {
+    id: row.id, scope: row.scope, operation: row.operation, result: row.result,
+    reason: row.reason as string | null, content_sha256: row.content_sha256,
+    backup_file: row.backup_file as string | null, actor: row.actor, created_at: row.created_at,
+  };
+}
+
+/** The project scope's write-audit trail, oldest first: the list the settings panel shows above the draft. */
+export function listConfigAuditEvents(projectId: string, signal?: AbortSignal): Promise<ConfigAuditEventView[]> {
+  return requestJson(configDraftPath(projectId, '/events'), value => {
+    if (!value || typeof value !== 'object' || Array.isArray(value) ||
+        !Array.isArray((value as { events?: unknown }).events)) {
+      throw new Error('Invalid audit trail');
+    }
+    return ((value as { events: unknown[] }).events).map(decodeAuditEvent);
+  }, signal);
+}
+
 /* ---------------- REQ-35 (WB-026 CP3) MCP liveness probe, host layer, read-only ---------------- */
 
 /**
@@ -5506,6 +5553,9 @@ const CLEANUP_REFUSALS: Record<string, string> = {
   requirement_status: '仅已归档需求可删除，请先在需求详情归档',
   execution_domain: '需求仍有关联执行工作项，请先在工作流中心删除对应工作项',
   subtask_binding: '分析被子任务绑定，请先删除整条需求',
+  // The REQ-51 audit/designer/session deletes: a refusal's reason is said here too.
+  run_reference: '存在引用该定义的运行，请先在执行监控删除对应运行',
+  server_holds_session: '本进程持有该项目的 OpenCode 服务，请先停止服务再删除会话',
 };
 
 /** One cleanup DELETE: settles to the response when the API accepted it, or throws the refusal in words. */
@@ -5689,4 +5739,32 @@ export async function deleteImpactAnalysis(requirementId: string, analysisId: st
   cleanupGuard(requirementId, '需求');
   cleanupGuard(analysisId, '分析');
   await cleanupRow(`/api/requirements/${requirementId}/impact/${analysisId}?actor=${WEB_ACTOR}`, signal);
+}
+
+/* ------------------- REQ-51 the audit/designer/session deletes ------------------- */
+
+/**
+ * The REQ-51 deletes as the pages call them: the configuration audit trail's project-scope purge answers
+ * 200 `{ deleted: n }` and answers the count, the published-definition delete and the recorded-session
+ * delete answer 204 and settle. Every ask names its actor `web`, a malformed id or name never leaves the
+ * page, and a 409 refusal's reason (`run_reference`, `server_holds_session`) is said in the page's words
+ * through the same CLEANUP_REFUSALS mapping the execution domain's cleanup keeps.
+ */
+
+/** Purges the project-scope audit rows that occurred before `before`; `global` rows and the disk stay. */
+export async function purgeConfigAuditEvents(projectId: string, before: string, signal?: AbortSignal): Promise<number> {
+  cleanupGuard(projectId, '项目');
+  return await cleanupBatch(
+    `/api/projects/${projectId}/configuration/events?before=${cleanupBefore(before)}&actor=${WEB_ACTOR}`, signal);
+}
+
+/** Deletes one published workflow name outright — its versions, pointer and publish-chain audit events. */
+export async function deletePublishedDefinition(name: string, signal?: AbortSignal): Promise<void> {
+  if (!WORKFLOW_NAME_PATTERN.test(name)) throw new ApiError('工作流名称无效', 400);
+  await cleanupRow(`${DESIGNER_BASE}/published/${name}?actor=${WEB_ACTOR}`, signal);
+}
+
+/** Deletes one recorded session row; a held server refuses first (the row would be re-recorded). */
+export async function deleteOpencodeSession(projectId: string, sessionId: string, signal?: AbortSignal): Promise<void> {
+  await cleanupRow(`${sessionPath(projectId, sessionId)}?actor=${WEB_ACTOR}`, signal);
 }

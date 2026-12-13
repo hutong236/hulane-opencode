@@ -8,7 +8,9 @@ import { createIsolatedTestDatabase } from '../src/index.ts';
  * table. The append validates the reason XOR rule and the actor contract before the schema CHECK can
  * surface as a raw constraint error, passes the event bundle through the redaction layer, and the
  * read answers the trail oldest first (created_at ASC, rowid ASC — the workflow designer's eventsOf
- * order). The table itself is immutable at the schema level, so no update or delete path exists here.
+ * order). Migration 24 (REQ-51) removed the no-update/no-delete triggers; the repository still exposes
+ * no UPDATE path, and its one sanctioned remover is the project-scope purgeProjectBefore (no tombstone
+ * row — the 方案 B ruling), so the append and the read keep their shapes beside it.
  */
 
 const sha256 = (text: string): string => createHash('sha256').update(text).digest('hex');

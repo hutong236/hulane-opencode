@@ -842,3 +842,46 @@ test('a real server gives a session that runs the read-only agent from its first
     assert.deepEqual([stopped.statusCode, gone(server.pid as number)], [200, true]);
     assert.deepEqual(h.database.opencodeSessions.forProject(id).map(one => one.session_id), [session.id]);
   });
+
+// REQ-51: the recorded-session delete. A held server refuses with server_holds_session before anything is
+// asked of it (the next sessions read would re-record the row); once nothing is held, the row alone leaves.
+test('a recorded session deletes only while no server is held: held is a 409 refusal, unheld a 204, unknown and repeat a 404', { timeout: 60_000 }, async (t) => {
+  const h = await harness(t);
+  const { id } = await h.register('sessions-del');
+  // Two record rows through the repository — the shape a sessions read records.
+  h.database.opencodeSessions.see(id, [
+    { id: 'ses_heldtest0000000000000000000001', title: '持有期会话', created: 1 },
+    { id: 'ses_gonetest0000000000000000000001', title: '待删会话', created: 2 },
+  ]);
+  // The guards: a session-shaped path and an actor are required, before any state is looked at.
+  const badSession = await h.call('DELETE', `${sessionsUrl(id)}/not-a-session?actor=web`);
+  assert.equal(badSession.statusCode, 400);
+  const noActor = await h.call('DELETE', `${sessionsUrl(id)}/ses_gonetest0000000000000000000001`);
+  assert.equal(noActor.statusCode, 400);
+
+  // Held: the managed start puts the project in the held map, and the delete refuses with the fixed
+  // reason — zero rows moved, and the fake never answered a delete-shaped question.
+  const started = await h.call('POST', url(id), { mode: 'managed' });
+  assert.equal(started.statusCode, 201, started.body);
+  const heldDelete = await h.call('DELETE', `${sessionsUrl(id)}/ses_gonetest0000000000000000000001?actor=web`);
+  assert.equal(heldDelete.statusCode, 409);
+  assert.equal(heldDelete.json().reason, 'server_holds_session');
+  assert.deepEqual(h.database.opencodeSessions.forProject(id).map(one => one.session_id).sort(), [
+    'ses_gonetest0000000000000000000001', 'ses_heldtest0000000000000000000001',
+  ]);
+
+  // Not held: the same delete lands 204 and the row is gone; the sibling and the other project stay.
+  const stopped = await h.call('DELETE', url(id));
+  assert.equal(stopped.statusCode, 200, stopped.body);
+  const deleted = await h.call('DELETE', `${sessionsUrl(id)}/ses_gonetest0000000000000000000001?actor=web`);
+  assert.equal(deleted.statusCode, 204);
+  assert.equal(deleted.body, '');
+  assert.deepEqual(h.database.opencodeSessions.forProject(id).map(one => one.session_id),
+    ['ses_heldtest0000000000000000000001']);
+  // The repeat and the unknown pair are 404s that name the session face's not_found reason.
+  for (const ask of ['ses_gonetest0000000000000000000001', 'ses_missing000000000000000000000001']) {
+    const missing = await h.call('DELETE', `${sessionsUrl(id)}/${ask}?actor=web`);
+    assert.equal(missing.statusCode, 404);
+    assert.equal(missing.json().reason, 'not_found');
+  }
+});

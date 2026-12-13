@@ -376,3 +376,57 @@ test('a failed audit insert after a successful disk write answers 500 with the b
   assert.equal(refused.statusCode, 400);
   assert.equal(refused.json().reason, 'protected_mcp_disabled');
 });
+
+// REQ-51 (Gate A approved): the project scope's batch purge of the audit trail — the destructive
+// counterpart of the read-only events query, gated by the same registered-project precheck.
+test('the audit purge route removes exactly the project rows before the cutoff: global survives, repeat answers 0, and the purge itself writes no audit row', async (t) => {
+  const f = await setup('wb-api-configaudit-purge-');
+  t.after(() => f.dispose());
+  // One project-scope row through the real save engine, one global row seeded before the cutoff.
+  const content = { ...clone(PROTECTED_CONFIG), model: 'anthropic/haiku-4' };
+  assert.equal((await f.createDraft(content)).statusCode, 201);
+  assert.equal((await f.save('purge-alice')).statusCode, 200);
+  f.db.connection.prepare(`
+    INSERT INTO config_write_events(id, scope, operation, result, reason, content_sha256, backup_file, actor, created_at)
+    VALUES ('a9a9a9a9-0000-4000-8000-000000000001', 'global', 'save', 'succeeded', null, ?, null, 'bob',
+      '2020-01-01T00:00:00.000Z')
+  `).run('d'.repeat(64));
+  const rowsBefore = auditRows(f);
+  assert.equal(rowsBefore.length, 2);
+
+  // The guards: a missing actor, a missing/malformed before, and a bad project id are 400s; an unknown
+  // project is the 404 the registered-project precheck gives.
+  const noActor = await f.app.inject({ method: 'DELETE', url: f.suffix('events?before=2027-01-01T00:00:00.000Z') });
+  assert.equal(noActor.statusCode, 400);
+  const noBefore = await f.app.inject({ method: 'DELETE', url: `${f.suffix('events')}?actor=bob` });
+  assert.equal(noBefore.statusCode, 400);
+  const badBefore = await f.app.inject({ method: 'DELETE', url: `${f.suffix('events')}?actor=bob&before=not-a-date` });
+  assert.equal(badBefore.statusCode, 400);
+  const badId = await f.app.inject({ method: 'DELETE', url: '/api/projects/not-an-id/configuration/events?actor=bob&before=2027-01-01T00:00:00.000Z' });
+  assert.equal(badId.statusCode, 400);
+  const unknown = await f.app.inject({
+    method: 'DELETE',
+    url: '/api/projects/99999999-9999-4999-8999-999999999999/configuration/events?actor=bob&before=2027-01-01T00:00:00.000Z',
+  });
+  assert.equal(unknown.statusCode, 404);
+
+  // The purge answers { deleted: n }; the global row is outside the surface, the project row is gone.
+  const purged = await f.app.inject({
+    method: 'DELETE', url: `${f.suffix('events')}?actor=bob&before=2027-01-01T00:00:00.000Z`,
+  });
+  assert.equal(purged.statusCode, 200);
+  assert.deepEqual(purged.json(), { deleted: 1 });
+  assert.deepEqual(auditRows(f).map(row => row.scope), ['global']);
+  // The purge itself landed no tombstone row (方案 B): what remains is exactly the pre-purge global row,
+  // byte-identical — the audit face gained nothing from the delete channel.
+  assert.deepEqual(auditRows(f), rowsBefore.filter(row => row.scope === 'global'));
+  const listed = await f.events();
+  assert.equal(listed.statusCode, 200);
+  assert.deepEqual(listed.json().events, []);
+  // A repeat and an empty window answer 0: the idempotent face of a batch purge.
+  const repeat = await f.app.inject({
+    method: 'DELETE', url: `${f.suffix('events')}?actor=bob&before=2027-01-01T00:00:00.000Z`,
+  });
+  assert.equal(repeat.statusCode, 200);
+  assert.deepEqual(repeat.json(), { deleted: 0 });
+});

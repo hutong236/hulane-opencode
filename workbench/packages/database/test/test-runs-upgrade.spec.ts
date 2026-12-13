@@ -35,9 +35,10 @@ test('a fresh database carries both test-run tables and verifies', () => {
     const applied = database.connection.prepare(
       'SELECT version, name FROM schema_migrations ORDER BY version').all() as
       Array<{ version: number; name: string }>;
-    // REQ-49: v23 需求域可删迁移落库,钉扎顺延一位。
-    assert.deepEqual(applied.at(-1), { version: 23, name: 'requirement_domain_deletable' });
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 23); // REQ-49
+    // REQ-49: v23 需求域可删;REQ-51: v24 审计表可删——钉扎顺延两位。
+    assert.deepEqual(applied.at(-2), { version: 23, name: 'requirement_domain_deletable' });
+    assert.deepEqual(applied.at(-1), { version: 24, name: 'audit_tables_deletable' });
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 24); // REQ-51
     verifySchema(database.connection);
     const tables = database.connection.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as
       Array<{ name: string }>;
@@ -69,9 +70,10 @@ test('a version-17 database gains the test-run tables on the next start: its row
     const applied = database.connection.prepare(
       'SELECT version, name FROM schema_migrations ORDER BY version').all() as
       Array<{ version: number; name: string }>;
-    // REQ-49: v23 需求域可删迁移落库,钉扎顺延一位。
-    assert.deepEqual(applied.at(-1), { version: 23, name: 'requirement_domain_deletable' });
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 23); // REQ-49
+    // REQ-49: v23 需求域可删;REQ-51: v24 审计表可删——钉扎顺延两位。
+    assert.deepEqual(applied.at(-2), { version: 23, name: 'requirement_domain_deletable' });
+    assert.deepEqual(applied.at(-1), { version: 24, name: 'audit_tables_deletable' });
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 24); // REQ-51
     assert.equal(applyMigrations(database.connection), BASE_MIGRATIONS.length);
     // The scaffold rows the database already carried are byte-identical: migration 18 added tables only.
     const projects = database.connection.prepare('SELECT id, slug FROM projects').all() as

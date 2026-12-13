@@ -38,6 +38,22 @@ export class WorkflowPointerConflictError extends Error {
   }
 }
 
+/**
+ * The published name still stands on runs: any run — terminal ones included, the REQ-47 delete channel's
+ * own frozen-definition semantics — references one of the name's definition versions, so the definition
+ * cannot leave while a run may be replayed against it. The refusal names the fixed reason `run_reference`
+ * and carries the referencing runs' ids; the caller is pointed at the run cleanup channel first, and no
+ * row of the three has moved when it fires.
+ */
+export class WorkflowPublishedReferencedError extends Error {
+  constructor(readonly runs: readonly string[]) {
+    super(runs.length === 1
+      ? `The published definition is still referenced by workflow run ${runs[0]}`
+      : `The published definition is still referenced by ${runs.length} workflow runs`);
+    this.name = 'WorkflowPublishedReferencedError';
+  }
+}
+
 /** The versioned export/import envelope: a draft on the wire, never a published version. */
 export const WORKFLOW_ENVELOPE_FORMAT = 'hulane.workflow-envelope';
 /** The only envelope version this repository reads or writes; anything else is refused on import. */
@@ -270,6 +286,45 @@ export class WorkflowDesignerRepository {
   findDraft(draftId: string): WorkflowDraftRecord | null {
     const row = this.db.prepare(`${SELECT_DRAFT} WHERE id = ?`).get(draftId) as DraftRow | undefined;
     return row === undefined ? null : draftOf(row);
+  }
+
+  /**
+   * REQ-51: deletes one published workflow name outright — every `workflow_publish_events` row of the
+   * name, the current-version pointer, and every definition version of the name, in that order, in one
+   * BEGIN IMMEDIATE transaction (the publish chain's audit leaves with the definition it audits; the
+   * migration-24 comment and the PR say this in the open). The guard runs inside the same transaction:
+   * any `workflow_runs` row — terminal included — referencing one of the name's definition versions
+   * throws `WorkflowPublishedReferencedError` (reason `run_reference`) and nothing has moved; the caller
+   * is pointed at the REQ-47 run cleanup first, never an automatic cascade into runs. A draft of the
+   * same name and every sibling name are untouched, and after the delete the name can publish fresh from
+   * version 1. An unknown name deletes nothing and answers false.
+   */
+  deletePublished(name: string, actor: string): boolean {
+    if (typeof name !== 'string' || !WORKFLOW_NAME.test(name)) {
+      throw new Error('A workflow name is 2–64 lowercase letters, digits, dashes or underscores');
+    }
+    if (typeof actor !== 'string' || !actor.trim() || actor.length > 100) {
+      throw new Error('An actor is 1–100 characters');
+    }
+    return this.db.transaction((): boolean => {
+      const definitionIds = (this.db.prepare(
+        'SELECT id FROM workflow_definitions WHERE name = ? ORDER BY version',
+      ).all(name) as Array<{ id: string }>).map(row => row.id);
+      if (definitionIds.length === 0) return false;
+      // The run-reference guard, fail-closed: one query covers every definition version of the name,
+      // terminal runs included — a finished run still proves the definition bytes were executed once.
+      const referencing = this.db.prepare(`
+        SELECT DISTINCT workflow_runs.id FROM workflow_runs
+        JOIN workflow_definitions ON workflow_runs.definition_id = workflow_definitions.id
+        WHERE workflow_definitions.name = ? ORDER BY workflow_runs.id
+      `).all(name) as Array<{ id: string }>;
+      if (referencing.length > 0) throw new WorkflowPublishedReferencedError(referencing.map(row => row.id));
+      this.db.prepare('DELETE FROM workflow_publish_events WHERE name = ?').run(name);
+      this.db.prepare('DELETE FROM workflow_published WHERE name = ?').run(name);
+      const placeholders = definitionIds.map(() => '?').join(', ');
+      this.db.prepare(`DELETE FROM workflow_definitions WHERE id IN (${placeholders})`).run(...definitionIds);
+      return true;
+    }).immediate();
   }
 
   drafts(): WorkflowDraftRecord[] {

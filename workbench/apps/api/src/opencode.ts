@@ -4,6 +4,7 @@ import {
   type NewOpenCodeServer, type ImpactCandidateRecord, type OpenCodeServerRecord, type OpenCodeServerState,
   type OpenCodeSessionRecord, type WorkbenchDatabase,
 } from '@hulane/workbench-database';
+import { actorGuard } from './query-guards.js';
 import {
   OpenCodeError, READONLY_AGENT_ID, RunningOpenCodeServer, ServerStartError, VERIFIED_VERSION, connectOpenCode,
   endLeftoverServer, startManagedOpenCode,
@@ -26,12 +27,14 @@ type Refusal =
   | 'already_running'    // this process holds a server for the project
   | 'running_elsewhere'  // another Workbench process that is still there does
   | 'leftover'           // one an earlier Workbench process left behind may still be there
-  | 'not_readonly';      // the server, or the session, does not run the agent that is proven read-only
+  | 'not_readonly'       // the server, or the session, does not run the agent that is proven read-only
+  | 'server_holds_session'; // REQ-51: the held server still lists the session, so its record row would come back
 const REFUSALS: Record<Refusal, string> = {
   already_running: 'An OpenCode server is already running for this project',
   running_elsewhere: 'An OpenCode server of this project is held by another Workbench process',
   leftover: 'A server left behind by an earlier Workbench run may still be there; stop it first',
   not_readonly: 'This session does not run the agent that is proven read-only, so no task is given to it',
+  server_holds_session: 'This process holds the project\'s OpenCode server; stop it before deleting a recorded session',
 };
 
 export class ProjectAbsent extends Error {}
@@ -353,6 +356,20 @@ export class OpenCodeServers {
     await this.lookedOnce();
     this.project(projectId);
     return this.database().opencodeSessions.forProject(projectId);
+  }
+
+  /**
+   * REQ-51: forgets one recorded session of the project. While this process holds the project's server the
+   * delete is refused (`server_holds_session`): the next sessions read would re-record the row from the
+   * server's own list, so a delete that ran would be a lie. Not held, the record row alone is deleted —
+   * the host keeps its session (no adapter delete face exists or is added), the server records keep their
+   * replace-on-next-start semantics, and an unknown pair answers false (the route's 404).
+   */
+  async forgetSession(projectId: string, sessionId: string): Promise<boolean> {
+    await this.lookedOnce();
+    this.project(projectId);
+    if (this.held.has(projectId)) throw new Refused('server_holds_session');
+    return this.database().opencodeSessions.forget(projectId, sessionId);
   }
 
   /** One session of the project, or `SessionAbsent` when the server has none such there. */
@@ -718,6 +735,23 @@ export function registerOpenCodeRoutes(app: FastifyInstance, servers: () => Open
       return { session: await servers().session(request.params.id, sessionIdOf(request)) };
     } catch (error) { return sessionFailure(reply, error); }
   });
+
+  // REQ-51: forgets one recorded session. A session-shaped path is required (400 otherwise) and the ask names
+  // its actor (400 otherwise, the REQ-47 cleanup convention). A held server refuses with 409 server_holds_session
+  // — the next sessions read would re-record the row — and no server is started, stopped or asked on any path.
+  app.delete<{ Params: { id: string; sessionId: string }; Querystring: { actor?: string } }>(
+    ONE_SESSION, async (request, reply) => {
+      if (!UUID.test(request.params.id)) return reply.code(400).send({ error: 'Invalid project ID' });
+      if (actorGuard((request.query as { actor?: string }).actor) === null) {
+        return reply.code(400).send({ error: 'Invalid OpenCode server request' });
+      }
+      try {
+        const deleted = await servers().forgetSession(request.params.id, sessionIdOf(request));
+        return deleted ? reply.code(204).send() : reply.code(404).send({
+          error: 'No such session in this project', reason: 'not_found',
+        });
+      } catch (error) { return failure(reply, error); }
+    });
 
   // The text is queued; the answer comes later, through the events of the session. 202, not 201: the run is not
   // part of this answer.

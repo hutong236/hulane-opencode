@@ -32,7 +32,10 @@ const DROPPED_TRIGGERS = [
   'requirement_versions_no_update', 'requirement_versions_no_delete',
   'requirement_acceptance_reports_no_update', 'requirement_acceptance_reports_no_delete',
 ];
-const KEPT_TRIGGERS = [
+// REQ-51: the C4 pairs v23 deliberately kept are dropped by migration 24 (the owner's all-resources-
+// deletable ruling covers the last two audit tables too), so the full database holds no immutability
+// trigger at all — asserted in the same red/green split this test already keeps for v23.
+const C4_TRIGGERS_GONE_AFTER_V24 = [
   'workflow_publish_events_no_update', 'workflow_publish_events_no_delete',
   'config_write_events_no_update', 'config_write_events_no_delete',
 ];
@@ -84,7 +87,7 @@ function fixture(prefix: string, requirementKey = 'REQ-960') {
   };
 }
 
-test('v23 drops exactly the four requirement-domain triggers, keeps the C4 pairs, and every stored byte survives', () => {
+test('v23 drops exactly the four requirement-domain triggers (and v24 retires the C4 pairs REQ-51 owns), and every stored byte survives', () => {
   const dir = directory('wb-req-del-upgrade-');
   const file = join(dir, 'workbench.sqlite');
   // A database as the release before REQ-49 left it: twenty-two migrations, the triggers alive.
@@ -122,23 +125,25 @@ test('v23 drops exactly the four requirement-domain triggers, keeps the C4 pairs
     reportsBefore = old.prepare('SELECT * FROM requirement_acceptance_reports').all();
   } finally { old.close(); }
 
-  // The next start: the constructor applies migration 23 and verifies the schema.
+  // The next start: the constructor applies migrations 23 and 24 and verifies the schema.
   const database = new WorkbenchDatabase({ dataDirectory: dir });
   try {
     const applied = database.connection.prepare(
       'SELECT version, name FROM schema_migrations ORDER BY version').all() as
       Array<{ version: number; name: string }>;
-    assert.deepEqual(applied.at(-1), { version: 23, name: 'requirement_domain_deletable' });
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 23);
+    assert.deepEqual(applied.at(-1), { version: 24, name: 'audit_tables_deletable' }); // REQ-51
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 24); // REQ-51
     const triggers = (database.connection.prepare(
       "SELECT name FROM sqlite_master WHERE type = 'trigger'").all() as Array<{ name: string }>)
       .map(row => row.name);
     for (const trigger of DROPPED_TRIGGERS) {
       assert.ok(!triggers.includes(trigger), `${trigger} should be gone after v23`);
     }
-    // The workflow_publish_events / config_write_events pairs are C4's scope — untouched here.
-    for (const trigger of KEPT_TRIGGERS) {
-      assert.ok(triggers.includes(trigger), `${trigger} must survive v23`);
+    // The workflow_publish_events / config_write_events pairs are C4's scope — v23 kept them and v24
+    // (REQ-51, the owner's explicit high-risk Gate A approval) drops them; the v23 semantics live on in
+    // the C4 deliverable, this red/green split now asserts the whole database trigger-free.
+    for (const trigger of C4_TRIGGERS_GONE_AFTER_V24) {
+      assert.ok(!triggers.includes(trigger), `${trigger} should be gone after v24`);
     }
     // Historical rows keep their bytes: no ALTER, no rebuild, no backfill.
     assert.deepEqual(database.connection.prepare('SELECT * FROM requirement_versions ORDER BY version').all(),

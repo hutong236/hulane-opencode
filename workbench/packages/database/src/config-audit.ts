@@ -7,10 +7,15 @@ import { redactPayload } from './redaction.js';
  * project's opencode.json — the save and restore engines' guard-chain refusals and their successes —
  * lands one append-only row in `config_write_events` (migration 22): the offline fingerprint of the
  * content the write would have landed, the fixed refusal reason when the guards refused (present exactly
- * when the result is 'refused'), and the bare backup file name whenever the write created one. The table
- * is immutable at the schema level (the no-update/no-delete trigger precedent), so this repository has an
- * insert and a read — nothing else. The event bundle passes the WB-014 redaction layer before it lands,
- * the same structural guard every other audit append here carries.
+ * when the result is 'refused'), and the bare backup file name whenever the write created one. The
+ * event bundle passes the WB-014 redaction layer before it lands, the same structural guard every other
+ * audit append here carries. Migration 24 (REQ-51, the owner's 2026-12-11 "all resources deletable"
+ * ruling with the explicit high-risk Gate A approval) removed the no-update/no-delete triggers: this
+ * repository still exposes no UPDATE path (a landed row's content cannot be rewritten through here —
+ * the content hash and the absence of an update path say so), and its one sanctioned remover is the
+ * project-scope purge below; a purged interval's audit chain is not reconstructible, and the purge
+ * itself lands no tombstone row (the 方案 B ruling — the trace is the `?actor=` access log and the
+ * delivery record).
  */
 
 export type ConfigWriteScope = 'project' | 'global';
@@ -119,5 +124,21 @@ export class ConfigAuditRepository {
       : this.db.prepare(`${SELECT_EVENT} WHERE scope = 'project' ORDER BY created_at ASC, rowid ASC`).all()) as
       EventRow[];
     return rows.map(row => ({ ...row }));
+  }
+
+  /**
+   * REQ-51: the project scope's one sanctioned remover. Deletes every `scope = 'project'` row that
+   * occurred before the (already canonical ISO) `before` instant and answers how many rows left — the
+   * same count-back face the REQ-47 purges keep. The `global` rows are deliberately outside this
+   * channel (the approved scope ruling: the API cleanup surface is the project dimension, the same
+   * dimension the project-selector read narrows to). The purge writes no tombstone audit row (方案 B):
+   * what remains of a purged interval is the access log and the delivery record, not a surviving row,
+   * so the removed interval's chain is not reconstructible — the migration-24 comment and the PR say
+   * this in the open. The append path keeps working beside it; new rows after the cutoff are untouched.
+   */
+  purgeProjectBefore(before: string): number {
+    return this.db.prepare(
+      "DELETE FROM config_write_events WHERE scope = 'project' AND created_at < ?",
+    ).run(before).changes;
   }
 }

@@ -61,8 +61,10 @@ test('a version-13 database gains the DAG tables on the next start: its scaffold
       [22, 'config_write_audit'],
       // REQ-49: v23 需求域可删——四条需求域触发器 DROP。
       [23, 'requirement_domain_deletable'],
+      // REQ-51: v24 审计表可删——发布/配置审计四条触发器 DROP。
+      [24, 'audit_tables_deletable'],
     ]);
-    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 23); // REQ-49
+    assert.equal(Number(database.connection.pragma('user_version', { simple: true })), 24); // REQ-51
     assert.equal(applyMigrations(database.connection), BASE_MIGRATIONS.length);
     // The scaffold rows the database already carried are byte-identical: migration 14 added tables only.
     const items = database.connection.prepare(

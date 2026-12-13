@@ -2,8 +2,9 @@ import type { FastifyInstance } from 'fastify';
 import { existsSync } from 'node:fs';
 import {
   WorkbenchDatabase, WorkflowDefinitionInvalidError, WorkflowDraftConflictError, WorkflowPointerConflictError,
-  readRoster, type PublishEnvironmentFacts,
+  WorkflowPublishedReferencedError, readRoster, type PublishEnvironmentFacts,
 } from '@hulane/workbench-database';
+import { actorGuard } from './query-guards.js';
 import { buildConfigScan, type ConfigScanOptions } from './config-scan.js';
 
 /**
@@ -241,6 +242,35 @@ export function registerWorkflowDesignerRoutes(
       return failure(reply, error);
     }
   });
+
+  // REQ-51 (Gate A approved): deletes one published workflow name outright — the publish-chain audit
+  // events, the current-version pointer and every definition version of the name leave in one repository
+  // transaction (the approved order), while runs are never touched. A name-shaped path is required (400
+  // otherwise) and the ask names its actor (400 otherwise, the REQ-47 cleanup convention). Any run —
+  // terminal included — still referencing one of the name's definitions refuses with 409 `run_reference`
+  // (the REQ-47 run cleanup is the way out), an unknown name is 404, a deleted name is gone for good and
+  // can publish fresh from version 1.
+  app.delete<{ Params: { name: string }; Querystring: { actor?: string } }>(
+    `${BASE}/published/:name`, async (request, reply) => {
+      if (!WORKFLOW_NAME.test(request.params.name)) {
+        return reply.code(400).send({ error: 'A workflow name is 2–64 lowercase letters, digits, dashes or underscores' });
+      }
+      const actor = actorGuard((request.query as { actor?: string }).actor);
+      if (actor === null) {
+        return reply.code(400).send({ error: 'Invalid workflow designer request' });
+      }
+      try {
+        const deleted = designer().deletePublished(request.params.name, actor);
+        return deleted ? reply.code(204).send() : reply.code(404).send({ error: 'Workflow is not published' });
+      } catch (error) {
+        if (error instanceof WorkflowPublishedReferencedError) {
+          return reply.code(409).send({
+            error: error.message, reason: 'run_reference', runs: error.runs,
+          });
+        }
+        return failure(reply, error);
+      }
+    });
 
   // ---- the publish-chain audit (REQ-40) ------------------------------------
 
