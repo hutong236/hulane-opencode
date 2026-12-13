@@ -5556,6 +5556,11 @@ const CLEANUP_REFUSALS: Record<string, string> = {
   // The REQ-51 audit/designer/session deletes: a refusal's reason is said here too.
   run_reference: '存在引用该定义的运行，请先在执行监控删除对应运行',
   server_holds_session: '本进程持有该项目的 OpenCode 服务，请先停止服务再删除会话',
+  // The REQ-49 work-item delete guards' live pointers (BUG-53 closes the REQ-50 review note):
+  // each one points at the workflow center first, then the delete.
+  workspace_active: '工作区尚未清理：请先在工作流中心走确认清理流程，再删除工作项',
+  scheduler_active: '存在活跃调度任务：请先在工作流中心删除或取消对应调度任务',
+  run_active: '存在非终态运行：请等待运行结束或取消后再删除工作项',
 };
 
 /** One cleanup DELETE: settles to the response when the API accepted it, or throws the refusal in words. */
