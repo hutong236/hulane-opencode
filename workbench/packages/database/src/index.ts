@@ -105,7 +105,7 @@ export type {
 } from './workflows.js';
 export {
   WorkflowDesignerRepository, WorkflowDraftConflictError, WorkflowPointerConflictError,
-  WORKFLOW_ENVELOPE_FORMAT, WORKFLOW_ENVELOPE_VERSION,
+  WorkflowPublishedReferencedError, WORKFLOW_ENVELOPE_FORMAT, WORKFLOW_ENVELOPE_VERSION,
 } from './workflow-designer.js';
 export type {
   WorkflowDraftRecord, WorkflowDraftSource, WorkflowPublishedRecord, WorkflowPublishAction,

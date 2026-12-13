@@ -6,6 +6,7 @@ import {
   ROSTER_FILE_NAME, ROSTER_FORBIDDEN_TOOLS, parseRosterDocument,
   type AgentRosterEntry, type WorkflowRosterDocument, type WorkbenchDatabase,
 } from '@hulane/workbench-database';
+import { actorGuard, beforeGuard } from './query-guards.js';
 
 /**
  * WB-026 CP2: the in-process configuration draft engine and its controlled write surface for one
@@ -667,6 +668,29 @@ export function registerConfigDraftRoutes(app: FastifyInstance, database: () => 
     if (project === null) return reply;
     return { events: database().configAudit.eventsOf(project.id) };
   });
+
+  // REQ-51 (Gate A approved): the project scope's batch purge of the audit trail — the destructive
+  // counterpart of the read-only query above, gated by the same registered-project precheck (400 invalid
+  // ID / 404 unknown / 409 unavailable). `actor` is required (the REQ-47 cleanup convention; it names the
+  // purge in the access log, the trace that survives it) and `before` is a required ISO instant, so a
+  // bare call can never take the whole trail. The answer is `{ deleted: n }`; the purge itself writes no
+  // tombstone audit row (方案 B — the removed interval's chain is not reconstructible, the migration-24
+  // comment and the PR say this in the open) and never touches a `scope = 'global'` row. The disk, the
+  // config file and its backups are untouched: this channel deletes audit rows, nothing else.
+  app.delete<{ Params: { id: string }; Querystring: { before?: string; actor?: string } }>(
+    '/api/projects/:id/configuration/events', async (request, reply) => {
+      const project = registeredProject(reply, database, request.params.id);
+      if (project === null) return reply;
+      const query = request.query as { before?: string; actor?: string };
+      if (actorGuard(query.actor) === null) {
+        return reply.code(400).send({ error: 'Invalid configuration request' });
+      }
+      const before = beforeGuard(query.before);
+      if (before === null) {
+        return reply.code(400).send({ error: 'before is required and must be an ISO date' });
+      }
+      return { deleted: database().configAudit.purgeProjectBefore(before) };
+    });
 }
 
 /* ----------------------- The workflow execution roster (REQ-43) ----------------------- */

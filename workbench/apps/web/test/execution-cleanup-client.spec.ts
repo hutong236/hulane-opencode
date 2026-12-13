@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  ApiError, deleteApproval, deleteImpactAnalysis, deleteJob, deleteRecoveryOperation, deleteRequirement,
-  deleteSchedulerTask, deleteTestRun, deleteWorkflowRun, deleteWorkItem, deleteWorkspace, purgeApprovals,
-  purgeExecutionEvents, purgeJobs, purgeRecoveryOperations, purgeSchedulerTasks, purgeTestRuns,
-  purgeWorkflowRuns, purgeWorkspaces,
+  ApiError, deleteApproval, deleteImpactAnalysis, deleteJob, deleteOpencodeSession,
+  deletePublishedDefinition, deleteRecoveryOperation, deleteRequirement, deleteSchedulerTask,
+  deleteTestRun, deleteWorkflowRun, deleteWorkItem, deleteWorkspace, purgeApprovals,
+  purgeConfigAuditEvents, purgeExecutionEvents, purgeJobs, purgeRecoveryOperations, purgeSchedulerTasks,
+  purgeTestRuns, purgeWorkflowRuns, purgeWorkspaces,
 } from '../src/api/client.ts';
 
 /**
@@ -24,6 +25,7 @@ const WORKSPACE_ID = 'a7a7a7a7-0000-4000-8000-000000000007';
 const REQUIREMENT_ID = 'b8b8b8b8-0000-4000-8000-000000000008';
 const WORK_ITEM_ID = 'c9c9c9c9-0000-4000-8000-000000000009';
 const ANALYSIS_ID = 'd0d0d0d0-0000-4000-8000-00000000000a';
+const PROJECT_ID = 'e1e1e1e1-0000-4000-8000-00000000000b'; // REQ-51: the project-dimension deletes
 const BEFORE = '2026-12-12T00:00:00.000Z';
 
 /** Installs a fetch stub that answers every call with the given status and body, and records the asks. */
@@ -248,4 +250,61 @@ test('an unmapped work-item refusal falls back to the API\'s own line', async ()
       assert.equal(caught.message, '工作项仍有活动指针');
     } finally { stub.restore(); }
   }
+});
+
+/* ------------------------- REQ-51 the audit/designer/session deletes ------------------------- */
+
+const SESSION_ID = 'ses_req51test00000000000000000001';
+const PUBLISHED_NAME = 'del-flow';
+
+test('the REQ-51 deletes send the web actor: the purge answers the count, the row deletes settle on 204', async () => {
+  const stub = stubFetch(() => ({ status: 200, body: { deleted: 3 } }));
+  try {
+    assert.equal(await purgeConfigAuditEvents(PROJECT_ID, BEFORE), 3);
+    assert.deepEqual(stub.asked, [
+      `DELETE /api/projects/${PROJECT_ID}/configuration/events?before=${encodeURIComponent(BEFORE)}&actor=web`,
+    ]);
+    stub.asked.length = 0;
+    const gone = stubFetch(() => ({ status: 204 }));
+    try {
+      await deletePublishedDefinition(PUBLISHED_NAME);
+      await deleteOpencodeSession(PROJECT_ID, SESSION_ID);
+      assert.deepEqual(gone.asked, [
+        `DELETE /api/workflows/designer/published/${PUBLISHED_NAME}?actor=web`,
+        `DELETE /api/projects/${PROJECT_ID}/opencode/sessions/${SESSION_ID}?actor=web`,
+      ]);
+    } finally { gone.restore(); }
+  } finally { stub.restore(); }
+});
+
+test('a malformed project id, workflow name, session id or empty before never leaves the page', async () => {
+  let asked = 0;
+  const oldFetch = globalThis.fetch;
+  globalThis.fetch = (async () => { asked += 1; return new Response(undefined, { status: 204 }); }) as typeof fetch;
+  try {
+    await refuses(() => purgeConfigAuditEvents('not-a-uuid', BEFORE), 'bad project id');
+    await refuses(() => purgeConfigAuditEvents(PROJECT_ID, '  '), 'empty before');
+    await refuses(() => deletePublishedDefinition('NOT-A-NAME'), 'uppercase name');
+    await refuses(() => deletePublishedDefinition(''), 'empty name');
+    await refuses(() => deleteOpencodeSession('zzz', SESSION_ID), 'bad project id');
+    await refuses(() => deleteOpencodeSession(PROJECT_ID, 'no-prefix'), 'session without the ses_ shape');
+    assert.equal(asked, 0, 'no request was made for a malformed ask');
+  } finally { globalThis.fetch = oldFetch; }
+});
+
+test('the REQ-51 refusals speak the page\'s words: run_reference and server_holds_session', async () => {
+  const runRefusal = stubFetch(() => ({ status: 409, body: { error: 'raw api text', reason: 'run_reference' } }));
+  try {
+    const caught = await refuses(() => deletePublishedDefinition(PUBLISHED_NAME), 'run_reference');
+    assert.equal(caught.status, 409);
+    assert.equal(caught.reason, 'run_reference');
+    assert.ok(caught.message.includes('存在引用该定义的运行'), `'${caught.message}' should name the run reference`);
+  } finally { runRefusal.restore(); }
+  const heldRefusal = stubFetch(() => ({ status: 409, body: { error: 'raw api text', reason: 'server_holds_session' } }));
+  try {
+    const caught = await refuses(() => deleteOpencodeSession(PROJECT_ID, SESSION_ID), 'server_holds_session');
+    assert.equal(caught.status, 409);
+    assert.equal(caught.reason, 'server_holds_session');
+    assert.ok(caught.message.includes('请先停止服务'), `'${caught.message}' should point at stopping the server`);
+  } finally { heldRefusal.restore(); }
 });

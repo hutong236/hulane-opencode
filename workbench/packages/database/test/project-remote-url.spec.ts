@@ -39,6 +39,8 @@ test('every shipped migration keeps its published checksum', () => {
     [22, 'config_write_audit', '902282a41ac409256e3b96dd9da96af37ca67125c5b0ed0aa67af6d602cb3f00'],
     // REQ-49: the v23 trigger drops that make the requirement domain deletable.
     [23, 'requirement_domain_deletable', '9e4b9f341111bd2d6ee8290d427217a912b1ea23dd62718640853169f73b2f82'],
+    // REQ-51: the v24 trigger drops that retire the last two audit-table trigger pairs.
+    [24, 'audit_tables_deletable', '7e18bd8ee18e366a53d480bf45692a556b9229194f1e31b1d306eb9bc136e45c'],
   ]);
 });
 

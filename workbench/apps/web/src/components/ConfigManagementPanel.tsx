@@ -3,10 +3,12 @@ import { Alert, Button, Card, Empty, Input, Select, Space, Switch, Table, Tag, T
 import type { TableColumnsType } from 'antd';
 import {
   ApiError, createConfigDraft, discardConfigDraft, getConfigBackups, getConfigDiff, getConfigDraft,
-  getConfigScan, getMcpProbe, getProjects, restoreConfiguration, saveConfiguration, updateConfigDraft,
-  type ConfigBackupEntryView, type ConfigBackupListView, type ConfigDiffView, type ConfigScanArtifactEntry,
-  type McpProbeView, type RegisteredProject,
+  getConfigScan, getMcpProbe, getProjects, listConfigAuditEvents, purgeConfigAuditEvents,
+  restoreConfiguration, saveConfiguration, updateConfigDraft,
+  type ConfigAuditEventView, type ConfigBackupEntryView, type ConfigBackupListView, type ConfigDiffView,
+  type ConfigScanArtifactEntry, type McpProbeView, type RegisteredProject,
 } from '../api/client';
+import { ConfirmAction } from './UiPrimitives';
 import {
   PROTECTED_TAG_HINT, alertTypeOf, applyMcpDisabled, artifactGroups, backupRows, diffRows,
   draftDisabledOf, globalSourceRows, mcpRows, parseDraftText, protectionLine, reduceConfigPanel,
@@ -124,6 +126,24 @@ const DRAFT_STATUS_LABELS: Record<DraftEditorState['status'], string> = {
   conflict: '冲突', refused: '已被拒绝',
 };
 
+/** The write-audit trail's row view: the summary fields the settings panel shows, nothing that carries a path. */
+const auditColumns: TableColumnsType<ConfigAuditEventView> = [
+  { title: '时间', dataIndex: 'created_at', key: 'created_at', width: 170,
+    render: (value: string) => <Text type="secondary" style={{ fontSize: 12 }}>{value}</Text> },
+  { title: '范围', dataIndex: 'scope', key: 'scope', width: 80,
+    render: (value: ConfigAuditEventView['scope']) => <Tag>{value}</Tag> },
+  { title: '操作', dataIndex: 'operation', key: 'operation', width: 80,
+    render: (value: ConfigAuditEventView['operation']) => <Tag>{value}</Tag> },
+  { title: '结果', dataIndex: 'result', key: 'result', width: 90,
+    render: (value: ConfigAuditEventView['result']) => value === 'succeeded'
+      ? <Tag color="green" aria-label="审计结果 成功">成功</Tag>
+      : <Tag color="red" aria-label="审计结果 拒绝">拒绝</Tag> },
+  { title: '拒绝原因', dataIndex: 'reason', key: 'reason',
+    render: (value: string | null) => value === null
+      ? <Text type="secondary">—</Text> : <Text code>{value}</Text> },
+  { title: '操作者', dataIndex: 'actor', key: 'actor', width: 100 },
+];
+
 const isConflictReason = (reason: string): boolean =>
   reason === 'baseline_conflict' || reason === 'draft_revision_conflict';
 
@@ -147,6 +167,10 @@ export function ConfigManagementPanel() {
   const [backupsLoading, setBackupsLoading] = useState(false);
   const [probe, setProbe] = useState<McpProbeView | null>(null);
   const [probeLoading, setProbeLoading] = useState(false);
+  // REQ-51: the write-audit trail, first shown on this panel, and its destructive batch purge.
+  const [auditEvents, setAuditEvents] = useState<ConfigAuditEventView[] | null>(null);
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [purgingAudit, setPurgingAudit] = useState(false);
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
   useEffect(() => {
@@ -186,6 +210,7 @@ export function ConfigManagementPanel() {
     setBackups(null);
     setProbe(null);
     setNotice(null);
+    setAuditEvents(null);
     dispatchDraft({ type: 'reset' });
     if (!projectId) return;
     const controller = new AbortController();
@@ -361,6 +386,41 @@ export function ConfigManagementPanel() {
     });
   }, [projectId, backups]);
 
+  // REQ-51: the write-audit trail read (the read-only route, zero writes) and its destructive purge.
+  // The purge names `before` as the current moment — the ask can never reach past it — and answers the
+  // count it removed; a purged interval's chain is not reconstructible, which the confirm says in the open.
+  const loadAuditAction = useCallback(() => {
+    if (!projectId) return;
+    const controller = new AbortController();
+    setAuditLoading(true);
+    setNotice(null);
+    listConfigAuditEvents(projectId, controller.signal).then(rows => {
+      if (controller.signal.aborted) return;
+      setAuditEvents(rows);
+    }).catch(error => {
+      if (controller.signal.aborted) return;
+      setAuditEvents(null);
+      setNotice({ type: 'error', message: error instanceof ApiError ? error.message : '审计事件读取失败' });
+    }).finally(() => {
+      if (!controller.signal.aborted) setAuditLoading(false);
+    });
+  }, [projectId]);
+
+  const purgeAuditAction = useCallback(() => {
+    if (!projectId) return;
+    setPurgingAudit(true);
+    setNotice(null);
+    purgeConfigAuditEvents(projectId, new Date().toISOString()).then(deleted => {
+      setNotice({ type: 'success', message: `已清理 ${deleted} 条项目范围配置审计事件；清理不产生审计事件，清理后的区间不可回溯` });
+      const controller = new AbortController();
+      listConfigAuditEvents(projectId, controller.signal).then(rows => {
+        if (!controller.signal.aborted) setAuditEvents(rows);
+      }).catch(() => { /* the next manual read retries */ });
+    }).catch(error => {
+      setNotice({ type: 'error', message: error instanceof ApiError ? error.message : '审计清理失败' });
+    }).finally(() => setPurgingAudit(false));
+  }, [projectId]);
+
   const scan = state.status === 'ready' ? state.scan : null;
   const errorChecks = scan?.checks.filter(check => check.level !== 'ok') ?? [];
   const groups = scan ? artifactGroups(scan) : [];
@@ -425,6 +485,24 @@ export function ConfigManagementPanel() {
             <Alert key={`${check.code}-${index}`} type={alertTypeOf(check)} showIcon
               message={check.code} description={check.message} />)
           : <Alert type="success" showIcon message="配置未发现异常" />}
+        <Card size="small" title={<Space wrap><span>配置写入审计（{auditEvents?.length ?? 0}）</span>
+          <Tag aria-label="审计清理边界声明">清理按当前时刻截断 · global 行不在清理面 · 清理不产生审计事件</Tag></Space>}>
+          <Space direction="vertical" size="small" style={{ width: '100%' }}>
+            <Space wrap>
+              <Button aria-label="读取配置审计事件（只读）" onClick={loadAuditAction} loading={auditLoading}>
+                读取审计事件</Button>
+              <ConfirmAction size="small" danger label="清理配置审计" okText="确认清理"
+                title="确认清理项目范围配置审计事件？"
+                description="删除当前时刻之前的全部 scope=project 审计行；global 行不在清理面；清理本身不产生审计事件，清理后的区间不可回溯（不可恢复）。"
+                ariaLabel="清理配置审计" loading={purgingAudit} disabled={purgingAudit}
+                onConfirm={() => void purgeAuditAction()} />
+            </Space>
+            {auditEvents !== null && (auditEvents.length === 0
+              ? <Empty description="尚无配置写入审计事件；受控保存与恢复会逐次留痕" />
+              : <Table<ConfigAuditEventView> size="small" rowKey="id" pagination={{ pageSize: 8 }}
+                columns={auditColumns} dataSource={auditEvents} aria-label="配置写入审计表" />)}
+          </Space>
+        </Card>
         <Card size="small" title={`Skills（${groups[0].inventory?.entries.length ?? 0}）`}>
           <InventoryBody group={groups[0]} />
           {skippedColumn(groups[0].inventory)}

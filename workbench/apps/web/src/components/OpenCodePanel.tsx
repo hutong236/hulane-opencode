@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Button, Card, Divider, Drawer, Empty, Input, Space, Tag, Typography } from 'antd';
 import {
-  abortOpenCodeSession, ApiError, createOpenCodeSession, getOpenCodeMessages, getOpenCodePermissions,
-  getOpenCodeServer, listOpenCodeSessions, replyOpenCodePermission, sendOpenCodePrompt,
-  startOpenCodeServer, stopOpenCodeServer, streamSessionEvents,
+  abortOpenCodeSession, ApiError, createOpenCodeSession, deleteOpencodeSession, getOpenCodeMessages,
+  getOpenCodePermissions, getOpenCodeServer, listOpenCodeSessions, replyOpenCodePermission,
+  sendOpenCodePrompt, startOpenCodeServer, stopOpenCodeServer, streamSessionEvents,
   type OpenCodeMessageView, type OpenCodePermissionView, type OpenCodeServerStatus,
   type OpenCodeSessionView, type RecordedSession,
 } from '../api/client';
+import { ConfirmAction } from './UiPrimitives';
 import type { RegisteredProject } from '../api/client';
 
 const { Text, Paragraph } = Typography;
@@ -168,6 +169,34 @@ export function OpenCodePanel({ project, open, onClose }: { project: RegisteredP
     }
   };
 
+  /* ------------------------- REQ-51: the recorded-session delete ------------------------- */
+
+  const [deletingSession, setDeletingSession] = useState<string | null>(null);
+
+  // One recorded session row is forgotten. While this process holds the project's server the API refuses
+  // with 409 `server_holds_session` — said in the page's words by the client's CLEANUP_REFUSALS mapping,
+  // pointing at stopping the server first (the next sessions read would re-record the row). Not held, the
+  // row leaves for good; the host keeps its own session, so the list here is re-read only when it can be.
+  const deleteSessionAction = async (sessionId: string): Promise<void> => {
+    if (deletingSession !== null) return;
+    setDeletingSession(sessionId);
+    try {
+      await deleteOpencodeSession(project.id, sessionId);
+      // The history card's rows are the last read's snapshot and no read can run while the server is down:
+      // the forgotten row leaves the local list directly.
+      setRecorded(rows => rows.filter(one => one.session_id !== sessionId));
+      if (readonlyReady) {
+        const refresh = new AbortController();
+        readSessions(refresh.signal);
+      }
+    } catch (error) {
+      if (!mounted.current) return;
+      setSessionsError(error instanceof ApiError ? error.message : '会话删除失败，请重试');
+    } finally {
+      if (mounted.current) setDeletingSession(null);
+    }
+  };
+
   return <Drawer open={open} onClose={onClose} width={720} destroyOnClose
     title={`OpenCode 会话 — ${project.name}`} aria-label={`项目 ${project.name} 的 OpenCode 会话面板`}>
     <Space direction="vertical" size="middle" style={{ width: '100%' }}>
@@ -220,18 +249,28 @@ export function OpenCodePanel({ project, open, onClose }: { project: RegisteredP
         {sessions.length === 0
           ? <Empty description="尚无会话" aria-label="尚无会话" />
           : <Space direction="vertical" style={{ width: '100%' }}>
-              {sessions.map(session => <Button key={session.id} block style={{ textAlign: 'left' }}
-                aria-label={`打开会话 ${session.title || session.id}`}
-                type={selected?.id === session.id ? 'primary' : 'default'}
-                onClick={() => {
-                  selectedAt.current = listVersion.current;
-                  setSelected(session);
-                }}>
-                {session.title || session.id}
-                <Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>
-                  {session.agent ?? '默认 Agent'}
-                </Text>
-              </Button>)}
+              {sessions.map(session => <Space key={session.id} style={{ width: '100%' }} size={8}>
+                <Button block style={{ textAlign: 'left', flex: 1 }}
+                  aria-label={`打开会话 ${session.title || session.id}`}
+                  type={selected?.id === session.id ? 'primary' : 'default'}
+                  onClick={() => {
+                    selectedAt.current = listVersion.current;
+                    setSelected(session);
+                  }}>
+                  {session.title || session.id}
+                  <Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>
+                    {session.agent ?? '默认 Agent'}
+                  </Text>
+                </Button>
+                {/* REQ-51: 会话行删除入口；持有服务时 API 以 server_holds_session 拒绝，
+                    文案引导先停止服务（删行会被下一次会话读取复活）。 */}
+                <ConfirmAction size="small" danger label="删除" okText="确认删除"
+                  title={`确认删除会话记录 ${session.title || session.id}？`}
+                  description="删除工作台对会话的记录行；服务持有中会被拒绝，请先停止服务。宿主侧会话不受影响。"
+                  ariaLabel={`删除会话记录 ${session.title || session.id}`}
+                  loading={deletingSession === session.id} disabled={deletingSession !== null}
+                  onConfirm={() => void deleteSessionAction(session.id)} />
+              </Space>)}
             </Space>}
         {selected && <Conversation project={project} session={selected} />}
       </Card>}
@@ -242,6 +281,15 @@ export function OpenCodePanel({ project, open, onClose }: { project: RegisteredP
           <Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>
             {one.on_server ? '' : '服务中已不存在 · '}最后见到 {one.last_seen_at}
           </Text>
+          {/* REQ-51: 历史会话行删除入口；服务未持有时删除直接生效。 */}
+          <span style={{ marginLeft: 8 }}>
+            <ConfirmAction size="small" danger label="删除" okText="确认删除"
+              title={`确认删除会话记录 ${one.title || one.session_id}？`}
+              description="删除工作台对会话的记录行；宿主侧会话不受影响，删除后不可恢复。"
+              ariaLabel={`删除会话记录 ${one.title || one.session_id}`}
+              loading={deletingSession === one.session_id} disabled={deletingSession !== null}
+              onConfirm={() => void deleteSessionAction(one.session_id)} />
+          </span>
         </Paragraph>)}
       </Card>}
     </Space>

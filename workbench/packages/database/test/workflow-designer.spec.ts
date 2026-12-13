@@ -67,7 +67,7 @@ function fixture(prefix: string) {
   };
 }
 
-test('migration 20 adds the three designer tables and the events stay append-only', (t) => {
+test('migration 20 adds the three designer tables and the events are deletable after v24', (t) => {
   const f = fixture('wb-designer-tables-');
   t.after(() => f.dispose());
   for (const table of ['workflow_drafts', 'workflow_published', 'workflow_publish_events']) {
@@ -88,16 +88,22 @@ test('migration 20 adds the three designer tables and the events stay append-onl
   for (const column of ['name', 'definition_id', 'published_at', 'actor']) {
     assert.ok(pointerColumns.includes(column), column);
   }
-  // Append-only: no UPDATE and no DELETE path survives the triggers (exercised on a real row).
+  // The repository face keeps its shape: appendEvent is the only write path the domain exposes (REQ-51
+  // dropped the immutability triggers — the delete channels own row removal now, and the repository
+  // still has no UPDATE path into the table).
   assert.deepEqual(f.designer.eventsOf(), []);
   f.designer.createDraft({ name: 'audit-flow', source: 'blank', actor: 'alice' });
   const event = f.designer.eventsOf()[0];
   assert.equal(event.action, 'draft_saved');
-  assert.throws(() => f.database.connection.prepare(
-    "UPDATE workflow_publish_events SET actor = 'x' WHERE id = ?").run(event.id), /immutable/);
-  assert.throws(() => f.database.connection.prepare(
-    'DELETE FROM workflow_publish_events WHERE id = ?').run(event.id), /immutable/);
   assert.equal(f.designer.eventsOf().length, 1);
+  // Events are deletable after v24: the no-update/no-delete triggers are gone, so a direct UPDATE and a
+  // direct DELETE both land (the delete channel is the only sanctioned remover; it is raw SQL here
+  // precisely because the repository layer exposes no such path).
+  assert.equal(f.database.connection.prepare(
+    "UPDATE workflow_publish_events SET actor = 'x' WHERE id = ?").run(event.id).changes, 1);
+  assert.equal(f.database.connection.prepare(
+    'DELETE FROM workflow_publish_events WHERE id = ?').run(event.id).changes, 1);
+  assert.deepEqual(f.designer.eventsOf(), []);
 });
 
 test('drafts come from all four sources and a save lands nothing in workflow_definitions', (t) => {

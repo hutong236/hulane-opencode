@@ -1070,6 +1070,28 @@ DROP TRIGGER IF EXISTS requirement_acceptance_reports_no_update;
 DROP TRIGGER IF EXISTS requirement_acceptance_reports_no_delete;
 `,
   },
+  {
+    version: 24,
+    name: 'audit_tables_deletable',
+    // REQ-51 (C4, Issue #183, Gate A approved): the last two trigger-immutable tables join the delete
+    // channels. The owner's 2026-12-11 "all resources deletable" decision covers these two audit chains
+    // and the owner granted the explicit high-risk Gate A approval via /hulane_approve (2026-12-13), so
+    // the workflow_publish_events pair (migration 20/21) and the config_write_events pair (migration 22)
+    // are dropped here — the v23 precedent's exact shape. The consequence is stated in the open, twice:
+    // (1) after a purge of `config_write_events` the configuration audit chain of the purged interval is
+    // not reconstructible — no tombstone row is written (the 方案 B ruling); (2) `workflow_publish_events`
+    // rows vanish together with the published definition they audit when the delete channel clears the
+    // three tables in one transaction. Irreversible by migration: restoring immutability later is a new
+    // migration (and a new ruling), never an un-drop. Historical rows keep their bytes: no ALTER, no
+    // rebuild, no backfill, no table touched. The v23 block above is byte-identical (its sha256 is pinned
+    // in project-remote-url.spec.ts).
+    sql: `
+DROP TRIGGER IF EXISTS workflow_publish_events_no_update;
+DROP TRIGGER IF EXISTS workflow_publish_events_no_delete;
+DROP TRIGGER IF EXISTS config_write_events_no_update;
+DROP TRIGGER IF EXISTS config_write_events_no_delete;
+`,
+  },
 ] as const;
 
 export const EXPECTED_TABLES = [
