@@ -1773,3 +1773,38 @@ npm test
 - 已知边界: (1) 包首组序计数 [MODIFIED,MODIFIED,MODIFIED,ADDED] 与正文三 capability 组结构(2 MODIFIED+2 ADDED)不符,以正文为准实测钉扎 ["MODIFIED","MODIFIED","ADDED","ADDED"],REQ-17 D7/REQ-49 D9 先例,见 archive/REQ-51/decisions.md D4;(2) delta 三处 MODIFIED/ADDED 正文按批准包括号要点起草完整场景(包原文无内联场景),REQ-29/REQ-30 先例,见 decisions.md 头注;(3) purge 与 deletePublished 均不落库内删除审计行(方案 B/发布审计随对象消亡),留痕=?actor= 访问日志+交付记录,批准文本明示局限;(4) e2e 本地未跑(需 chrome channel+真实 dev 栈,unverified,由 CI workbench-ci.yml e2e job 覆盖);(5) OpenCodePanel 持有期会话行删除入口保留(点击得 409 引导文案),历史会话卡删除在未持有态直接生效——两处入口与守卫语义一致。
 - Commit: 本地工作树未 commit(执行约定:由主流程统一提交)。
 - Next: commit → push(分支 `req-51-audit-designer-session-deletion`,基线 `50a6775` = main)→ PR → CI(workbench-ci 三工作流全绿含 e2e job)→ Tester 独立复核(对照 Issue #183 十条验收);之后仅剩 C5(存量垃圾清理,运行时操作)与 C6(收尾汇总)。
+
+### REQ-52 记录段 — C5 存量清理:dev 库三路清理(运行时操作,无代码变更)(2026-12-13)
+- Step / acceptance: Issue #185 收尾单(Gate A 已批)的 C5 落档义务。存量垃圾清理由 C5 运行时操作完成,本段为 docs-only 记录,不含任何代码/schema/API 变更。
+- 操作(2026-12-13 运行时): 主检出 workbench `npm run build` 后拉起 API——启动即自动应用 v23 `requirement_domain_deletable` + v24 `audit_tables_deletable` 迁移,dev 库 user_version 22→24。随后经新清理端点三路清理(actor=orchestrator-cleanup,before=2026-12-13T03:29:08Z):
+  - jobs purge `{deleted:196}`(199→3;余 3 条为 API 启动后新建的 approval.expire 系统循环作业,属活跃系统作业而非存量垃圾,保留);
+  - execution_events purge `{deleted:0}`(392→0——事件随作业删除经 FK CASCADE 级联消失,purge 返回 0 符合 schema 设计);
+  - test-runs 单删 204(1→0)。
+- 保留项: projects=3(三个沙箱登记项目)、requirements=11(业务数据)全数不动;config_write_events/approvals/scheduler/recovery/workspaces/sessions 清前本就为 0,无需清理。
+- 复核: sqlite 只读 COUNT 对比清理前后行数 + `GET /api/projects` 确认三沙箱项目在册;复核完成后 API 已停止。
+- Validation: 纯运行时操作;dev 库终态 user_version=24,保留项逐表 COUNT 复核零损失。
+- Files: 无代码文件;本段落档于 `docs/SESSION_HANDOFF.md`。
+- Next: C6 收尾汇总(REQ-52 docs-only,见下段)。
+
+### REQ-52 收尾段 — C0-C6 整计划完成汇总:全部菜单页面删除/清理通道(docs-only)(2026-12-13)
+- Step / acceptance: Issue #185(Gate A 已批)。执行域→需求域→审计域的删除/清理计划(C0-C6)全部落地,本段为整计划完成汇总;变更仅交接记录与 README 能力句,零代码/schema/API 改动。
+
+| Checkpoint | 工单 | PR | 合并 SHA |
+| --- | --- | --- | --- |
+| C0 分析文档 | REQ-45 | #172 | 3569754 |
+| C1 注销级联修复 | BUG-46 | #174 | 0e167a1 |
+| C2 执行域后端 | REQ-47 | #176 | afab9ac |
+| C2b 执行域前端 | REQ-48 | #178 | 1ba51fb |
+| C3 需求域后端 | REQ-49 | #180 | 9ad5b63 |
+| C3b 需求域前端 | REQ-50 | #182 | 50a6775 |
+| C4 审计/设计器/会话删除 | REQ-51 | #184 | 41b6c25 |
+| C5 存量清理 | 运行时操作 | — | —(dev 库 user_version=24) |
+| C6 收尾汇总 | REQ-52 | 本 PR | — |
+
+- 整计划交付: 全部菜单页面获得删除/清理通道(jobs/事件/测试运行/运行/审批/调度/恢复/工作区/需求/工作项/影响分析/配置审计/已发布定义/会话);审计不可变已按业主决策全部放弃(v23/v24 双迁移留痕)。
+- 后续可选(不阻塞收尾): work-items 三守卫 reason(workspace_active/scheduler_active/run_active)补中文映射小票(REQ-50 评审留痕,当前回落 API 自述 error)。
+- Files: `docs/SESSION_HANDOFF.md`(C5 记录段 + 本汇总段);`README.md`(「本地 Workbench」段补 Workbench 清理能力一句)。
+- Tests: 无新增(docs-only);`node --test test/specs.test.mjs` 8/8 保持通过(不受影响)。
+- Validation: `node --test test/specs.test.mjs` 退出 0(8/8);`workbench npm run build` 退出 0(docs-only 惯例复跑)。
+- Commit: 本地工作树未 commit(执行约定:由主流程统一提交)。
+- Next: commit → push(分支 `req-52-cleanup-record`,基线 `41b6c25` = main)→ PR → CI → 合并 → 关 #185;C0-C6 至此全部完成。
