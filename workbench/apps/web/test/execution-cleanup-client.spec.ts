@@ -239,15 +239,22 @@ test('a requirement-domain 409 refusal names its reason in the page\'s words and
   }
 });
 
-test('an unmapped work-item refusal falls back to the API\'s own line', async () => {
-  // The work-item guards' own reasons (workspace_active/scheduler_active/run_active) are not in the map:
-  // the page then says what the API said, the same honest fallback the execution domain keeps.
-  for (const reason of ['workspace_active', 'scheduler_active', 'run_active']) {
-    const stub = stubFetch(() => ({ status: 409, body: { error: '工作项仍有活动指针', reason } }));
+test('a work-item 409 refusal names its reason in the page\'s words and keeps the reason', async () => {
+  // The work-item guards' own reasons (workspace_active/scheduler_active/run_active, BUG-53 closes the
+  // REQ-50 review note): each live pointer now has the page's words instead of the API's raw line, and
+  // the `reason` rides along on the ApiError for the page's own branching.
+  const cases: Array<[string, string]> = [
+    ['workspace_active', '工作区尚未清理：请先在工作流中心走确认清理流程，再删除工作项'],
+    ['scheduler_active', '存在活跃调度任务：请先在工作流中心删除或取消对应调度任务'],
+    ['run_active', '存在非终态运行：请等待运行结束或取消后再删除工作项'],
+  ];
+  for (const [reason, words] of cases) {
+    const stub = stubFetch(() => ({ status: 409, body: { error: 'raw api text', reason } }));
     try {
       const caught = await refuses(() => deleteWorkItem(WORK_ITEM_ID), reason);
       assert.equal(caught.status, 409);
-      assert.equal(caught.message, '工作项仍有活动指针');
+      assert.equal(caught.reason, reason);
+      assert.equal(caught.message, words, `'${caught.message}' should say the mapped words for ${reason}`);
     } finally { stub.restore(); }
   }
 });

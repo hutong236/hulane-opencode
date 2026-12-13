@@ -1808,3 +1808,15 @@ npm test
 - Validation: `node --test test/specs.test.mjs` 退出 0(8/8);`workbench npm run build` 退出 0(docs-only 惯例复跑)。
 - Commit: 本地工作树未 commit(执行约定:由主流程统一提交)。
 - Next: commit → push(分支 `req-52-cleanup-record`,基线 `41b6c25` = main)→ PR → CI → 合并 → 关 #185;C0-C6 至此全部完成。
+
+### BUG-53 记录段 — work-items 三守卫 reason 中文映射落地 + 多进程会话复活边界重审结论(前端映射 + docs 落档)(2026-12-13)
+- Step / acceptance: Issue #187(Gate A 已批)。落地 REQ-52 收尾段「后续可选」两项:(1) work-items 删除三守卫 reason(workspace_active/scheduler_active/run_active,REQ-49 后端词表)补 CLEANUP_REFUSALS 中文映射小票——REQ-50 评审留痕,此前 409 回落 API 自述 error 行,现统一说页面的话;(2) 多进程会话复活边界重审结论落档。
+- 映射落地: `workbench/apps/web/src/api/client.ts` 的 CLEANUP_REFUSALS 追加三行,与 REQ-49 work-item 删除守卫词表(work-item-dag.ts,DELETE /api/work-items/:id)一一对应——`workspace_active`「工作区尚未清理:请先在工作流中心走确认清理流程,再删除工作项」、`scheduler_active`「存在活跃调度任务:请先在工作流中心删除或取消对应调度任务」、`run_active`「存在非终态运行:请等待运行结束或取消后再删除工作项」;文案均为指向工作流中心先行的引导句,风格与既有映射一致,ApiError 继续透传 `reason` 字段供页面分支。
+- 测试: `workbench/apps/web/test/execution-cleanup-client.spec.ts` 原「三 reason 未映射回落 API 自述」用例的前提已被本次映射推翻,按文件结构改写为映射生效用例(1 例改写,总数不变)——409 返回三条新 reason,断言 status=409、`caught.reason` 保留、message 等于映射全文(非 API 原始 error 行);未知 reason 回落行为由既有 future_reason 用例继续覆盖,「every refusal reason has a fixed message and the reasons stay in sync with the API set」同步用例保持通过。
+- 多进程会话复活边界重审(结论落档): 当前部署形态为单机单进程——API 与 OpenCode 服务管理同处一个进程,持有判定基于进程内存 held map(forgetSession 命中即 409 server_holds_session),无跨进程协调机制。`opencode_servers` 记录行存在 stale 可能(进程崩溃后记录残留),若改以记录行为强守卫依据,会误伤崩溃后的正常清理(服务已死、记录残留、会话删除被永久拒绝),故 `server_holds_session` 语义维持现状(仅本进程实际持有才拒绝,任何路径不启动/停止/询问服务)。将来若引入多进程部署(同库多 API 进程),持有判定需重审——单进程内存 held map 无法感知其他进程的持有,跨进程强守卫需另立协调机制(如带心跳的租约记录);本结论为边界记录,不改任何后端代码。
+- Files: `workbench/apps/web/src/api/client.ts`(CLEANUP_REFUSALS +3 行);`workbench/apps/web/test/execution-cleanup-client.spec.ts`(1 例改写为映射断言);`docs/SESSION_HANDOFF.md`(本段)。
+- Tests: `apps/web` 用例数 151→151(1 例改写,数量不变);断言覆盖 status 409、reason 透传、映射全文 message。
+- Validation: `workbench/apps/web` 下 `npm run typecheck` 退出 0;`npm test` 151/151(0 失败)退出 0;`npm run build` 退出 0(工作树独立检出,先 workbench 根 `npm ci` 332 包再跑;chunk >500 kB 为既有 vite 提示,非本次引入)。
+- 已知边界: (1) 后端行为零变更(三 reason 本就由 REQ-49 词表返回,本次仅前端文案与测试);(2) server_holds_session 持有判定为单进程内存语义,多进程部署不在当前形态,将来引入需另立工单重审。
+- Commit: 见 PR(本地工作树未 commit,执行约定:由主流程统一提交)。
+- Next: commit → push(分支 `bug-53-cleanup-reason-mapping`,基线 `c4c1d58` = main)→ PR → CI → Tester 复核(对照 Issue #187 验收)。
