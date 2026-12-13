@@ -107,7 +107,7 @@ opencode mcp list   # 确认 hulane-control 已注册
 
 ## 本地 Workbench（可选）
 
-`workbench/` 是独立的本地 Web 工作台（npm workspaces monorepo：apps/api、apps/web、apps/worker，packages/database、domain、opencode-adapter、hulane-adapter），与根目录插件互不影响。
+`workbench/` 是独立的本地 Web 工作台（npm workspaces monorepo：apps/api、apps/web、apps/worker，packages/database、domain、opencode-adapter、hulane-adapter），与根目录插件互不影响。Workbench 提供全部数据的删除与清理通道（终态作业/运行/需求/审计等，含批量清理）。
 
 ```bash
 cd workbench
